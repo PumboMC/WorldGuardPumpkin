@@ -264,7 +264,7 @@ impl CommandHandler for Shrink {
 /// Grow or shrink the region containing the player.
 fn resize(sender: &CommandSender, args: &ConsumedArgs, out: bool) -> Result<i32, CommandError> {
     let Some(text) = word(args, "amount") else {
-        return fail("Usage: /rg expand|shrink <amount>");
+        return fail("<amount>");
     };
     let amount: i32 = text
         .parse()

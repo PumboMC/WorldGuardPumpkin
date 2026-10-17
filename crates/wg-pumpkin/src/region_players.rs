@@ -180,7 +180,7 @@ impl CommandHandler for Teleport {
         let manager = manager_of(&sender)?;
 
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg teleport [-c|-s] <id>");
+            return fail("[-w world] [-c|s] <id>");
         };
         // `true`: Java lets `/rg teleport __global__` through, so a player with nowhere to
         // go can still be sent to the world-wide region's teleport point.

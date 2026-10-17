@@ -238,10 +238,15 @@ fn flag_value_node(flag_name: &str, value: Option<&str>) -> String {
 ///   that sanitises away to nothing. A value of `!!!` leaves the node's value segment
 ///   *empty* in Java, which is a node nobody can write in a permissions file and so falls to
 ///   the operator default (`RegionPermissionModel.java:151` produces `""`, and the length
-///   check that follows does not replace it). `wg_core::internal::sanitise_flag_value`
-///   answers `unset` for that case instead; the two are not the same function.
+///   check that follows does not replace it).
 /// * The cut is by *sanitised* characters and happens last, so a 30-character value whose
 ///   first 20 characters survive asks about those 20 (`RegionPermissionModel.java:152-154`).
+///
+/// `wg_core::internal` carries a second, faithful reading of the same Java method, kept as a
+/// reading rather than used: `wg-pumpkin` needs the Bukkit undeclared-node `OP` fallback that
+/// `wg-core` does not model. It once answered `unset` for the empty case, which would have
+/// let a player granted the `unset` node set a flag to a punctuation-only value; it now agrees
+/// with the rule above. This function is still the one the commands use.
 fn sanitised_flag_value(value: Option<&str>) -> String {
     let Some(value) = value else {
         return UNSET.to_string();

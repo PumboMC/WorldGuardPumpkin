@@ -40,6 +40,17 @@ impl AbstractPermissionModel {
 /// The region permission model.
 ///
 /// Port of `RegionPermissionModel`.
+///
+/// ## Not the model the commands use
+///
+/// Nothing in `wg-pumpkin` reaches this type: every `/rg` subcommand asks
+/// `crates/wg-pumpkin/src/perms.rs`, a second port of the same Java class that
+/// additionally models Bukkit's *undeclared* per-flag nodes answering from
+/// `Permission.DEFAULT_PERMISSION`. This one is kept as the faithful reading of
+/// `com.sk89q.worldguard.internal.permission.RegionPermissionModel` and is used
+/// by nothing but its own tests, so a change here does not change any command.
+/// Treat the two as one when porting: see [`sanitise_flag_value`] for the case
+/// where they had drifted apart.
 #[derive(Clone, Debug)]
 pub struct RegionPermissionModel {
     inner: AbstractPermissionModel,
@@ -238,6 +249,26 @@ impl RegionPermissionModel {
 ///
 /// Port of `RegionPermissionModel`'s `sanitize`: lowercased, stripped of
 /// everything outside `[a-z0-9]`, and truncated to twenty characters.
+///
+/// A value that sanitises to *nothing* is left as the empty string, which is
+/// what Java does and is not the same as the literal `unset`. Java only reaches
+/// `unset` from its `else` branch, which is a null value (`[value]` omitted or
+/// `-e`); a non-null value goes through `replaceAll("[^a-z0-9]", "")` and keeps
+/// whatever survives, so `"!!!"` yields `""` and the node is built with a second
+/// dot — `flag.flags.pvp.` + `""` — giving
+/// `worldguard.region.flag.flags.pvp..spawn`. This used to answer `unset` for
+/// that case, which merged two different nodes into one and let a sender granted
+/// `unset` (the grant that lets somebody *remove* a flag) set a flag to a
+/// punctuation-only value.
+///
+/// ## This model is not the one the commands use
+///
+/// Nothing outside `wg-core`'s own tests reaches [`RegionPermissionModel`] or
+/// this function. The commands ask `crates/wg-pumpkin/src/perms.rs`, which is a
+/// second, parallel port of the same Java class and needs one thing this one does
+/// not model: on Bukkit the per-flag nodes are *undeclared*, so they answer from
+/// `Permission.DEFAULT_PERMISSION` and an operator holds them by default. Keep
+/// this one and that one in step, or, better, reach for the one that is wired up.
 pub fn sanitise_flag_value(value: &str) -> String {
     let cleaned: String = value
         .trim()
@@ -245,9 +276,8 @@ pub fn sanitise_flag_value(value: &str) -> String {
         .chars()
         .filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         .collect();
-    if cleaned.is_empty() {
-        return "unset".to_string();
-    }
+    // Java's cut is `if (sanitizedValue.length() > 20)`, so an empty string is
+    // already past it and is returned as it stands.
     cleaned.chars().take(20).collect()
 }
 
@@ -438,8 +468,48 @@ mod tests {
         assert_eq!(sanitise_flag_value("allow"), "allow");
         assert_eq!(sanitise_flag_value(" ALLOW "), "allow");
         assert_eq!(sanitise_flag_value("a-b c!d"), "abcd");
-        assert_eq!(sanitise_flag_value("!!!"), "unset");
         assert_eq!(sanitise_flag_value(&"a".repeat(40)), "a".repeat(20));
+    }
+
+    /// A value that sanitises away to nothing leaves Java's node with an **empty**
+    /// value segment -- it is not the literal `unset`.
+    ///
+    /// `RegionPermissionModel.java:148-157` only reaches `sanitizedValue = "unset"`
+    /// from its `else` branch, which is a *null* value. For a non-null value it
+    /// runs `replaceAll("[^a-z0-9]", "")` and keeps the empty string, and the
+    /// `length() > 20` cut that follows leaves `""` alone because
+    /// `"".length() > 20` is false. The node is then built as
+    /// `"flag.flags." + name + "." + ""`, i.e. `flag.flags.pvp.` with a second
+    /// dot, and `hasPatternPermission` puts the region id after that:
+    /// `worldguard.region.flag.flags.pvp..spawn`.
+    ///
+    /// Answering `unset` instead meant the two were one node, so a sender granted
+    /// the `unset` node -- the node an operator grants to let somebody *remove*
+    /// a flag -- could also set any flag to a punctuation-only value.
+    #[test]
+    fn a_value_that_sanitises_to_nothing_asks_javas_empty_segment() {
+        assert_eq!(sanitise_flag_value("!!!"), "");
+        assert_eq!(sanitise_flag_value(""), "");
+
+        let region = region("spawn", &[], &[]);
+        let pvp = crate::protection::flags::builtin::PVP.clone();
+        let emptied =
+            RegionPermissionModel::new(actor("Bob", &["worldguard.region.flag.flags.pvp..spawn"]));
+        assert!(
+            emptied.may_set_flag_value(&region, &pvp, Some("!!!")),
+            "a sender granted Java's `flag.flags.pvp..spawn` node may set pvp to a \
+             value that sanitises to nothing"
+        );
+
+        // ... and the `unset` grant does NOT answer it, because they are two nodes.
+        let unset = RegionPermissionModel::new(actor(
+            "Bob",
+            &["worldguard.region.flag.flags.pvp.unset.spawn"],
+        ));
+        assert!(
+            !unset.may_set_flag_value(&region, &pvp, Some("!!!")),
+            "`unset` is the null-value node and must not answer a punctuation-only value"
+        );
     }
 
     #[test]

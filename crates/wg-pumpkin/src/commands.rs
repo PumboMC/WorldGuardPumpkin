@@ -333,14 +333,6 @@ fn register_regions(context: &Context) {
     }
 
     /// A block position, for the commands that take `<pt1> <pt2>`.
-    fn position<H: CommandHandler + Clone + Send + Sync + 'static>(handler: H) -> CommandNode {
-        // Cloned rather than moved into both calls: `H` is not `Copy`, and there is no
-        // `Arc<H>: CommandHandler` to hand the same value to both nodes.
-        CommandNode::argument("pt1", &ArgumentType::BlockPos)
-            .execute(handler.clone())
-            .then(CommandNode::argument("pt2", &ArgumentType::BlockPos).execute(handler))
-    }
-
     // `region`, `regions` and `rg`, which is the alias set WorldGuard 7 registers on
     // its region root (ProtectionCommands.java:38).
     let command = Command::new(

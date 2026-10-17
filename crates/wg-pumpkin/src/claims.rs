@@ -121,7 +121,7 @@ impl CommandHandler for Claim {
         }
 
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg claim <id>");
+            return fail("<id>");
         };
         crate::region_ops::check_region_id(&id, false)?;
 
@@ -228,7 +228,7 @@ impl CommandHandler for Define {
         }
 
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg define <id> [owner...]");
+            return fail("[-w <world>] <id> [<owner1> [<owner2> [<owners...>]]]");
         };
         crate::region_ops::check_region_id(&id, false)?;
 

@@ -26,6 +26,7 @@ use wg_core::protection::flags::registry::FlagRegistry;
 use wg_core::protection::flags::value::{FlagContext, FlagValue};
 use wg_core::protection::managers::{QueryOption, RegionManager};
 use wg_core::protection::regions::ProtectedRegion;
+use wg_core::text::{Color, TextComponent};
 use wg_core::util::locations::Location;
 
 use crate::player::legacy;
@@ -236,12 +237,102 @@ fn message_box_title(title: &str) -> String {
 /// `MessageBox.GUARANTEED_NO_WRAP_CHAT_PAGE_WIDTH`.
 const MESSAGE_BOX_PAGE_WIDTH: usize = 47;
 
+/// Java's `RegionPrintoutBuilder#perms`, resolved to the booleans the printout asks.
+///
+/// Java builds it as `actor != null && actor.isPlayer() ? new RegionPermissionModel(actor)
+/// : null` (`RegionPrintoutBuilder.java:76`), so it is absent for the console and for
+/// command blocks and **every** interactive affordance in the printout is gated on it
+/// existing. Each field below is one of Java's `perms != null && perms.mayX(region)`
+/// conditions already answered, which is what lets the whole thing be rendered by a
+/// function a test can call: a `CommandSender` is a host handle with no constructor off
+/// the server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct PrintoutPerms {
+    may_set_flag: bool,
+    may_add_owners: bool,
+    may_remove_owners: bool,
+    may_add_members: bool,
+    may_remove_members: bool,
+    may_teleport_to: bool,
+    may_teleport_to_center: bool,
+}
+
+/// Everything the printout needs besides the region itself.
+///
+/// The two fields are the parts of `RegionPrintoutBuilder` that are neither the region
+/// nor a permission: the flag registry it reads values out of, and whether
+/// `Flags.TELE_LOC` resolves to a location, which is the first half of Java's
+/// `[Teleport]` condition.
+struct PrintoutContext<'a> {
+    registry: Option<&'a dyn FlagRegistry>,
+    teleport_location: bool,
+    perms: Option<PrintoutPerms>,
+}
+
+/// Java's `RegionPrintoutBuilder#perms` for this sender.
+///
+/// `None` for a sender who is not a player, which is Java's own test at
+/// `RegionPrintoutBuilder.java:76` — the console and command blocks get no permission
+/// model at all, and so get none of the suffixes below.
+///
+/// The verbs are Java's own (`RegionPermissionModel`): `addowner`, `removeowner`,
+/// `addmember`, `removemember`, `teleport` and `teleportcenter`. `may_set_flag` is
+/// `maySetFlag(region)`, the coarse `flag.regions` node rather than the per-flag one —
+/// `appendFlagsList` asks the coarse one for its `[Flags]` (`RegionPrintoutBuilder.java:181`).
+fn printout_perms(
+    sender: &CommandSender,
+    server: &Arc<pumpkin_plugin_api::Server>,
+    region: &Arc<ProtectedRegion>,
+) -> Option<PrintoutPerms> {
+    // Java's `actor.isPlayer()`, and the reason the whole `Option` exists.
+    sender.as_player()?;
+    let may = |verb: &str| crate::perms::has_pattern_permission(sender, server, verb, region);
+    Some(PrintoutPerms {
+        may_set_flag: crate::perms::may_set_flag(sender, server, region),
+        may_add_owners: may("addowner"),
+        may_remove_owners: may("removeowner"),
+        may_add_members: may("addmember"),
+        may_remove_members: may("removemember"),
+        may_teleport_to: may("teleport"),
+        may_teleport_to_center: may("teleportcenter"),
+    })
+}
+
+/// Whether `Flags.TELE_LOC` resolves to a location for this sender.
+///
+/// The first half of `[Teleport]`'s condition (`RegionPrintoutBuilder.java:321`). Java
+/// passes the sender as the flag query's subject when it is `RegionAssociable`, so a
+/// `teleport` group is resolved against the sender's own association with the region,
+/// and passes `null` for a sender that is not — which, with `perms` absent too, is every
+/// non-player.
+fn has_teleport_location(
+    sender: &CommandSender,
+    server: &Arc<pumpkin_plugin_api::Server>,
+    region: &Arc<ProtectedRegion>,
+) -> bool {
+    use wg_core::protection::FlagValueCalculator;
+    use wg_core::protection::association::PlayerSubject;
+    use wg_core::protection::flags::builtin::TELE_LOC;
+
+    let Some(handle) = sender.as_player() else {
+        return FlagValueCalculator::effective_flag_of(region, &TELE_LOC, None).is_some();
+    };
+    let player = crate::player::PumpkinPlayer::new(handle, Arc::clone(server));
+    let subject = PlayerSubject(&player);
+    FlagValueCalculator::effective_flag_of(
+        region,
+        &TELE_LOC,
+        Some(&subject as &dyn wg_core::protection::association::RegionAssociable),
+    )
+    .is_some()
+}
+
 /// `/rg info`'s message, a port of `RegionPrintoutBuilder#call`.
 ///
 /// The rows are Java's, in Java's order, and the box that opens the message is
 /// Java's too — but Java does *not* pad the rows into columns, and neither does
 /// this: `MessageBox` centres its title and then appends the contents verbatim.
-fn region_printout(region: &Arc<ProtectedRegion>, registry: Option<&dyn FlagRegistry>) -> String {
+fn region_printout(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> String {
     // `RegionPrintoutBuilder#call` builds a `MessageBox` around the printout, and
     // `MessageBox`'s constructor appends the centred title and a newline before
     // the contents (`MessageBox.java:55`, `RegionPrintoutBuilder.java:366-368`).
@@ -261,7 +352,7 @@ fn region_printout(region: &Arc<ProtectedRegion>, registry: Option<&dyn FlagRegi
     // `appendFlags` (`:107-113`), which is `appendFlagsList(true)` behind a
     // `Flags: ` label and a newline.
     out.push_str("Flags: ");
-    out.push_str(&flags_list(region, registry));
+    out.push_str(&flags_list(region, context));
     out.push('\n');
 
     // `appendParents` (`:191-259`). It appends nothing at all for a region with
@@ -270,18 +361,77 @@ fn region_printout(region: &Arc<ProtectedRegion>, registry: Option<&dyn FlagRegi
 
     // `appendDomain` (`:264-276`), whose two rows are each a label, the domain,
     // and a newline.
-    out.push_str(&format!("Owners: {}\n", domain_list(&region.owners())));
-    out.push_str(&format!("Members: {}\n", domain_list(&region.members())));
+    let perms = context.perms.unwrap_or_default();
+    out.push_str(&domain_row(
+        "Owners",
+        &region.owners(),
+        perms.may_add_owners,
+        perms.may_remove_owners,
+    ));
+    out.push_str(&domain_row(
+        "Members",
+        &region.members(),
+        perms.may_add_members,
+        perms.may_remove_members,
+    ));
 
     // `appendBounds` (`:309-339`). `BlockVector3#toString` is `(x, y, z)`, and
     // Rust's `Display` for it is the same without the brackets.
     let (min, max) = (region.minimum_point(), region.maximum_point());
-    out.push_str(&format!("Bounds: ({min}) -> ({max})\n"));
+    out.push_str(&format!("Bounds: ({min}) -> ({max})"));
+    out.push_str(teleport_suffix(region, context));
+    out.push('\n');
 
-    // Java's last line, a subtle "(Any names suffixed by * ...)" note, is appended
-    // only when a profile cache is in play (`RegionPrintoutBuilder.java:359-361`),
-    // and this tree has no way to resolve one, so it is never printed here.
+    // Java's last line, a subtle "(Any names suffixed by * ...)" note, is appended only
+    // when `cache != null && perms == null` (`RegionPrintoutBuilder.java:359-361`), i.e.
+    // for a sender with no permission model — the console and command blocks — and this
+    // tree always has the profile side of it: it renders names and has no `-u` to
+    // suppress the cache with. So the condition reduces to Java's `perms == null`.
+    if context.perms.is_none() {
+        out.push_str(LAST_SEEN_NAMES_NOTE);
+    }
     out
+}
+
+/// The note [`region_printout`] ends with for a sender that has no permission model.
+const LAST_SEEN_NAMES_NOTE: &str =
+    "Any names suffixed by * are 'last seen names' and may not be up to date.";
+
+/// One `appendDomain` row, port of `addDomainString` (`:278-303`).
+///
+/// `[Add]` is offered whenever the sender may add, **including on an empty domain** —
+/// adding to an empty domain is exactly the case it is for. `[Rem]` and `[Clr]` are
+/// offered only when the domain has something in it: clearing an empty domain has
+/// nothing to clear and removing a name that is not there is not what the button says.
+fn domain_row(label: &str, domain: &DefaultDomain, add: bool, remove: bool) -> String {
+    let mut row = format!("{label}: {}", domain_list(domain));
+    if add {
+        row.push_str(" [Add]");
+    }
+    if remove && !domain.is_empty() {
+        row.push_str(" [Rem] [Clr]");
+    }
+    row.push('\n');
+    row
+}
+
+/// The `Bounds` row's suffix, port of `appendBounds` (`:321-336`).
+///
+/// `[Teleport]` when `teleport` resolves to a location and the sender may use it;
+/// `[Center Teleport]` otherwise, when the sender may teleport to the centre and the
+/// region is a physical area. They are an `if`/`else if`, so a region with a `teleport`
+/// location the sender may use never also offers the centre.
+fn teleport_suffix(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> &'static str {
+    let Some(perms) = context.perms else {
+        return "";
+    };
+    if context.teleport_location && perms.may_teleport_to {
+        " [Teleport]"
+    } else if perms.may_teleport_to_center && region.is_physical_area() {
+        " [Center Teleport]"
+    } else {
+        ""
+    }
 }
 
 /// The title `RegionPrintoutBuilder` gives its box.
@@ -298,8 +448,13 @@ fn domain_list(domain: &DefaultDomain) -> String {
     }
 }
 
-/// `RegionPrintoutBuilder#appendFlagsList` with `useColors` false, so the values
-/// and the `(none)` are plain text.
+/// `RegionPrintoutBuilder#appendFlagsList`, so the values and the `(none)` are plain
+/// text.
+///
+/// Java takes a `useColors` flag and this always behaves as if it were false, which is
+/// what the *only* caller that passes false asks for (`/rg flag`'s closing block) and
+/// what survives a chat line that carries no styling: the colours differ, the words do
+/// not.
 ///
 /// Two things about the row *set* are not obvious from Java's loop over
 /// `region.getFlags()`, because it actually loops over the flag **registry**:
@@ -313,17 +468,18 @@ fn domain_list(domain: &DefaultDomain) -> String {
 /// The order is Java's only by accident — it walks a `ConcurrentMap`'s values —
 /// so this keeps the region's own `BTreeMap` order, which is the alphabetical
 /// one and is at least stable between runs.
-fn flags_list(region: &Arc<ProtectedRegion>, registry: Option<&dyn FlagRegistry>) -> String {
+fn flags_list(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> String {
     let flags = region.flags();
     let rows: Vec<String> = flags
         .iter()
-        .filter(|(name, _)| !is_folded_group(name, registry))
+        .filter(|(name, _)| !is_folded_group(name, context.registry))
         .map(|(name, value)| {
             // Rendered through the flag's own display, not `Debug`. A `teleport`
             // used to print `Location(Location { extent: "world", x: 1.0, … })`,
             // which is Rust's struct layout rather than anything a player can act
             // on. Java prints `String.valueOf(val)` for every flag alike.
-            let shown = registry
+            let shown = context
+                .registry
                 .and_then(|registry| registry.get(name))
                 .map_or_else(|| format!("{value}"), |flag| flag.display_value(value));
             match flags.get(&format!("{name}-group")) {
@@ -337,11 +493,30 @@ fn flags_list(region: &Arc<ProtectedRegion>, registry: Option<&dyn FlagRegistry>
             }
         })
         .collect();
-    if rows.is_empty() {
+    let mut list = if rows.is_empty() {
         "(none)".to_string()
     } else {
         rows.join(", ")
+    };
+    // `appendFlagsList` (`:180-185`), after the `(none)` and after the list, so a
+    // region with no flags still offers the button.
+    if context.perms.is_some_and(|perms| perms.may_set_flag) {
+        list.push_str(" [Flags]");
     }
+    list
+}
+
+/// `/rg flag`'s closing block, port of `RegionCommands.java:643-650`.
+///
+/// Java builds a `RegionPrintoutBuilder` over the region, appends `(Current flags: `,
+/// the flag list and `)`, and calls `send`, which is `toComponent()` and **not** `call()`
+/// (`RegionPrintoutBuilder.java:376-390`) — so unlike `/rg info` there is no box title
+/// and no "last seen names" note, and the whole thing is one line on one message.
+///
+/// The list is `appendFlagsList(false)`, which is the same one `/rg info` prints, so
+/// the `[Flags]` button is on it here too.
+fn current_flags_line(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> String {
+    format!("(Current flags: {})", flags_list(region, context))
 }
 
 /// The flag a `<flag>-group` entry belongs to, mirroring the loader's
@@ -390,12 +565,14 @@ impl CommandHandler for Info {
         }
 
         let registry = wg_core::world_guard::installed_flag_registry();
-        sender.send_message(legacy(&region_printout(
-            &region,
-            registry
+        let context = PrintoutContext {
+            registry: registry
                 .as_deref()
                 .map(|registry| registry as &dyn FlagRegistry),
-        )));
+            teleport_location: has_teleport_location(&sender, &server, &region),
+            perms: printout_perms(&sender, &server, &region),
+        };
+        sender.send_message(legacy(&region_printout(&region, &context)));
         // `RegionCommands.java:433`: Java's `onSuccess` prints the spawn-overlap
         // warning after the box, once the asynchronous fetch has finished, so it
         // lands below the printout rather than inside it.
@@ -404,9 +581,21 @@ impl CommandHandler for Info {
     }
 }
 
-/// `/rg flags [id]`
+/// `FlagHelperBox`'s title, port of `FlagHelperBox.java:87`.
+///
+/// `super("Flags for " + region.getId(), "/rg flags -w ...")`: no quotes, no colon and
+/// no word "region". `FlagHelperBox` extends `PaginationBox` extends `MessageBox`, so
+/// the title is centred in the same 47-column page `/rg info`'s box is, with the same
+/// struck-through dashes.
+fn flag_helper_title(id: &str) -> String {
+    message_box_title(&format!("Flags for {id}"))
+}
+
+/// `/rg flags [-p <page>] [id]`
 ///
 /// The flag-only view of [`Info`], which is what Java's separate `flags` command is for.
+/// Java's `usage` is `[-p <page>] [id]` (`RegionCommands.java:654`); the `-p` switch is
+/// not expressible in this tree, so a long list is not paged.
 pub struct Flags;
 
 impl CommandHandler for Flags {
@@ -430,22 +619,24 @@ impl CommandHandler for Flags {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
+        // `FlagHelperBox`'s title, verbatim (`FlagHelperBox.java:87`). The body below is NOT
+        // Java's: Java's is a paginated table of every registered flag with dotted
+        // leaders to the value and a "Page X of Y" footer, which is not ported. This
+        // lists the region's own flags and nothing else.
+        //
+        // Java never reports a region with no flags as having none: it lists every
+        // registered flag with its default. The `is_empty` short-circuit this used to
+        // have here answered an invented sentence Java does not contain anywhere; the
+        // title and no rows is the closest this body gets.
+        let mut out = flag_helper_title(region.id());
         let flags = region.flags();
-        if flags.is_empty() {
-            sender.send_message(legacy(&format!(
-                "Region '{}' has no flags set.",
-                region.id()
-            )));
-            return Ok(0);
-        }
-
-        let mut out = format!("Flags for region '{}':", region.id());
         let mut names: Vec<&String> = flags.keys().collect();
         names.sort();
         for name in names {
             let value = &flags[name];
+            out.push('\n');
             out.push_str(&format!(
-                "\n  {name} = {}",
+                "  {name} = {}",
                 registry
                     .get(name)
                     .map(|flag| flag.display_value(value))
@@ -456,6 +647,123 @@ impl CommandHandler for Flags {
         Ok(0)
     }
 }
+
+/// `/rg flag`'s `buildFlagWarning` warning, port of `RegionCommands.java:113-125`.
+///
+/// Java holds it in a `static final TextComponent` and prints it for `build`,
+/// `block-break` and `block-place` **only when a value was supplied** (`:555-560`) —
+/// a removal reaches `else if (value != null)` and no warning is printed at all.
+///
+/// `ErrorFormat.wrap` is red (`ErrorFormat.java:32`) and the second half of the first
+/// line is inside it, so the sentence after `WARNING:` is red too. The documentation
+/// link is aqua and clickable; a sender who is not a player cannot click it, so Java
+/// prints the bare URL on a line of its own instead ([`FlagWarning::url`]).
+fn build_flag_warning() -> TextComponent {
+    TextComponent::empty()
+        .append(TextComponent::colored("WARNING:", Color::Red).bold(true))
+        .append(TextComponent::colored(
+            " Setting this flag is not required for protection.",
+            Color::Red,
+        ))
+        .append(TextComponent::of("\n"))
+        .append(TextComponent::of(
+            "Setting this flag will completely override default protection, and apply \
+             to members, non-members, pistons, sand physics, and everything else that \
+             can modify blocks.",
+        ))
+        .append(TextComponent::of("\n"))
+        .append(
+            TextComponent::of(
+                "Only set this flag if you are sure you know what you are doing. See ",
+            )
+            .append(
+                TextComponent::colored("[this documentation page]", Color::Aqua)
+                    .click_open_url(BUILD_FLAG_DOCS),
+            )
+            .append(TextComponent::of(" for more info.")),
+        )
+}
+
+/// `/rg flag`'s `passthroughFlagWarning`, port of `RegionCommands.java:104-111`.
+///
+/// Printed for `passthrough` under the same `value != null` condition as
+/// [`build_flag_warning`].
+fn passthrough_flag_warning() -> TextComponent {
+    TextComponent::empty()
+        .append(TextComponent::colored("WARNING:", Color::Red).bold(true))
+        .append(TextComponent::colored(
+            " This flag is unrelated to moving through regions.",
+            Color::Red,
+        ))
+        .append(TextComponent::of("\n"))
+        .append(
+            TextComponent::of("It overrides build checks. If you're unsure what this means, see ")
+                .append(
+                    TextComponent::colored("[this documentation page]", Color::Aqua)
+                        .click_open_url(PASSTHROUGH_FLAG_DOCS),
+                )
+                .append(TextComponent::of(" for more info.")),
+        )
+}
+
+/// The `clickEvent` target of the build warning's documentation link.
+const BUILD_FLAG_DOCS: &str =
+    "https://worldguard.enginehub.org/en/latest/regions/flags/#protection-related";
+
+/// The `clickEvent` target of the passthrough warning's documentation link.
+const PASSTHROUGH_FLAG_DOCS: &str =
+    "https://worldguard.enginehub.org/en/latest/regions/flags/#overrides";
+
+/// Whether `flag` gets one of the two warnings, and which.
+///
+/// Port of the `if`/`else if` at `RegionCommands.java:555-567`: `build`, `block-break`
+/// and `block-place` get [`build_flag_warning`], `passthrough` gets
+/// [`passthrough_flag_warning`], and nothing else does. Java compares flag *identity*
+/// against the `Flags` constants; this compares the canonical name those constants
+/// carry, which is what `foundFlag.getName()` gives for the same flag.
+fn flag_warning_for(flag: &Arc<dyn wg_core::protection::flags::Flag>) -> Option<FlagWarning> {
+    match flag.name() {
+        "build" | "block-break" | "block-place" => Some(FlagWarning::Build),
+        "passthrough" => Some(FlagWarning::Passthrough),
+        _ => None,
+    }
+}
+
+/// Which of the two warnings `/rg flag` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlagWarning {
+    Build,
+    Passthrough,
+}
+
+impl FlagWarning {
+    /// The component Java prints.
+    fn message(self) -> TextComponent {
+        match self {
+            FlagWarning::Build => build_flag_warning(),
+            FlagWarning::Passthrough => passthrough_flag_warning(),
+        }
+    }
+
+    /// The URL Java prints raw to a sender who cannot click the link in it.
+    ///
+    /// `RegionCommands.java:557-559` and `:563-565`: only when `!sender.isPlayer()`, and
+    /// only the URL, with no punctuation of its own.
+    fn url(self) -> &'static str {
+        match self {
+            FlagWarning::Build => BUILD_FLAG_DOCS,
+            FlagWarning::Passthrough => PASSTHROUGH_FLAG_DOCS,
+        }
+    }
+}
+
+/// The usage annotation Java's `@Command` carries for `/rg flag`
+/// (`RegionCommands.java:511`).
+///
+/// Java contains no `Usage:` string anywhere: the command framework renders the
+/// annotation itself when the argument count is wrong, which is why this is the bare
+/// annotation with no prefix and no command name.
+const FLAG_USAGE: &str = "<id> <flag> [-w world] [-g group] [value]";
 
 /// `/rg flag <id> <flag> [value]`
 ///
@@ -473,10 +781,10 @@ impl CommandHandler for Flag {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg flag <id> <flag> [value]");
+            return fail(FLAG_USAGE);
         };
         let Some(flag_name) = word(&args, "flag") else {
-            return fail("Usage: /rg flag <id> <flag> [value]");
+            return fail(FLAG_USAGE);
         };
         let manager = manager_of(&sender)?;
         let region = existing_region(&manager, &id, true)?;
@@ -516,6 +824,26 @@ impl CommandHandler for Flag {
         // The value is the one as typed, because Java checks at `:572` before `setFlag` has
         // parsed it into a `FlagValue` at `:600`.
         let value = word(&args, "value");
+
+        // Java's two warnings, at `RegionCommands.java:555-567`, which sit between the
+        // resolution and that check — so a sender who is then refused the flag's own
+        // permission has already been warned, and a *removal* (no `value`) is not warned
+        // at all. Both conditions are reproduced rather than tidied up.
+        if value.is_some()
+            && let Some(warning) = flag_warning_for(&flag)
+        {
+            // `Display`, not `crate::text::to_legacy_string`: the latter emits the
+            // colour and drops the decorations, and the bold on `WARNING:` is half of
+            // what Java prints.
+            sender.send_message(legacy(&warning.message().to_string()));
+            // `if (!sender.isPlayer()) sender.printRaw(url)` — the link in the warning
+            // is only clickable for a player, so a console or command block gets the URL
+            // on a line of its own.
+            if sender.as_player().is_none() {
+                sender.send_message(legacy(warning.url()));
+            }
+        }
+
         if !crate::perms::may_set_flag_with_value(
             &sender,
             &crate::platform().server(),
@@ -585,6 +913,26 @@ impl CommandHandler for Flag {
                 )));
             }
         }
+
+        // Java's `else` branch at `:642-650`, which runs on **every** `/rg flag` that
+        // got this far — a set, a removal and `-g` alike — and only `-h` skips it. It is
+        // the sender's confirmation of what the region's flags now are, so it is printed
+        // after the "set"/"removed" sentence rather than instead of it.
+        //
+        // `-h` pages the flag list instead of printing this, and `-h` is not expressible
+        // in this tree, so there is nothing to skip.
+        let registry = wg_core::world_guard::installed_flag_registry();
+        let context = PrintoutContext {
+            registry: registry
+                .as_deref()
+                .map(|registry| registry as &dyn FlagRegistry),
+            teleport_location: false,
+            perms: printout_perms(&sender, &crate::platform().server(), &region),
+        };
+        sender.send_message(legacy(&current_flags_line(&region, &context)));
+        // `checkSpawnOverlap(sender, world, existing)`, the same helper `/rg info` and
+        // `/rg define` end with.
+        crate::regions::check_spawn_overlap(&sender, &region);
         Ok(0)
     }
 }
@@ -656,7 +1004,7 @@ impl CommandHandler for SetPriority {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg setpriority <id> <priority>");
+            return fail("<id> <priority>");
         };
         let priority = integer(&args, "priority")?;
         let priority = i32::try_from(priority).unwrap_or(i32::MAX);
@@ -685,6 +1033,10 @@ impl CommandHandler for SetPriority {
     }
 }
 
+/// The usage annotation Java's `@Command` carries for `/rg setparent`
+/// (`RegionCommands.java:743`). Bare, for the reason [`FLAG_USAGE`] gives.
+const SETPARENT_USAGE: &str = "<id> [parent-id]";
+
 /// `/rg setparent <id> [parent]`
 ///
 /// Aliases `setparent`, `parent` and `par`. With no parent argument the region is detached
@@ -699,7 +1051,7 @@ impl CommandHandler for SetParent {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg setparent <id> [parent]");
+            return fail(SETPARENT_USAGE);
         };
         let manager = manager_of(&sender)?;
         let region = existing_region(&manager, &id, false)?;
@@ -731,19 +1083,37 @@ impl CommandHandler for SetParent {
                 if !crate::perms::may_set_parent(&sender, &server, &region, Some(&parent_region)) {
                     return fail(crate::region_ops::NO_PERMISSION);
                 }
-                if parent_region.id() == region.id() {
-                    return fail("A region cannot be its own parent.");
+                // Java has one refusal here and not three, and it is `setParent` that
+                // raises it: `ProtectedRegion#setParent` throws
+                // `CircularInheritanceException` for `parent == this` and for any ancestor
+                // of `parent` that is `this` (`ProtectedRegion.java:203-217`), and
+                // `RegionCommands.java:772-783` catches the one exception and prints the
+                // one message. So the three sentences this used to pick between — one for
+                // a region made its own parent, one for the indirect case caught by
+                // `is_descendant`, and one for the same indirect case caught by
+                // `set_parent` — are all the same sentence, and Java's is the only one.
+                //
+                // `is_descendant` answers Java's question first, and `set_parent` asks it
+                // again, for two reasons. It is the walk that stops: `set_parent` climbs
+                // `parent.parent()` with no record of where it has been, so a chain that
+                // already cycles in a hand-edited `regions.yml` would never let it come
+                // back — and this walk has a `seen` list. And Java's own check is the one
+                // that assigns, so it has to be asked anyway; neither check alone is the
+                // port of Java's line.
+                if is_descendant(&manager, &parent, region.id())
+                    || region.set_parent(Some(&parent_region)).is_err()
+                {
+                    // Java prints the message and **returns** rather than throwing, so the
+                    // command succeeds. `ErrorFormat.wrap` is red and this host has no way
+                    // to send a red component without the command-failure frame it wraps a
+                    // `CommandFailed` in, so it goes out as `send_error` — the same choice
+                    // [`unknown_flag`] makes for Java's red printouts.
+                    sender.send_error(legacy(&circular_inheritance_message(
+                        &region,
+                        &parent_region,
+                    )));
+                    return Ok(0);
                 }
-                // A cycle would make the parent chain unresolvable, and every query that
-                // walks it would recurse forever.
-                if is_descendant(&manager, &parent, region.id()) {
-                    return fail("That would make the region a parent of itself, indirectly.");
-                }
-                region.set_parent(Some(&parent_region)).map_err(|_| {
-                    CommandError::CommandFailed(legacy(
-                        "That would make the region a parent of itself.",
-                    ))
-                })?;
                 save_regions(&manager)?;
                 // Java's four appends (`:789-792`): a newline, the opening parenthesis, a
                 // newline, the tree — which ends every one of its own lines with a newline —
@@ -756,6 +1126,35 @@ impl CommandHandler for SetParent {
         sender.send_message(legacy(&out));
         Ok(0)
     }
+}
+
+/// The refusal for a parent that would close a cycle, port of
+/// `RegionCommands.java:770-783`.
+///
+/// **One** message, naming both regions and then showing the chain the proposed parent
+/// already sits in. The printout Java builds is over the *parent*
+/// (`new RegionPrintoutBuilder(world.getName(), parent, ...)`), so the tree in it is the
+/// parent's chain, not the child's — which is what makes it useful: it is the very chain
+/// that would have closed the loop.
+fn circular_inheritance_message(
+    child: &Arc<ProtectedRegion>,
+    parent: &Arc<ProtectedRegion>,
+) -> String {
+    // `ErrorFormat.wrap("Uh oh! Setting '", parent, "' to be the parent of '", child,
+    // "' would cause circular inheritance.")`, whose pieces are concatenated with
+    // nothing between them, then `newline()`.
+    let mut out = format!(
+        "Uh oh! Setting '{}' to be the parent of '{}' would cause circular inheritance.\n",
+        parent.id(),
+        child.id()
+    );
+    // `SubtleFormat.wrap("(Current inheritance on '", parent, "':")`, then `newline()`.
+    out.push_str(&format!("(Current inheritance on '{}':\n", parent.id()));
+    // `appendParentTree(true)`, which ends every one of its own lines with a newline, then
+    // `SubtleFormat.wrap(")")`.
+    out.push_str(&parent_tree(parent));
+    out.push(')');
+    out
 }
 
 /// The parent chain of `region`, root first, port of
@@ -809,6 +1208,14 @@ fn parent_tree(region: &Arc<ProtectedRegion>) -> String {
 }
 
 /// Whether `candidate` sits anywhere under `ancestor` in the parent chain.
+///
+/// `candidate == ancestor` is a hit, which is what makes this also answer Java's
+/// `parent == this` case (`ProtectedRegion.java:207-209`) and not only the indirect one.
+///
+/// Java has no such walk: it asks `setParent`, which answers the same question without a
+/// `seen` list and would therefore never come back from a chain that already cycles in a
+/// hand-edited `regions.yml`. This walk is asked **before** `set_parent` for that reason,
+/// and both produce the same one message when they disagree.
 fn is_descendant(manager: &RegionManager, candidate: &str, ancestor: &str) -> bool {
     let mut seen = Vec::new();
     let mut current = candidate.to_string();
@@ -849,7 +1256,7 @@ impl CommandHandler for Redefine {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg redefine <id>");
+            return fail("[-w <world>] <id>");
         };
 
         let manager = manager_of(&sender)?;
@@ -901,7 +1308,7 @@ impl CommandHandler for Delete {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg delete <id>");
+            return fail("<id>");
         };
         let manager = manager_of(&sender)?;
         let region = existing_region(&manager, &id, true)?;
@@ -1155,6 +1562,38 @@ mod tests {
         registry
     }
 
+    /// The console's view of the printout: no permission model, and no `teleport`
+    /// location.
+    ///
+    /// Java's `RegionPrintoutBuilder` builds `perms` only for a player
+    /// (`RegionPrintoutBuilder.java:76`), so the console and a command block get none of
+    /// the interactive suffixes and get the "last seen names" note at the end instead.
+    /// This is what every test below that does not say otherwise renders.
+    fn console(registry: &SimpleFlagRegistry) -> PrintoutContext<'_> {
+        PrintoutContext {
+            registry: Some(registry),
+            teleport_location: false,
+            perms: None,
+        }
+    }
+
+    /// A player's view of the printout, with every affordance the sender holds.
+    fn player(registry: &SimpleFlagRegistry) -> PrintoutContext<'_> {
+        PrintoutContext {
+            registry: Some(registry),
+            teleport_location: true,
+            perms: Some(PrintoutPerms {
+                may_set_flag: true,
+                may_add_owners: true,
+                may_remove_owners: true,
+                may_add_members: true,
+                may_remove_members: true,
+                may_teleport_to: true,
+                may_teleport_to_center: true,
+            }),
+        }
+    }
+
     /// Java wraps the printout in a `MessageBox`, and the box's whole contribution
     /// is this one line: half of what the title leaves of the 47-column page goes
     /// on each side as struck-through dashes, each run one dash shorter than its
@@ -1178,7 +1617,7 @@ mod tests {
     #[test]
     fn the_region_printout_is_a_box_around_javas_rows() {
         assert_eq!(
-            region_printout(&region("spawn", 0, None), Some(&registry())),
+            region_printout(&region("spawn", 0, None), &console(&registry())),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: spawn (type=cuboid, priority=0)\n",
@@ -1186,6 +1625,7 @@ mod tests {
                 "Owners: (none)\n",
                 "Members: (none)\n",
                 "Bounds: (0, 0, 0) -> (1, 1, 1)\n",
+                "Any names suffixed by * are 'last seen names' and may not be up to date.",
             )
         );
     }
@@ -1205,7 +1645,7 @@ mod tests {
         });
 
         assert_eq!(
-            region_printout(&child, Some(&registry())),
+            region_printout(&child, &console(&registry())),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: child (type=cuboid, priority=1)\n",
@@ -1215,6 +1655,7 @@ mod tests {
                 "Owners: name:notch\n",
                 "Members: (none)\n",
                 "Bounds: (0, 0, 0) -> (1, 1, 1)\n",
+                "Any names suffixed by * are 'last seen names' and may not be up to date.",
             )
         );
     }
@@ -1244,7 +1685,7 @@ mod tests {
         ]));
 
         assert_eq!(
-            region_printout(&spawn, Some(&registry)),
+            region_printout(&spawn, &console(&registry)),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: spawn (type=cuboid, priority=0)\n",
@@ -1252,6 +1693,7 @@ mod tests {
                 "Owners: (none)\n",
                 "Members: (none)\n",
                 "Bounds: (0, 0, 0) -> (1, 1, 1)\n",
+                "Any names suffixed by * are 'last seen names' and may not be up to date.",
             )
         );
     }
@@ -1265,7 +1707,7 @@ mod tests {
     fn a_global_region_uses_the_same_box() {
         let global = ProtectedRegion::global(crate::regions::GLOBAL_ID).expect("a global region");
         assert_eq!(
-            region_printout(&global, Some(&registry())),
+            region_printout(&global, &console(&registry())),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: __global__ (type=global, priority=0)\n",
@@ -1273,7 +1715,402 @@ mod tests {
                 "Owners: (none)\n",
                 "Members: (none)\n",
                 "Bounds: (0, 0, 0) -> (0, 0, 0)\n",
+                "Any names suffixed by * are 'last seen names' and may not be up to date.",
             )
+        );
+    }
+
+    /// A player who may do everything gets all four suffixes, on the rows Java puts
+    /// them on.
+    ///
+    /// `RegionPrintoutBuilder` appends `[Flags]` to the flag list (`:180-185`), `[Add]`,
+    /// `[Rem]` and `[Clr]` to the two domain rows (`:288-303`) and `[Teleport]` to the
+    /// bounds row (`:321-336`). Each is one space and the bracketed word; the trailing
+    /// newline on the last row is `appendBounds`'s own.
+    #[test]
+    fn a_player_who_may_do_everything_gets_all_four_suffixes() {
+        let spawn = region("spawn", 0, None);
+        spawn.update_owners(|owners| {
+            owners.add_player_name("notch");
+        });
+        spawn.update_members(|members| {
+            members.add_player_name("alex");
+        });
+
+        assert_eq!(
+            region_printout(&spawn, &player(&registry())),
+            concat!(
+                "----------------- Region Info -----------------\n",
+                "Region: spawn (type=cuboid, priority=0)\n",
+                "Flags: (none) [Flags]\n",
+                "Owners: name:notch [Add] [Rem] [Clr]\n",
+                "Members: name:alex [Add] [Rem] [Clr]\n",
+                "Bounds: (0, 0, 0) -> (1, 1, 1) [Teleport]\n",
+            )
+        );
+    }
+
+    /// `[Rem]` and `[Clr]` need something to remove and `[Add]` does not.
+    ///
+    /// Java's `removeCommand != null && domain.size() > 0` (`:297`) is the half of the
+    /// condition that is easy to drop: an empty domain still offers `[Add]` — adding to
+    /// an empty domain is the case it is for — but not `[Rem]` or `[Clr]`.
+    #[test]
+    fn an_empty_domain_still_offers_add() {
+        let spawn = region("spawn", 0, None);
+        spawn.update_owners(|owners| {
+            owners.add_player_name("notch");
+        });
+
+        assert_eq!(
+            domain_row("Owners", &DefaultDomain::new(), true, true),
+            "Owners: (none) [Add]\n",
+            "`[Rem]` and `[Clr]` are gated on `domain.size() > 0` (`RegionPrintoutBuilder.java:297`)"
+        );
+        assert_eq!(
+            domain_row("Owners", &spawn.owners(), true, true),
+            "Owners: name:notch [Add] [Rem] [Clr]\n"
+        );
+    }
+
+    /// `[Center Teleport]` is the `else` of `[Teleport]`, and needs a physical area.
+    ///
+    /// Java's condition is `teleFlag != null && perms != null && mayTeleportTo(region)`
+    /// and, failing that, `perms != null && mayTeleportToCenter(region) &&
+    /// region.isPhysicalArea()` (`:321-336`) — so a region that has a `teleport`
+    /// location the sender may use never also offers the centre, and a global region
+    /// never offers either.
+    #[test]
+    fn the_centre_suffix_only_appears_when_teleport_does_not() {
+        let spawn = region("spawn", 0, None);
+        let registry = registry();
+        let centre_only = PrintoutContext {
+            registry: Some(&registry),
+            teleport_location: false,
+            perms: Some(PrintoutPerms {
+                may_teleport_to: true,
+                may_teleport_to_center: true,
+                ..PrintoutPerms::default()
+            }),
+        };
+        assert_eq!(teleport_suffix(&spawn, &centre_only), " [Center Teleport]");
+
+        let teleport = PrintoutContext {
+            teleport_location: true,
+            ..centre_only
+        };
+        assert_eq!(
+            teleport_suffix(&spawn, &teleport),
+            " [Teleport]",
+            "a region with a usable `teleport` location never also offers the centre"
+        );
+        assert_eq!(teleport_suffix(&spawn, &console(&registry)), "");
+        assert_eq!(
+            teleport_suffix(
+                &ProtectedRegion::global(crate::regions::GLOBAL_ID).expect("a global region"),
+                &centre_only
+            ),
+            "",
+            "a global region is not a physical area (`RegionPrintoutBuilder.java:334`)"
+        );
+    }
+
+    /// `/rg flag`'s closing block, which is one line and has no box.
+    ///
+    /// `RegionCommands.java:643-650` builds a printout over the region and calls
+    /// `send`, which is `toComponent()` — not `call()` — so there is no centred title
+    /// and no "last seen names" note (`RegionPrintoutBuilder.java:376-390`). The
+    /// bracketed `[Flags]` is on the list here for the same reason it is on `/rg info`'s:
+    /// it is `appendFlagsList` that appends it, and `/rg flag` calls that too.
+    #[test]
+    fn setting_a_flag_ends_with_the_current_flags_on_one_unboxed_line() {
+        let registry = registry();
+        let spawn = region("spawn", 0, None);
+        spawn.set_flags_by_name(BTreeMap::from([(
+            "pvp".to_string(),
+            FlagValue::State(State::Allow),
+        )]));
+
+        assert_eq!(
+            current_flags_line(&spawn, &console(&registry)),
+            "(Current flags: pvp: ALLOW)"
+        );
+        assert_eq!(
+            current_flags_line(&spawn, &player(&registry)),
+            "(Current flags: pvp: ALLOW [Flags])"
+        );
+        assert_eq!(
+            current_flags_line(&region("empty", 0, None), &console(&registry)),
+            "(Current flags: (none))"
+        );
+    }
+
+    /// Java's two `/rg flag` warnings, word for word.
+    ///
+    /// `RegionCommands.java:113-125` and `:104-111`. `WARNING:` is bold red, the
+    /// sentence after it is red because it goes through `ErrorFormat.wrap`, the
+    /// documentation link is aqua, and each warning has a newline inside it — the build
+    /// one has two.
+    #[test]
+    fn the_build_and_passthrough_warnings_are_javas_text() {
+        assert_eq!(
+            build_flag_warning().plain(),
+            concat!(
+                "WARNING: Setting this flag is not required for protection.\n",
+                "Setting this flag will completely override default protection, and apply to ",
+                "members, non-members, pistons, sand physics, and everything else that can ",
+                "modify blocks.\n",
+                "Only set this flag if you are sure you know what you are doing. See ",
+                "[this documentation page] for more info."
+            )
+        );
+        assert_eq!(
+            passthrough_flag_warning().plain(),
+            concat!(
+                "WARNING: This flag is unrelated to moving through regions.\n",
+                "It overrides build checks. If you're unsure what this means, see ",
+                "[this documentation page] for more info."
+            )
+        );
+
+        // The prefix is bold red, and the sentence after it is red — that is
+        // `ErrorFormat.wrap` and nothing else would produce it.
+        let warning = build_flag_warning();
+        let prefix = &warning.children()[0];
+        assert_eq!(prefix.colour(), Some(Color::Red));
+        assert_eq!(prefix.plain(), "WARNING:");
+        assert!(
+            build_flag_warning()
+                .to_string()
+                .starts_with("\u{a7}c\u{a7}lWARNING:"),
+            "the `WARNING:` prefix must be bold red"
+        );
+        // ... and the sentence after it is red on its own component, which is
+        // `ErrorFormat.wrap` and nothing else would produce.
+        assert_eq!(
+            build_flag_warning().children()[1].colour(),
+            Some(Color::Red)
+        );
+        assert_eq!(
+            passthrough_flag_warning().children()[1].colour(),
+            Some(Color::Red)
+        );
+    }
+
+    /// Which flags get a warning, which is Java's `if`/`else if` and nothing wider.
+    ///
+    /// `build`, `block-break` and `block-place` get the build warning, `passthrough`
+    /// gets the passthrough one, and nothing else does — `pvp` and `teleport` do not,
+    /// even though they are flags like any other (`RegionCommands.java:555-567`).
+    #[test]
+    fn only_the_four_danger_zone_flags_warn() {
+        let registry = registry();
+        let warning_for = |name: &str| {
+            registry
+                .get(name)
+                .map(|flag| flag_warning_for(&flag))
+                .expect("a built-in flag")
+        };
+
+        for name in ["build", "block-break", "block-place"] {
+            assert_eq!(warning_for(name), Some(FlagWarning::Build), "{name}");
+        }
+        assert_eq!(warning_for("passthrough"), Some(FlagWarning::Passthrough));
+        for name in ["pvp", "teleport", "entry", "exit", "use"] {
+            assert_eq!(warning_for(name), None, "{name} must not warn");
+        }
+
+        assert_eq!(FlagWarning::Build.url(), BUILD_FLAG_DOCS);
+        assert_eq!(FlagWarning::Passthrough.url(), PASSTHROUGH_FLAG_DOCS);
+    }
+
+    /// `/rg setparent`'s refusal, which is one message naming both regions.
+    ///
+    /// `RegionCommands.java:770-783`. The tree in it is the **parent's** chain, because
+    /// Java's printout is built over the parent — which is the point: it is the chain
+    /// that would have closed the loop.
+    #[test]
+    fn the_setparent_cycle_message_names_both_regions_and_the_parents_chain() {
+        let root = region("root", 5, None);
+        let child = region("child", 1, Some(&root));
+
+        // `child`'s parent is `root`, so `root -> child` would close `root -> child ->
+        // root`. Java refuses with the parent named first.
+        assert_eq!(
+            circular_inheritance_message(&root, &child),
+            concat!(
+                "Uh oh! Setting 'child' to be the parent of 'root' would cause circular inheritance.\n",
+                "(Current inheritance on 'child':\n",
+                "root (parent, priority=5)\n",
+                " \u{2937}child\n",
+                ")",
+            )
+        );
+    }
+
+    /// A region made its own parent gets the same one message, and the tree is then
+    /// whatever the region's own chain is.
+    ///
+    /// Java's printout is over `parent`, which here is the region itself, so
+    /// `appendParentTree` renders that region's chain — empty when it has no parent,
+    /// because Java returns before appending anything at all in that case
+    /// (`RegionPrintoutBuilder.java:201-203`).
+    #[test]
+    fn a_region_made_its_own_parent_gets_the_same_one_message() {
+        let orphan = region("spawn", 0, None);
+        assert_eq!(
+            circular_inheritance_message(&orphan, &orphan),
+            concat!(
+                "Uh oh! Setting 'spawn' to be the parent of 'spawn' would cause circular inheritance.\n",
+                "(Current inheritance on 'spawn':\n",
+                ")",
+            )
+        );
+    }
+
+    /// Java never writes a `Usage:` line.
+    ///
+    /// The command framework renders the `@Command` annotation's own `usage` when the
+    /// argument count is wrong, so the strings Java carries
+    /// (`RegionCommands.java:511`, `:743` and `MemberCommands.java:49`, `:81`) are bare
+    /// annotations with no prefix and no command name. The four member commands already
+    /// used this form; `/rg flag` and `/rg setparent` carried
+    /// `"Usage: /rg flag <id> <flag> [value]"` and `"Usage: /rg setparent <id> [parent]"`.
+    #[test]
+    fn the_usage_strings_are_javas_bare_annotations() {
+        assert_eq!(FLAG_USAGE, "<id> <flag> [-w world] [-g group] [value]");
+        assert_eq!(SETPARENT_USAGE, "<id> [parent-id]");
+
+        for usage in [FLAG_USAGE, SETPARENT_USAGE] {
+            assert!(
+                !usage.contains("Usage:") && !usage.contains("/rg"),
+                "{usage:?} must be the annotation itself"
+            );
+        }
+
+        // The handlers print the constant rather than a literal, so a second spelling
+        // cannot creep back in beside it.
+        for (handler, constant) in [
+            (flag_handler(), "FLAG_USAGE"),
+            (
+                handler_body("impl CommandHandler for SetParent {"),
+                "SETPARENT_USAGE",
+            ),
+        ] {
+            assert!(
+                handler.contains(&format!("fail({constant})")),
+                "the handler must print {constant}:\n{handler}"
+            );
+        }
+    }
+
+    /// `/rg flag` ends with the flag list and the spawn-overlap warning, on every run.
+    ///
+    /// Java's `else` branch at `RegionCommands.java:642-650` is reached after the set,
+    /// after the removal and after `-g` alike; only `-h` skips it, and `-h` is not
+    /// expressible in this tree. A `CommandSender` is a host handle with no constructor
+    /// off the server, so the handler cannot be run from a test and the shape of the
+    /// call is asserted instead — which is what the other handler tests here do.
+    #[test]
+    fn the_flag_command_ends_with_the_flag_list_and_the_spawn_warning() {
+        let handler = flag_handler();
+
+        assert!(
+            handler.contains("current_flags_line("),
+            "/rg flag must print `(Current flags: ...)` after the set/removed sentence:\n{}",
+            handler
+        );
+        assert!(
+            handler.contains("check_spawn_overlap("),
+            "/rg flag must finish with `checkSpawnOverlap`, the way /rg info does:\n{}",
+            handler
+        );
+        // The list is a confirmation of what the region now holds, so it comes after
+        // the write rather than instead of it.
+        let written = handler
+            .find("region.set_flag(")
+            .expect("/rg flag never writes the flag");
+        let listed = handler
+            .find("current_flags_line(")
+            .expect("/rg flag never lists the flags");
+        assert!(written < listed, "the list is a confirmation:\n{handler}");
+    }
+
+    /// The warnings come before the value is parsed and before the flag's own
+    /// permission is asked, because that is where Java puts them.
+    ///
+    /// `RegionCommands.java:553-572`: resolve the flag, warn if a value was given, *then*
+    /// ask `maySetFlag(existing, foundFlag, value)`. So a sender who is refused the flag's
+    /// own permission has already seen the warning, and a removal — `value == null` — is
+    /// not warned at all.
+    #[test]
+    fn the_flag_command_warns_only_for_a_value_and_before_the_permission_check() {
+        let handler = flag_handler();
+
+        let resolved = handler
+            .find("let Some(flag) = registry.get(")
+            .expect("/rg flag does not resolve the flag name");
+        let gated = handler
+            .find("if value.is_some()")
+            .expect("the warning is not gated on a value having been supplied");
+        let warned = handler
+            .find("flag_warning_for(")
+            .expect("/rg flag never warns");
+        let asked = handler
+            .find("may_set_flag_with_value(")
+            .expect("the value-specific check is missing");
+        assert!(
+            resolved < gated && gated < warned && warned < asked,
+            "the warning belongs between the resolution and the check, gated on a \
+             value having been supplied:\n{handler}"
+        );
+    }
+
+    /// `/rg flags`'s title is `Flags for <id>` and nothing else.
+    ///
+    /// `FlagHelperBox.java:87` is `super("Flags for " + region.getId(), ..)`. This used
+    /// to be `Flags for region '<id>':` — three differences, one of them a word Java
+    /// does not have and two of them punctuation it does not have either. `MessageBox`
+    /// centres the title the same way it centres `/rg info`'s, so the dashes are Java's
+    /// too.
+    #[test]
+    fn the_flags_title_is_javas_flags_for_the_id() {
+        // "Flags for spawn" is 15 columns of a 47-column page, so 32 are left, halved to
+        // 16 and one taken by each space: 15 dashes a side.
+        let title = flag_helper_title("spawn");
+        assert_eq!(title, "--------------- Flags for spawn ---------------");
+        assert_eq!(title.len(), 47, "the box fills the page");
+
+        for unwanted in ["'", "region", ":"] {
+            assert!(
+                !title.contains(unwanted),
+                "{unwanted:?} is not in Java's title: {title}"
+            );
+        }
+    }
+
+    /// Java's `/rg flags` never short-circuits a region with no flags.
+    ///
+    /// `FlagHelperBox` has one line per *registered* flag, so an empty region is never
+    /// an empty page; the page footer only appears when there is more than one page
+    /// (`PaginationBox.java:79-93`). The `"Region '<id>' has no flags set."` this used
+    /// to answer has no counterpart in Java anywhere. A `CommandSender` cannot be built
+    /// off the server, so the handler's shape is what is asserted.
+    #[test]
+    fn the_flags_command_never_says_a_region_has_no_flags() {
+        let handler = handler_body("impl CommandHandler for Flags {");
+
+        assert!(
+            !handler.contains("has no flags set"),
+            "/rg flags must not invent a sentence Java does not have:\n{handler}"
+        );
+        assert!(
+            !handler.contains("if flags.is_empty()"),
+            "Java lists every registered flag, so there is no empty case to short-circuit:\n{handler}"
+        );
+        assert!(
+            handler.contains("flag_helper_title("),
+            "/rg flags must print Java's title:\n{handler}"
         );
     }
 }
