@@ -453,7 +453,14 @@ impl Flag for SetFlag {
         // "," is none. Rust's `split` keeps them, and `CommandStringFlag` turns an empty
         // element into "/", so `blocked-cmds ,` would store `{"/"}` — a set that matches
         // every command in the world.
+        //
+        // Trimming the trailing commas handles "a," but not the all-commas case on its
+        // own: `","` trims to `""`, and `"".split(',')` yields ONE empty element where
+        // Java's yields none. Hence the empty check.
         let trimmed = input.trim_end_matches(',');
+        if trimmed.is_empty() {
+            return Ok(FlagValue::Set(Vec::new()));
+        }
         for part in trimmed.split(',') {
             let child = self
                 .sub
@@ -712,8 +719,15 @@ impl Flag for IntegerFlag {
     }
 
     fn unmarshal(&self, value: Option<&Value>) -> Option<FlagValue> {
+        // `IntegerFlag.java:41-49` takes any `Number`, not only an `Integer`:
+        // `else if (o instanceof Number) return ((Number) o).intValue();`.
+        // SnakeYAML resolves a written `5.0` to a Double, so `heal-delay: 5.0` used
+        // to fail to parse here and leave the flag unset, where Java stores `5`.
+        // `intValue` truncates toward zero, so `-5.9` is `-5` and not `-6`.
+        // `DoubleFlag::unmarshal` already accepted both, so this was an asymmetry.
         match value {
             Some(Value::Int(i)) => Some(FlagValue::Int(*i as i32)),
+            Some(number @ Value::Float(_)) => Some(FlagValue::Int(number.as_f64()?.trunc() as i32)),
             _ => None,
         }
     }
@@ -1827,6 +1841,66 @@ mod tests {
             ])
         );
         assert_eq!(flag.parse_input(&ctx("")), Ok(FlagValue::Set(Vec::new())));
+    }
+
+    /// `","` is no elements at all, where `"a,"` is one.
+    ///
+    /// Measured against a JDK 25: `",".split(",")` has length 0 and `",,".split(",")`
+    /// has length 0, while `"a,".split(",")` is `["a"]`.
+    ///
+    /// The distinction matters because `SetFlag` is built over `CommandStringFlag` for
+    /// `blocked-cmds` and `allowed-cmds`, and that turns an empty element into `/` —
+    /// a set of `{"/"}`, which is a command block that matches everything. So
+    /// `/rg flag <region> blocked-cmds ,` blocked every command in the world.
+    #[test]
+    fn a_set_flag_of_nothing_but_commas_is_empty() {
+        let command: Arc<dyn Flag> = Arc::new(CommandStringFlag::new(null_name(), None));
+        let flag = SetFlag::new("blocked-cmds", None, command);
+
+        for input in [",", ",,", ",,,", ""] {
+            assert_eq!(
+                flag.parse_input(&ctx(input)),
+                Ok(FlagValue::Set(Vec::new())),
+                "input {input:?} is no elements in Java, not one empty one"
+            );
+        }
+
+        // And a trailing comma is still just the one element, not an extra empty one.
+        let parsed = flag.parse_input(&ctx("/stop,")).unwrap();
+        assert_eq!(
+            parsed,
+            FlagValue::Set(vec![FlagValue::String("/stop".into())])
+        );
+    }
+
+    /// `IntegerFlag` takes any `Number`, truncating toward zero.
+    ///
+    /// Measured: SnakeYAML resolves a written `5.0` to a Double, and Java's
+    /// `IntegerFlag.java:41-49` hands that to `intValue()`. Ours matched only an
+    /// `Int`, so `heal-delay: 5.0` logged a parse failure and left the flag unset.
+    #[test]
+    fn an_integer_flag_truncates_a_whole_valued_double() {
+        let flag = IntegerFlag::new("heal-delay", None);
+
+        assert_eq!(
+            flag.unmarshal(Some(&Value::Float(5.0))),
+            Some(FlagValue::Int(5))
+        );
+        assert_eq!(
+            flag.unmarshal(Some(&Value::Float(5.9))),
+            Some(FlagValue::Int(5))
+        );
+        // `intValue()` truncates toward zero, so -5.9 is -5 and NOT -6.
+        assert_eq!(
+            flag.unmarshal(Some(&Value::Float(-5.9))),
+            Some(FlagValue::Int(-5))
+        );
+        // An Integer still works, and a non-number still does not parse.
+        assert_eq!(
+            flag.unmarshal(Some(&Value::Int(7))),
+            Some(FlagValue::Int(7))
+        );
+        assert_eq!(flag.unmarshal(Some(&Value::Str("5".into()))), None);
     }
 
     /// Java's sub-flags are constructed with a `null` name because they are

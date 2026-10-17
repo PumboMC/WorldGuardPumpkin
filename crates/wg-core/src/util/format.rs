@@ -102,21 +102,87 @@ pub fn format_number(value: f64) -> String {
     }
 }
 
-/// Java's `String#format("%s", x)` for the string-ish values WorldGuard passes
-/// through: non-finite doubles render as Java spells them.
+/// `Double.toString(d)` — the spelling Java prints a flag value with.
+///
+/// Not [`format_number`], which rounds to two decimals because WorldGuard prints
+/// *coordinates* that way. `Double.toString` prints the shortest form that reads
+/// back as the same double, and it always carries a fraction, so a region flag of
+/// `heal-min-health: 16.0` shows as `16.0` and not as `16`. Outside `[1e-3, 1e7)`
+/// it switches to scientific notation with an uppercase `E`, no `+` on a positive
+/// exponent, and at least one digit either side of the point.
 pub fn format_f64(value: f64) -> String {
     if value.is_nan() {
-        "NaN".to_string()
-    } else if value.is_infinite() {
-        if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string()
+        return "NaN".to_string();
+    }
+    if value.is_infinite() {
+        return if value > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    // Zero has to be handled before the range test, because `0.0.abs()` is not
+    // in `[1e-3, 1e7)` and would otherwise be spelled `-0.0E0`.
+    if value == 0.0 {
+        return if value.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+
+    if !(1e-3..1e7).contains(&value.abs()) {
+        let scientific = format!("{value:e}");
+        let (mantissa, exponent) = scientific
+            .split_once('e')
+            .expect("Rust's LowerExp always writes an exponent");
+        let mantissa = if mantissa.contains('.') {
+            mantissa.to_string()
+        } else {
+            format!("{mantissa}.0")
+        };
+        return format!("{mantissa}E{exponent}");
+    }
+
+    let shortest = format!("{value}");
+    if shortest.contains('.') {
+        shortest
     } else {
-        format!("{value}")
+        format!("{shortest}.0")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Double.toString`, measured against a JDK 25 rather than inferred.
+    ///
+    /// The `16.0 -> "16.0"` case is the one that matters: a region flag of
+    /// `heal-min-health: 16.0` is shown by `/rg info`, and Rust's `{}` drops the
+    /// fraction, so it read `16` where Java reads `16.0`.
+    #[test]
+    fn format_f64_is_javas_double_to_string() {
+        // Non-finite, which `Double.toString` spells rather than formats.
+        assert_eq!(format_f64(f64::NAN), "NaN");
+        assert_eq!(format_f64(f64::INFINITY), "Infinity");
+        assert_eq!(format_f64(f64::NEG_INFINITY), "-Infinity");
+
+        // Zero keeps its sign and its fraction, and must not become `-0.0E0`.
+        assert_eq!(format_f64(0.0), "0.0");
+        assert_eq!(format_f64(-0.0), "-0.0");
+
+        // A whole value inside the decimal range still carries a fraction.
+        assert_eq!(format_f64(16.0), "16.0");
+        assert_eq!(format_f64(-3.0), "-3.0");
+        assert_eq!(format_f64(2.5), "2.5");
+
+        // Outside `[1e-3, 1e7)` Java switches to scientific, with an uppercase E,
+        // no `+` on a positive exponent, and a digit either side of the point.
+        assert_eq!(format_f64(1.5e7), "1.5E7");
+        assert_eq!(format_f64(1.0e-5), "1.0E-5");
+        assert_eq!(format_f64(1e7), "1.0E7");
+
+        // The boundaries themselves are INSIDE the decimal range.
+        assert_eq!(format_f64(1e-3), "0.001");
+        assert_eq!(format_f64(9_999_999.0), "9999999.0");
+    }
 
     #[test]
     fn macros_expand_to_legacy_codes() {
