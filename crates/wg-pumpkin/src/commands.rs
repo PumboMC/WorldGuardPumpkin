@@ -473,23 +473,17 @@ fn register_regions(context: &Context) {
     )
     .then(
         CommandNode::literal("redefine")
-            .then(
-                region_id(crate::region_ops::Redefine).then(position(crate::region_ops::Redefine)),
-            )
+            .then(region_id(crate::region_ops::Redefine))
             .execute(crate::region_ops::Redefine),
     )
     .then(
         CommandNode::literal("update")
-            .then(
-                region_id(crate::region_ops::Redefine).then(position(crate::region_ops::Redefine)),
-            )
+            .then(region_id(crate::region_ops::Redefine))
             .execute(crate::region_ops::Redefine),
     )
     .then(
         CommandNode::literal("move")
-            .then(
-                region_id(crate::region_ops::Redefine).then(position(crate::region_ops::Redefine)),
-            )
+            .then(region_id(crate::region_ops::Redefine))
             .execute(crate::region_ops::Redefine),
     )
     .then(
