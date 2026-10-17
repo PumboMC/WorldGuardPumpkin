@@ -16,8 +16,9 @@
 //!
 //! WorldGuard's Java permission tree is `worldguard.region.claim` and so on,
 //! dotted and case-insensitive. Pumpkin namespaces by colon and matches the
-//! prefix case-sensitively, so the same nodes are spelled `worldguard:region` and
-//! `worldguard:region.claim` here. The suffix after the colon is unchanged.
+//! prefix case-sensitively, so the same nodes are spelled
+//! `worldguard:region.claim` and `worldguard:region.flag.regions.spawn` here. The
+//! suffix after the colon is unchanged.
 //!
 //! ## Why this table is this short
 //!
@@ -71,10 +72,13 @@
 //!   it before the code that reads it would be the false promise this table is meant not to
 //!   contain.
 //! * `worldguard:region.unlimited` and `worldguard:region.toggle-bypass` are asked for by
-//!   handlers, and are left undeclared **on purpose**. Every node in [`ALL`] carries this
-//!   crate's [`op_two`] default, which would hand these two to op-2 players; Java's are
-//!   undeclared and answer `OP`. Leaving them undeclared keeps the operator fallback in
-//!   [`crate::perms::granted`], which is what Java does.
+//!   handlers, and are left undeclared **on purpose**, so they are answered by
+//!   [`crate::perms::granted`] falling back to `is_op` rather than by a registry default.
+//!   That is the path Java takes: its `plugin.yml` declares no `permissions:` block, so
+//!   every WorldGuard node is undeclared and `PermissibleBase#hasPermission` answers it
+//!   from `DEFAULT_PERMISSION = OP`. The registry default would now say the same thing,
+//!   so this is belt and braces rather than a difference in behaviour - but it keeps one
+//!   answer to "may this operator do it?" instead of two that have to be kept in step.
 
 use pumpkin_plugin_api::Context;
 use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
@@ -179,12 +183,18 @@ pub fn resolved(node: &str) -> String {
 
 /// The default for a node an operator should hold.
 ///
-/// Operator level two, matching WorldEdit: a plain survival player gets none of
-/// them, because every one of these can hand out the ability to rewrite or
-/// delete somebody's build.
+/// Op level **three**, which is Bukkit's `isOp()` and therefore what Java answers for
+/// an undeclared node. `perms::is_op` gates the undeclared per-region nodes on the same
+/// level, so a declared node defaulting lower than that would hand an operator of that
+/// level something Java refuses them - the two answers to "may this operator do it?" have
+/// to agree, or the same player is an operator in one path and not in the other.
+///
+/// It used to be level two here, on the grounds that WorldEdit uses two. That was true of
+/// WorldEdit and irrelevant to WorldGuard: Java's `plugin.yml` declares no `permissions:`
+/// block at all, so every node falls through to `DEFAULT_PERMISSION = OP`.
 #[must_use]
-pub fn op_two() -> PermissionDefault {
-    PermissionDefault::Op(PermissionLevel::Two)
+pub fn operator_default() -> PermissionDefault {
+    PermissionDefault::Op(PermissionLevel::Three)
 }
 
 /// The default for one entry of [`ALL`].
@@ -194,7 +204,7 @@ pub fn op_two() -> PermissionDefault {
 fn default_for(node: &str) -> PermissionDefault {
     match node {
         USE => PermissionDefault::Allow,
-        _ => op_two(),
+        _ => operator_default(),
     }
 }
 
@@ -286,14 +296,24 @@ mod tests {
     /// anything else leaves those unreachable for the players who most need to be
     /// able to type `/wg version`. Every other node here can rewrite or delete a
     /// region, and stays operator-only.
+    ///
+    /// Level THREE specifically, not merely "some operator level". It used to be
+    /// `Two`, on the grounds that WorldEdit uses two, and that granted an op-2 operator
+    /// nodes Java refuses them: `plugin.yml` declares no `permissions:` block, so Java
+    /// answers every WorldGuard node from `DEFAULT_PERMISSION = OP`, and `perms::is_op`
+    /// — which gates the undeclared per-region nodes — is level three. One player cannot
+    /// be an operator on one path and not on the other.
     #[test]
     fn the_root_is_the_one_node_everybody_holds() {
         assert!(matches!(default_for(USE), PermissionDefault::Allow));
         for (node, _) in ALL {
             if node != USE {
                 assert!(
-                    matches!(default_for(node), PermissionDefault::Op(_)),
-                    "{node} must stay operator-only"
+                    matches!(
+                        default_for(node),
+                        PermissionDefault::Op(PermissionLevel::Three)
+                    ),
+                    "{node} must stay operator-only, and at Java's OP level"
                 );
             }
         }
