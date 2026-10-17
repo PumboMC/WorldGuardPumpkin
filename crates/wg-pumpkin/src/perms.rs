@@ -97,6 +97,60 @@ fn granted(sender: &CommandSender, server: &Arc<Server>, node: &str) -> bool {
     sender.has_permission(server, node) || is_op(sender)
 }
 
+/// Where the sender stands with respect to a region.
+///
+/// Java's `hasPatternPermission` branches on this three ways, and the branch decides the
+/// node, so it is spelled out rather than folded into a boolean pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// `region.isOwner(sender)`: offered the `.own.` node *and* the `.member.` one.
+    Owner,
+    /// `region.isMember(sender)`: offered the `.member.` node only.
+    Member,
+    /// Neither: offered the bare node.
+    Stranger,
+}
+
+/// The sender's [`Role`] on `region`, or `None` for a sender who is not a player.
+///
+/// The `None` is Java's `!(getSender() instanceof Player)`, and it is why the ownership
+/// questions are not asked of a console or a command block: there is nobody to ask them
+/// about.
+fn sender_role(
+    sender: &CommandSender,
+    server: &Arc<Server>,
+    region: &Arc<ProtectedRegion>,
+) -> Option<Role> {
+    let handle = sender.as_player()?;
+    let player = PumpkinPlayer::new(handle, Arc::clone(server));
+    if region.is_owner(&player) {
+        Some(Role::Owner)
+    } else if region.is_member(&player) {
+        Some(Role::Member)
+    } else {
+        Some(Role::Stranger)
+    }
+}
+
+/// `hasPatternPermission` with the node lookup handed in.
+///
+/// The decision - which nodes, in which order - is separated from [`granted`] because
+/// that leaf needs a `CommandSender`, which is a host handle with no constructor off the
+/// server and so cannot be built in a test. Keeping the decision here lets it be driven
+/// with a stand-in for the lookup.
+///
+/// The three arms are Java's (`RegionPermissionModel.java:195-204`) and the order is
+/// observable: an owner is offered the `.own.` node before the `.member.` one.
+fn pattern_permission(perm: &str, id: &str, role: Role, held: impl Fn(&str) -> bool) -> bool {
+    let node = |suffix: &str| format!("{PREFIX}{REGION}.{perm}{suffix}{id}");
+    let nodes: Vec<String> = match role {
+        Role::Owner => vec![node(".own."), node(".member.")],
+        Role::Member => vec![node(".member.")],
+        Role::Stranger => vec![node(".")],
+    };
+    nodes.iter().any(|node| held(node))
+}
+
 /// Whether `sender` may do `perm` to `region`, port of
 /// `RegionPermissionModel#hasPatternPermission`.
 ///
@@ -111,20 +165,12 @@ pub(crate) fn has_pattern_permission(
 ) -> bool {
     // Non-players have full power. This is first in Java too, and it short-circuits before
     // the ownership questions, which the console could not answer.
-    let Some(handle) = sender.as_player() else {
+    let Some(role) = sender_role(sender, server, region) else {
         return true;
     };
-    let player = PumpkinPlayer::new(handle, Arc::clone(server));
-    let id = region.id().to_lowercase();
-    let node = |suffix: &str| format!("{PREFIX}{REGION}.{perm}{suffix}{id}");
-
-    if region.is_owner(&player) {
-        granted(sender, server, &node(".own.")) || granted(sender, server, &node(".member."))
-    } else if region.is_member(&player) {
-        granted(sender, server, &node(".member."))
-    } else {
-        granted(sender, server, &node("."))
-    }
+    pattern_permission(perm, &region.id().to_lowercase(), role, |node| {
+        granted(sender, server, node)
+    })
 }
 
 /// `maySetFlag`: `hasPatternPermission` over `flag.regions`.
@@ -141,6 +187,112 @@ pub(crate) fn may_set_flag(
     region: &Arc<ProtectedRegion>,
 ) -> bool {
     has_pattern_permission(sender, server, "flag.regions", region)
+}
+
+/// The value-specific `maySetFlag` with the node lookup handed in, i.e. [`pattern_permission`]
+/// over [`flag_value_node`].
+///
+/// There is **no** fallback here to the bare flag node or to `flag.regions`: a sender
+/// holding only `flag.regions.<id>` cannot set a flag to a value at all, which is the entire
+/// difference between this overload and [`may_set_flag`].
+fn flag_value_permission(
+    flag_name: &str,
+    value: Option<&str>,
+    id: &str,
+    role: Role,
+    held: impl Fn(&str) -> bool,
+) -> bool {
+    pattern_permission(&flag_value_node(flag_name, value), id, role, held)
+}
+
+/// The verb both value-aware flag checks build on: `flag.flags.<flag name>`
+/// (`RegionPermissionModel.java:144` and `:161`).
+///
+/// Shared with the FLAGS LIST's permission, which asks it with no value
+/// (`RegionCommands.java:1274`), so the two call sites cannot drift apart and leave the list
+/// offering flags the command would then refuse.
+pub(crate) fn flag_node(flag_name: &str) -> String {
+    format!("flag.flags.{}", flag_name.to_lowercase())
+}
+
+/// The verb for the value-specific check, `flag.flags.<flag name>.<sanitised value>`
+/// (`RegionPermissionModel.java:160-161`).
+///
+/// Java's own comment calls this "a WTF permission", and the shape is worth keeping
+/// exactly: the flag name comes first and the value is a *segment below* it, so
+/// `flag.flags.pvp.deny` is not `flag.flags.pvp` with something appended to the flag.
+fn flag_value_node(flag_name: &str, value: Option<&str>) -> String {
+    format!("{}.{}", flag_node(flag_name), sanitised_flag_value(value))
+}
+
+/// `value.trim().toLowerCase().replaceAll("[^a-z0-9]", "")`, cut to twenty characters,
+/// with Java's literal `unset` standing in for an absent value
+/// (`RegionPermissionModel.java:148-157`).
+///
+/// Reproduced step for step, because a subtly different normalisation here is the same
+/// hole as not checking at all: it would ask about a node an operator never granted and so
+/// refuse a legitimate use, or ask about one they did and let the other through. Two
+/// details are easy to get wrong and are therefore asserted in the tests:
+///
+/// * `unset` is Java's `else` branch — it stands for **no value given**, not for a value
+///   that sanitises away to nothing. A value of `!!!` leaves the node's value segment
+///   *empty* in Java, which is a node nobody can write in a permissions file and so falls to
+///   the operator default (`RegionPermissionModel.java:151` produces `""`, and the length
+///   check that follows does not replace it). `wg_core::internal::sanitise_flag_value`
+///   answers `unset` for that case instead; the two are not the same function.
+/// * The cut is by *sanitised* characters and happens last, so a 30-character value whose
+///   first 20 characters survive asks about those 20 (`RegionPermissionModel.java:152-154`).
+fn sanitised_flag_value(value: Option<&str>) -> String {
+    let Some(value) = value else {
+        return UNSET.to_string();
+    };
+    let cleaned: String = value
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|character| character.is_ascii_lowercase() || character.is_ascii_digit())
+        .collect();
+    // Java guards the cut with `length() > 20`; `take` is the same thing either way.
+    cleaned.chars().take(FLAG_VALUE_NODE_LIMIT).collect()
+}
+
+/// Java's `sanitizedValue.length() > 20` (`RegionPermissionModel.java:152`).
+const FLAG_VALUE_NODE_LIMIT: usize = 20;
+
+/// What a value of no value sanitises to (`RegionPermissionModel.java:156`).
+const UNSET: &str = "unset";
+
+/// `maySetFlag(region, flag, value)`: the check `RegionCommands.java:572` makes, once the
+/// flag has been resolved and before it is set, removed, or given a group.
+///
+/// It is a *second* permission, not a refinement of [`may_set_flag`], and Java asks for both
+/// in that order (`RegionCommands.java:538` then `:572`). On Bukkit the node is undeclared —
+/// `plugin.yml` has no `permissions:` block at all — so it answers from
+/// `Permission.DEFAULT_PERMISSION`, which is `OP`; [`granted`] supplies that same default
+/// here, which is what makes the check worth making rather than merely tidy.
+///
+/// `flag_name` is the flag's **canonical** name, because Java asks with `foundFlag.getName()`
+/// and not with what the player typed, and `value` is the value **as typed**, because Java
+/// checks the permission at `:572` before `setFlag` has parsed it into a `FlagValue` at
+/// `:600`. `None` is both "remove this flag" and Java's `-e`.
+#[must_use]
+pub(crate) fn may_set_flag_with_value(
+    sender: &CommandSender,
+    server: &Arc<Server>,
+    region: &Arc<ProtectedRegion>,
+    flag_name: &str,
+    value: Option<&str>,
+) -> bool {
+    let Some(role) = sender_role(sender, server, region) else {
+        return true;
+    };
+    flag_value_permission(
+        flag_name,
+        value,
+        &region.id().to_lowercase(),
+        role,
+        |node| granted(sender, server, node),
+    )
 }
 
 /// `maySetParent`: the permission has to hold for the child *and* for the parent.
@@ -222,6 +374,221 @@ mod tests {
         assert_eq!(
             format!("{PREFIX}{REGION}.select.{}", "Spawn".to_lowercase()),
             "worldguard:region.select.spawn"
+        );
+    }
+
+    /// Whether a sender holding exactly `held` may set `flag` to `value` on `spawn`.
+    ///
+    /// This drives the decision the live path makes, with the node lookup replaced by the
+    /// grants written out here, so what is asserted is the answer and not the shape of a
+    /// string: the node the code asks about is built by the code, and the node it has to
+    /// match is written out by hand.
+    fn may_set<S: AsRef<str>>(
+        held: &[S],
+        role: Role,
+        flag_name: &str,
+        value: Option<&str>,
+    ) -> bool {
+        flag_value_permission(flag_name, value, "spawn", role, |node| {
+            held.iter().any(|grant| grant.as_ref() == node)
+        })
+    }
+
+    /// The value is sanitised before it reaches the node, so `Deny!` and `deny` are one
+    /// permission and not two.
+    ///
+    /// `RegionPermissionModel.java:151` is `value.trim().toLowerCase().replaceAll("[^a-z0-9]",
+    /// "")`. Without it, an operator would have to grant one node per spelling of every
+    /// value, and — the other way round, which is worse — the value a player typed would
+    /// decide which node is asked, so a grant written for `deny` would not answer `Deny!`.
+    #[test]
+    fn a_value_is_sanitised_before_the_node_is_asked() {
+        let deny = ["worldguard:region.flag.flags.block-break.deny.spawn"];
+
+        assert!(may_set(&deny, Role::Stranger, "block-break", Some("deny")));
+        assert!(may_set(&deny, Role::Stranger, "block-break", Some("Deny!")));
+        assert!(may_set(
+            &deny,
+            Role::Stranger,
+            "block-break",
+            Some("  DENY  ")
+        ));
+        assert!(may_set(
+            &deny,
+            Role::Stranger,
+            "block-break",
+            Some("d-e-n-y")
+        ));
+
+        // The node asked about is not the value as it was typed, so a *different* value is
+        // still refused against a `deny` grant.
+        assert!(!may_set(
+            &deny,
+            Role::Stranger,
+            "block-break",
+            Some("allow")
+        ));
+        assert!(!may_set(
+            &deny,
+            Role::Stranger,
+            "block-break",
+            Some("denied")
+        ));
+    }
+
+    /// Java cuts the sanitised value at twenty characters
+    /// (`RegionPermissionModel.java:152-154`), so a long value and its own twenty-character
+    /// prefix are one permission.
+    #[test]
+    fn a_long_value_is_cut_to_twenty_sanitised_characters() {
+        let prefix = "abcdefghijklmnopqrst";
+        assert_eq!(
+            prefix.len(),
+            20,
+            "the cut has to be twenty characters to be a test"
+        );
+        let held = [format!("worldguard:region.flag.flags.pvp.{prefix}.spawn")];
+
+        assert!(
+            may_set(
+                &held,
+                Role::Stranger,
+                "pvp",
+                Some(&format!("{prefix}and-more"))
+            ),
+            "a value longer than twenty characters must answer to the node its prefix builds"
+        );
+        assert!(may_set(&held, Role::Stranger, "pvp", Some(prefix)));
+        assert!(
+            may_set(&held, Role::Stranger, "pvp", Some(&format!("{prefix}x"))),
+            "the twenty-first sanitised character is past the cut, so it cannot matter"
+        );
+        assert!(
+            !may_set(&held, Role::Stranger, "pvp", Some(&"z".repeat(21))),
+            "a value whose first twenty sanitised characters differ is a different node"
+        );
+    }
+
+    /// Removing a flag is a value of no value, and Java spells that `unset`
+    /// (`RegionPermissionModel.java:156`) rather than leaving the node's value empty.
+    #[test]
+    fn removing_a_flag_asks_for_the_literal_unset() {
+        let unset = ["worldguard:region.flag.flags.pvp.unset.spawn"];
+        assert!(may_set(&unset, Role::Stranger, "pvp", None));
+
+        // A value grant does not answer a removal.
+        let valued = ["worldguard:region.flag.flags.pvp.deny.spawn"];
+        assert!(!may_set(&valued, Role::Stranger, "pvp", None));
+    }
+
+    /// The flag name is lowercased into the node
+    /// (`RegionPermissionModel.java:161`), and the host matches the namespace
+    /// case-sensitively, so a node spelled any other way is not this node.
+    #[test]
+    fn the_flag_name_is_lowercased_into_the_node() {
+        let held = ["worldguard:region.flag.flags.block-break.deny.spawn"];
+        assert!(may_set(&held, Role::Stranger, "Block-Break", Some("deny")));
+        assert!(!may_set(
+            &["worldguard:region.flag.flags.BLOCK-BREAK.deny.spawn"],
+            Role::Stranger,
+            "Block-Break",
+            Some("deny")
+        ));
+    }
+
+    /// The check this whole port was missing: `flag.regions.<id>` is the *first* of the two
+    /// permissions and does not imply the second.
+    ///
+    /// Java asks both — `maySetFlag(existing)` and then
+    /// `maySetFlag(existing, foundFlag, value)` (`RegionCommands.java:538` and `:572`) — and
+    /// the second is an undeclared node on Bukkit, so it falls to `DEFAULT_PERMISSION` and
+    /// only an operator holds it. Asking only the first lets anybody granted
+    /// `flag.regions.spawn` set *any* flag to *any* value on that region.
+    #[test]
+    fn holding_only_the_regions_node_does_not_allow_any_flag_or_value() {
+        let held = ["worldguard:region.flag.regions.spawn"];
+        for flag_name in ["block-break", "pvp", "build", "teleport", "entry"] {
+            for value in [
+                None,
+                Some("deny"),
+                Some("allow"),
+                Some("-1"),
+                Some("  ALLOW  "),
+            ] {
+                assert!(
+                    !may_set(&held, Role::Stranger, flag_name, value),
+                    "worldguard:region.flag.regions.spawn must not by itself allow \
+                     {flag_name} = {value:?}"
+                );
+            }
+        }
+    }
+
+    /// Ownership still widens the *value* node, because it widens whichever node the check
+    /// is about (`hasPatternPermission` is the same method either way).
+    #[test]
+    fn ownership_widens_the_value_node_as_it_does_any_other() {
+        let own = ["worldguard:region.flag.flags.pvp.allow.own.spawn"];
+        assert!(may_set(&own, Role::Owner, "pvp", Some("allow")));
+        assert!(!may_set(&own, Role::Member, "pvp", Some("allow")));
+
+        let member = ["worldguard:region.flag.flags.pvp.allow.member.spawn"];
+        assert!(may_set(&member, Role::Owner, "pvp", Some("allow")));
+        assert!(may_set(&member, Role::Member, "pvp", Some("allow")));
+        assert!(!may_set(&member, Role::Stranger, "pvp", Some("allow")));
+    }
+
+    /// The two flag permissions are different nodes and neither stands in for the other.
+    ///
+    /// `maySetFlag` is overloaded in Java: the flag name is appended to `flag.flags.` by the
+    /// *value* overload and by the flag overload alike, and the value adds one more segment
+    /// on top (`RegionPermissionModel.java:141-162`). The FLAGS LIST uses the flag-only
+    /// form (`RegionCommands.java:1274`), so the two call sites must not be merged, and
+    /// neither may fall back to the other.
+    #[test]
+    fn the_flag_node_and_the_value_node_are_not_each_other() {
+        let flag_only = ["worldguard:region.flag.flags.pvp.spawn"];
+        let value_only = ["worldguard:region.flag.flags.pvp.allow.spawn"];
+        let value = Some("allow");
+
+        assert!(
+            pattern_permission("flag.flags.pvp", "spawn", Role::Stranger, |node| {
+                flag_only.contains(&node)
+            }),
+            "the flag-only form is the node the FLAGS LIST asks about"
+        );
+        assert!(
+            !flag_value_permission("pvp", value, "spawn", Role::Stranger, |node| {
+                flag_only.contains(&node)
+            }),
+            "holding the flag node must not set a value"
+        );
+        assert!(
+            !pattern_permission("flag.flags.pvp", "spawn", Role::Stranger, |node| {
+                value_only.contains(&node)
+            }),
+            "holding a value node must not answer the FLAGS LIST's flag-only node"
+        );
+    }
+
+    /// The spellings, so a change to either is visible on its own and not only through a
+    /// grant list that happens to contain the answer.
+    #[test]
+    fn the_value_node_is_the_one_java_builds() {
+        assert_eq!(
+            flag_value_node("block-break", Some("Deny!")),
+            "flag.flags.block-break.deny"
+        );
+        assert_eq!(
+            flag_value_node("Block-Break", None),
+            "flag.flags.block-break.unset"
+        );
+        assert_eq!(
+            format!(
+                "{PREFIX}{REGION}.{}.spawn",
+                flag_value_node("pvp", Some("deny"))
+            ),
+            "worldguard:region.flag.flags.pvp.deny.spawn"
         );
     }
 }

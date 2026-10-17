@@ -509,9 +509,38 @@ impl CommandHandler for Flag {
             return unknown_flag(&sender, &*registry, &region, &flag_name);
         };
 
+        // Java's *second* flag check, `maySetFlag(existing, foundFlag, value)` at
+        // `RegionCommands.java:572` — a separate permission from the `flag.regions` one
+        // above, and the one that makes that check worth anything. The node it asks about
+        // carries the flag name and the sanitised value
+        // (`RegionPermissionModel.java:147-162`), and on Bukkit it is undeclared, so it
+        // falls to `Permission.DEFAULT_PERMISSION`: only an operator holds it. Asking just
+        // the first node lets anybody granted `worldguard:region.flag.regions.<id>` set
+        // **any** flag to **any** value on that region.
+        //
+        // Java puts it here for two reasons that are both load-bearing. It is *after* the
+        // resolution above, because the node is built from `foundFlag.getName()` rather
+        // than from what the player typed; and it is *before* everything below, which is
+        // why one call covers all three of Java's branches — a value, a removal
+        // (`value == null`, so the node's value is `unset`) and the `-g` group form — and
+        // why the flag list for an unknown flag is still reachable without it.
+        //
+        // The value is the one as typed, because Java checks at `:572` before `setFlag` has
+        // parsed it into a `FlagValue` at `:600`.
+        let value = word(&args, "value");
+        if !crate::perms::may_set_flag_with_value(
+            &sender,
+            &crate::platform().server(),
+            &region,
+            flag.name(),
+            value.as_deref(),
+        ) {
+            return fail(crate::region_ops::NO_PERMISSION);
+        }
+
         // No `value` argument clears the flag, which is how WorldEdit's `-v` with nothing
         // after it behaves and how `flag` is removed at all.
-        let value = match word(&args, "value") {
+        let value = match value {
             None => None,
             Some(text) => {
                 // LocationFlag#parseInput reads context.getPlayerSender() in *both*
@@ -602,7 +631,7 @@ fn unknown_flag(
             crate::perms::has_pattern_permission(
                 sender,
                 &server,
-                &format!("flag.flags.{}", flag.name().to_lowercase()),
+                &crate::perms::flag_node(flag.name()),
                 region,
             )
         })
@@ -960,6 +989,60 @@ mod tests {
     use std::collections::BTreeMap;
     use wg_core::protection::flags::{RegionGroup, SimpleFlagRegistry, State};
     use wg_core::util::vector::BlockVector3;
+
+    /// `/rg flag` has to ask for the value-specific node as well as `flag.regions`.
+    ///
+    /// `maySetFlag` is overloaded in Java and `RegionCommands#flag` calls both forms:
+    /// `maySetFlag(existing)` at `:538` asks `flag.regions.<id>`, and
+    /// `maySetFlag(existing, foundFlag, value)` at `:572` asks
+    /// `flag.flags.<flag>.<sanitised value>.<id>`. Only the first of those is checkable
+    /// from the node list in `nodes.rs`, and it is enough to set *any* flag to *any* value,
+    /// so the second call is asserted to be here rather than left to review. It cannot be
+    /// exercised any other way: a `CommandSender` is a host handle with no constructor off
+    /// the server, so a handler cannot be run from a test.
+    #[test]
+    fn the_flag_command_asks_for_the_value_specific_node() {
+        let handler = flag_handler();
+
+        assert!(
+            handler.contains("may_set_flag_with_value("),
+            "/rg flag never asks for `flag.flags.<flag>.<value>.<id>`, so anybody holding \
+             only `worldguard:region.flag.regions.<id>` can set any flag to any value:\n{}",
+            handler
+        );
+        // Java asks the value check after the flag has been resolved, because the node is
+        // built from the flag's canonical name rather than from what the player typed.
+        let resolved = handler
+            .find("let Some(flag) = registry.get(")
+            .expect("/rg flag does not resolve the flag name");
+        let asked = handler
+            .find("may_set_flag_with_value(")
+            .expect("the value-specific check is missing");
+        assert!(
+            resolved < asked,
+            "the value-specific check has to come after the flag is resolved, or it is \
+             asked about a name the player typed"
+        );
+    }
+
+    /// The body of `impl CommandHandler for Flag`.
+    ///
+    /// The first line that closes the block at the left margin ends the handler, so this
+    /// stops before anything that follows it.
+    fn flag_handler() -> String {
+        let source = include_str!("region_ops.rs");
+        let head = source
+            .split('\n')
+            .take_while(|line| line.trim() != "#[cfg(test)]")
+            .collect::<Vec<&str>>()
+            .join("\n");
+        let start = head
+            .find("impl CommandHandler for Flag {")
+            .expect("the /rg flag handler");
+        let rest = &head[start..];
+        let end = rest.find("\n}\n").expect("the end of the handler");
+        rest[..end].to_string()
+    }
 
     /// A one-block cuboid with the given id and priority, parented to `parent`.
     fn region(
