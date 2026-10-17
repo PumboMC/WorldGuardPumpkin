@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = ["crates/wg-core", "crates/wg-pumpkin"]
+
+[workspace.package]
+version = "7.0.20"
+edition = "2024"
+rust-version = "1.96"
+license = "LGPL-3.0-or-later"
+
+[workspace.dependencies]
+uuid = { version = "1.28", default-features = false, features = ["serde", "std"] }
+serde = { version = "1.0", default-features = false, features = ["derive", "std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+# `wasm32-wasip2` debug builds exceed the wasm function-local limit; release
+# keeps `handle_event`'s frame small enough to validate.
+opt-level = "s"
+panic = "abort"

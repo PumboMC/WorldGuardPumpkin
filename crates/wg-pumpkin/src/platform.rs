@@ -1,0 +1,205 @@
+//! The Pumpkin implementation of [`WorldGuardPlatform`].
+//!
+//! This is the single seam between `wg-core` and the server: worlds, players,
+//! configuration storage and region persistence are all reached through it.
+//!
+//! Everything here is synchronous. That is not a simplification — Pumpkin runs
+//! plugin code under a single global admission lock, so there is no safe way to
+//! park work on a task and have the rest of the plugin observe it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pumpkin_plugin_api::server::Server;
+use wg_core::local_player::{Actor, GameMode, LocalPlayer};
+use wg_core::platform::WorldGuardPlatform;
+use wg_core::protection::managers::{DirectoryYamlDriver, RegionContainer};
+use wg_core::text::TextComponent;
+
+use crate::player::online_players;
+use crate::text as wg_text;
+
+/// Minecraft's overworld build bounds.
+///
+/// Pumpkin's `world` resource exposes no height accessors, so region Y bounds
+/// and the height migration use the vanilla 1.18+ values for every dimension.
+/// A world built with custom generator bounds will be judged against these.
+const DEFAULT_MIN_Y: i32 = -64;
+const DEFAULT_MAX_Y: i32 = 319;
+
+/// The Pumpkin platform.
+pub struct PumpkinPlatform {
+    /// Shared by every [`PumpkinPlayer`], which needs it to resolve a teleport
+    /// destination world. `Server` is a WIT handle and is not `Clone`.
+    server: Arc<Server>,
+    config_dir: PathBuf,
+    regions: Arc<RegionContainer>,
+    /// Loaded once during `new`; each world's file is then read on first use.
+    config: Arc<wg_core::config::ConfigurationManager>,
+}
+
+impl PumpkinPlatform {
+    /// Build the platform against a server handle and the plugin's data folder.
+    pub fn new(
+        server: Server,
+        config_dir: PathBuf,
+        flags: Arc<wg_core::protection::flags::registry::SimpleFlagRegistry>,
+    ) -> Self {
+        let server = Arc::new(server);
+        let regions = Arc::new(RegionContainer::new());
+
+        let mut config = wg_core::config::ConfigurationManager::new(&config_dir);
+        let worlds: Vec<String> = server
+            .get_all_worlds()
+            .iter()
+            .map(crate::player::world_resource_name)
+            .collect();
+        if let Err(error) = config.load(&worlds) {
+            wg_core::world_guard::log_warning(&format!("failed to load configuration: {error}"));
+        }
+        let config = Arc::new(config);
+
+        // Load a `regions.yml` for every world the server knows about.
+        //
+        // WorldGuard does this lazily, on first query. Doing it eagerly is
+        // equivalent here because the plugin only runs once the server has
+        // finished loading its worlds, and it means a corrupt region file is
+        // reported at startup rather than on the player's first block break.
+        let driver =
+            DirectoryYamlDriver::new(config_dir.join("regions"), "regions.yml", flags.clone());
+        for world in server.get_all_worlds() {
+            let name = crate::player::world_resource_name(&world);
+            if let Err(error) = regions.load(&name, driver.get(&name)).load(flags.as_ref()) {
+                wg_core::world_guard::log_warning(&format!(
+                    "failed to load regions for world '{name}': {error}"
+                ));
+            }
+        }
+
+        Self {
+            server,
+            config_dir,
+            regions,
+            config,
+        }
+    }
+
+    /// The server handle, shared with every [`crate::player::PumpkinPlayer`].
+    pub fn server(&self) -> Arc<Server> {
+        self.server.clone()
+    }
+
+    /// The loaded configuration, keyed by world.
+    pub fn configuration(&self) -> Arc<wg_core::config::ConfigurationManager> {
+        self.config.clone()
+    }
+}
+
+impl std::fmt::Debug for PumpkinPlatform {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PumpkinPlatform")
+            .field("config_dir", &self.config_dir)
+            .finish()
+    }
+}
+
+impl WorldGuardPlatform for PumpkinPlatform {
+    fn platform_name(&self) -> &'static str {
+        "Pumpkin"
+    }
+
+    fn platform_version(&self) -> String {
+        env!("CARGO_PKG_VERSION").to_string()
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.config_dir.clone()
+    }
+
+    fn load(&self) {
+        self.broadcast_notification_raw("&eWorldGuard has been reloaded.");
+    }
+
+    fn unload(&self) {
+        self.regions.save_all();
+    }
+
+    fn default_game_mode(&self) -> GameMode {
+        GameMode::Survival
+    }
+
+    fn broadcast_notification_raw(&self, message: &str) {
+        self.server.broadcast(message);
+    }
+
+    fn broadcast_notification_component(&self, component: &TextComponent) {
+        for player in self.server.get_all_players() {
+            player.send_system_message(wg_text::to_pumpkin(component), false);
+        }
+    }
+
+    fn world_names(&self) -> Vec<String> {
+        self.server
+            .get_all_worlds()
+            .iter()
+            .map(crate::player::world_resource_name)
+            .collect()
+    }
+
+    fn world_min_y(&self, _world: &str) -> i32 {
+        DEFAULT_MIN_Y
+    }
+
+    fn world_max_y(&self, _world: &str) -> i32 {
+        DEFAULT_MAX_Y
+    }
+
+    fn spawn_protection_bounds(&self, _world: &str) -> Option<((i32, i32), (i32, i32))> {
+        // Pumpkin exposes no server-level spawn-protection radius, and the
+        // vanilla `spawn-protection` gamerule is not reachable from a plugin.
+        // Without a radius WorldGuard protects nothing, so this reports none.
+        None
+    }
+
+    fn check_bypass(&self, player: &dyn LocalPlayer, _world: &str) -> bool {
+        // Port of `WorldGuardPlatform#hasPermission`: the sender needs
+        // `worldguard.bypass` in the world being checked.
+        player.has_permission("worldguard.bypass")
+    }
+
+    fn match_players(
+        &self,
+        _source: &Arc<dyn Actor>,
+        filter: &str,
+    ) -> Result<Vec<Arc<dyn LocalPlayer>>, String> {
+        let online = online_players(&self.server);
+        // `@name` is an exact match; anything else is a prefix, matching
+        // `StringMatcher`'s use of the server's own `getPlayer`.
+        if let Some(exact) = filter.strip_prefix('@') {
+            return Ok(online
+                .into_iter()
+                .filter(|p| p.name().eq_ignore_ascii_case(exact))
+                .collect());
+        }
+        if filter.eq_ignore_ascii_case("*") {
+            return Ok(online);
+        }
+        Ok(online
+            .into_iter()
+            .filter(|p| p.name().to_lowercase().starts_with(&filter.to_lowercase()))
+            .collect())
+    }
+
+    fn replace_macros(&self, actor: &Arc<dyn Actor>, message: &str) -> String {
+        // Port of `StringMatcher#replaceMacros`: `%player%` is the sender's
+        // name, `%world%` the world they are in.
+        let world = actor.world_name().unwrap_or_default();
+        message
+            .replace("%player%", &actor.name())
+            .replace("%world%", &world)
+    }
+
+    fn region_container(&self) -> Arc<RegionContainer> {
+        self.regions.clone()
+    }
+}

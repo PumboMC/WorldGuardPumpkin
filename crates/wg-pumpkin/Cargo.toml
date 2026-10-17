@@ -1,0 +1,61 @@
+[package]
+name = "wg-pumpkin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "WorldGuard for PumpkinMC: region-based building protection, as a Pumpkin WASM plugin."
+
+[lib]
+# `register_plugin!` exports a raw core-wasm symbol, so the crate has to be a
+# `cdylib` for `cargo component` to turn it into a component.
+crate-type = ["cdylib"]
+
+[dependencies]
+# Paths are relative to this file (`<repo>/crates/wg-pumpkin`), so they point
+# at a Pumpkin checkout that is a sibling of this repository. Override with
+# `--config 'dependencies...'` or by editing these two paths if yours differs.
+pumpkin-plugin-api = { path = "../../../Pumpkin-release/crates/pumpkin-plugin-api" }
+wg-core = { path = "../wg-core" }
+uuid.workspace = true
+
+[package.metadata.component]
+# BUILD THIS PLUGIN AGAINST THE SAME PUMPKIN COMMIT AS THE SERVER.
+#
+# Both paths above must resolve to the same commit as the server binary. There is
+# no negotiation: the host type-checks a component's exports against its own WIT
+# when it loads, so a plugin built from the wrong commit is rejected before
+# `init-plugin` runs - no command registers, no event binds, and nothing in the
+# plugin is testable. The failure reads
+# "Plugin was built against a different iteration of the API".
+#
+# `v0.1` is a directory name, not a version contract. Pumpkin edits the contents
+# of `crates/pumpkin-plugin-wit/v0.1` without renaming it, so "v0.1" proves
+# nothing, and neither does the version string - both of these commits report
+# `0.2.0+26.3-26.51`:
+#
+#   official release   tag `0.2.0+26.3-26.51`   204a94ed8   20 Sep
+#   master             b0c48b2d7   12 Oct, and later
+#
+# They differ by 1,790 lines *inside* the same `v0.1` tree, including two added
+# fields on `block-burn-event-data`. `handle-event` takes the whole `Event` enum,
+# so that one changed record breaks every plugin, not only ones that use it.
+# This is why `pumpkin-plugin-api` and this `target` must be switched together.
+#
+# Both paths are moving checkouts. Check what they actually resolved to before
+# trusting a build:
+#
+#   git -C ../../../Pumpkin rev-parse --short HEAD
+#
+# An earlier comment here claimed to be "verified against 204a94ed" while
+# pointing at `../../../Pumpkin`, which had since moved to master. The claim went
+# stale silently. Check the commit, not the version.
+#
+# The two lines are source-compatible - the changes were additive - so switching
+# is a change to both paths and needs no code change.
+#
+#   git -C ../../../Pumpkin checkout 204a94ed8
+#
+# The host accepts both v0.1 and v0.2 components, but the SDK crate is still
+# bound to v0.1, so the component target has to match it.
+target = { path = "../../../Pumpkin-release/crates/pumpkin-plugin-wit/v0.1" }

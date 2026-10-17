@@ -1,0 +1,15 @@
+[package]
+name = "wg-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Platform-independent core of the WorldGuard port for PumpkinMC (regions, flags, sessions, config)."
+
+[dependencies]
+uuid.workspace = true
+# Java's `java.text.Normalizer.Form.NFC`, used by `com.sk89q.worldguard.util.Normal`.
+unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
+
+[features]
+default = []

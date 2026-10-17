@@ -1,0 +1,450 @@
+//! Adapters binding Pumpkin's player handles to the `wg-core` SPI.
+//!
+//! WorldGuard talks to players through `LocalPlayer` (a `BukkitPlayer` in the
+//! Java version). Pumpkin's `player` resource is a WIT handle, so every method
+//! here is a forwarding call plus whatever conversion the two type systems need.
+//!
+//! ## Accessors Pumpkin does not expose
+//!
+//! Several `LocalPlayer` methods have no counterpart on Pumpkin's `player`
+//! resource: there is no health or food-level accessor (only the `heal`,
+//! `damage` and `kill` commands), no fire-tick or fall-distance accessor, and
+//! no disconnect — `ban` is the only removal primitive on the handle.
+//!
+//! Rather than silently returning plausible-looking fiction, each of those
+//! returns the vanilla default and documents it. The flags that drive them
+//! (`heal`, `time-lock`, `weather-lock`, `invincible`) therefore become
+//! no-ops. This is a gap against the Java plugin, not a deliberate choice.
+
+use std::sync::Arc;
+
+use pumpkin_plugin_api::player::Player;
+use pumpkin_plugin_api::server::Server;
+use pumpkin_plugin_api::world::World;
+use uuid::Uuid;
+use wg_core::local_player::{Actor, GameMode, LocalPlayer, WeatherType};
+use wg_core::text::TextComponent;
+use wg_core::util::locations::Location;
+
+use crate::text as wg_text;
+
+/// The world name Pumpkin reports for a player's current world.
+fn world_name(player: &Player) -> String {
+    world_resource_name(&player.get_world())
+}
+
+/// Pumpkin reports worlds by dimension (`minecraft:overworld`); WorldGuard
+/// stores them by the folder name (`world`). Strip the namespace so the two
+/// agree.
+pub fn world_resource_name(world: &World) -> String {
+    let name = world.get_name();
+    match name.split_once(':') {
+        Some((namespace, rest)) if namespace == "minecraft" => rest.to_string(),
+        _ => name,
+    }
+}
+
+/// Translate a `wg-core` game mode into Pumpkin's.
+fn to_pumpkin_gamemode(mode: GameMode) -> pumpkin_plugin_api::common::GameMode {
+    match mode {
+        GameMode::Survival => pumpkin_plugin_api::common::GameMode::Survival,
+        GameMode::Creative => pumpkin_plugin_api::common::GameMode::Creative,
+        GameMode::Adventure => pumpkin_plugin_api::common::GameMode::Adventure,
+        GameMode::Spectator => pumpkin_plugin_api::common::GameMode::Spectator,
+    }
+}
+
+/// Translate Pumpkin's game mode into `wg-core`'s.
+///
+/// The two enums differ only in that Pumpkin carries cases Bukkit has no
+/// equivalent for; those fall back to Survival.
+fn from_pumpkin_gamemode(mode: pumpkin_plugin_api::common::GameMode) -> GameMode {
+    use pumpkin_plugin_api::common::GameMode as P;
+    match mode {
+        P::Survival => GameMode::Survival,
+        P::Creative => GameMode::Creative,
+        P::Adventure => GameMode::Adventure,
+        P::Spectator => GameMode::Spectator,
+    }
+}
+
+/// A Pumpkin player seen as a `wg-core` [`LocalPlayer`].
+///
+/// The server handle is kept alongside the player because `teleport` needs a
+/// `world` reference and the `world` resource does not carry one back.
+pub struct PumpkinPlayer {
+    player: Player,
+    /// `Server` is a WIT handle and is not `Clone`, so it is shared by `Arc`.
+    server: Arc<Server>,
+}
+
+impl PumpkinPlayer {
+    /// Wrap a Pumpkin player handle.
+    pub fn new(player: Player, server: Arc<Server>) -> Self {
+        Self { player, server }
+    }
+
+    /// Take the handle back.
+    ///
+    /// A Pumpkin `player` owns its target and cannot be cloned out, so an event
+    /// handler that moved one out of a record has to hand it back before
+    /// returning that record. Callers that need a second reference use
+    /// [`wg_core::session::SessionManager::has_bypass_for`], which asks about a
+    /// player's bypass by uuid and so never needs a second handle.
+    pub fn into_handle(self) -> Player {
+        self.player
+    }
+}
+
+impl std::fmt::Debug for PumpkinPlayer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PumpkinPlayer")
+            .field("name", &self.player.get_name())
+            .finish()
+    }
+}
+
+impl LocalPlayer for PumpkinPlayer {
+    fn name(&self) -> String {
+        self.player.get_name()
+    }
+
+    fn unique_id(&self) -> Uuid {
+        pumpkin_plugin_api::uuid::to_string(self.player.get_id())
+            .parse()
+            .unwrap_or(Uuid::nil())
+    }
+
+    fn world_name(&self) -> String {
+        world_name(&self.player)
+    }
+
+    fn location(&self) -> Location {
+        let (x, y, z) = self.player.get_position();
+        Location {
+            extent: self.world_name(),
+            x,
+            y,
+            z,
+            yaw: self.player.get_yaw(),
+            pitch: self.player.get_pitch(),
+        }
+    }
+
+    fn has_permission(&self, permission: &str) -> bool {
+        self.player.has_permission(permission)
+    }
+
+    fn has_group(&self, group: &str) -> bool {
+        // Pumpkin's permission model is a flat node set with no group concept,
+        // so this reports false rather than pretending otherwise.
+        let _ = group;
+        false
+    }
+
+    fn kick(&self, message: &str) {
+        // `player` exposes no disconnect. `ban` is the only removal primitive
+        // and it is not a substitute, so this does nothing.
+        let _ = message;
+    }
+
+    fn ban(&self, message: &str) {
+        self.player
+            .ban(pumpkin_plugin_api::player::BanPlayerOptions {
+                reason: Some(legacy(message)),
+                source: Some("WorldGuard".to_string()),
+                expires_at_utc: None,
+                duration_seconds: None,
+                kick_if_online: true,
+                log_to_console: true,
+            });
+    }
+
+    // ---- Not exposed by the Pumpkin player resource -------------------------
+    // Each of these returns the vanilla default rather than a fabricated
+    // value, so a flag that reads one back sees a coherent (if inert) world.
+
+    fn health(&self) -> f64 {
+        20.0
+    }
+
+    fn set_health(&self, _health: f64) {}
+
+    fn max_health(&self) -> f64 {
+        20.0
+    }
+
+    fn food_level(&self) -> i32 {
+        20
+    }
+
+    fn set_food_level(&self, _level: i32) {}
+
+    fn saturation(&self) -> f64 {
+        5.0
+    }
+
+    fn set_saturation(&self, _saturation: f64) {}
+
+    fn exhaustion(&self) -> f64 {
+        0.0
+    }
+
+    fn set_exhaustion(&self, _exhaustion: f64) {}
+
+    fn fire_ticks(&self) -> i32 {
+        0
+    }
+
+    fn set_fire_ticks(&self, _ticks: i32) {}
+
+    fn reset_fall_distance(&self) {}
+
+    fn player_weather(&self) -> WeatherType {
+        WeatherType::Clear
+    }
+
+    fn set_player_weather(&self, _weather: WeatherType) {}
+
+    fn reset_player_weather(&self) {}
+
+    fn is_player_time_relative(&self) -> bool {
+        true
+    }
+
+    fn player_time_offset(&self) -> i64 {
+        0
+    }
+
+    fn set_player_time(&self, _time: i64, _relative: bool) {}
+
+    fn reset_player_time(&self) {}
+
+    // ------------------------------------------------------------------------
+
+    fn game_mode(&self) -> GameMode {
+        from_pumpkin_gamemode(self.player.get_gamemode())
+    }
+
+    fn set_game_mode(&self, mode: GameMode) {
+        self.player.set_gamemode(to_pumpkin_gamemode(mode));
+    }
+
+    fn teleport(&self, location: &Location, success: Option<&str>, fail: Option<&str>) {
+        let Some(world) = self.server.get_world_by_name(&location.extent) else {
+            if let Some(fail) = fail {
+                self.print_raw(fail);
+            }
+            return;
+        };
+        let _ = self.player.teleport(
+            (location.x, location.y, location.z),
+            Some(location.yaw),
+            Some(location.pitch),
+            world,
+        );
+        if let Some(success) = success {
+            self.print_raw(success);
+        }
+    }
+
+    fn print_raw(&self, message: &str) {
+        self.player.send_system_message(legacy(message), false);
+    }
+
+    fn print_component(&self, component: &TextComponent) {
+        self.player
+            .send_system_message(wg_text::to_pumpkin(component), false);
+    }
+
+    fn print_debug(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Debug,
+            &self.player.get_name(),
+            message,
+        );
+    }
+
+    fn print_info(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Info,
+            &self.player.get_name(),
+            message,
+        );
+    }
+
+    fn print_warning(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Warn,
+            &self.player.get_name(),
+            message,
+        );
+    }
+
+    fn print_error(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Error,
+            &self.player.get_name(),
+            message,
+        );
+    }
+
+    fn send_title(&self, title: &str, subtitle: Option<&str>) {
+        self.player.show_title(legacy(title));
+        if let Some(subtitle) = subtitle {
+            self.player.show_subtitle(legacy(subtitle));
+        }
+    }
+}
+
+/// Log a message prefixed with the sender's name.
+fn log_with_prefix(level: pumpkin_plugin_api::logging::LogLevel, name: &str, message: &str) {
+    pumpkin_plugin_api::logging::log(level, &format!("{name}: {message}"));
+}
+
+/// Build a Pumpkin text component from a legacy section-sign string.
+pub fn legacy(message: &str) -> pumpkin_plugin_api::text::TextComponent {
+    pumpkin_plugin_api::text::TextComponent::from_legacy_string(message)
+}
+
+/// A command sender seen as a `wg-core` [`Actor`].
+///
+/// Console and command blocks are not players, so they get a separate adapter
+/// rather than an uninhabited `PumpkinPlayer`.
+pub struct PumpkinActor {
+    name: String,
+    /// `None` for console, command blocks and other non-player senders.
+    player: Option<Arc<dyn LocalPlayer>>,
+    /// Kept separately so a non-player sender can still report a world, which
+    /// `%world%` macro expansion needs.
+    world: Option<String>,
+    is_admin: bool,
+}
+
+impl PumpkinActor {
+    /// A named sender with no player behind it.
+    ///
+    /// Used where an `Actor` is needed only for message expansion -- the deny
+    /// path, for instance -- and where the underlying handle cannot be lent
+    /// out, because a Pumpkin `player` owns its target and is not `Clone`.
+    pub fn named(name: impl Into<String>, world: Option<String>, is_admin: bool) -> Self {
+        Self {
+            name: name.into(),
+            player: None,
+            world,
+            is_admin,
+        }
+    }
+
+    /// A player sender.
+    pub fn from_player(player: Arc<dyn LocalPlayer>, is_admin: bool) -> Self {
+        let world = player.world_name();
+        let name = player.name();
+        Self {
+            name,
+            player: Some(player),
+            world: Some(world),
+            is_admin,
+        }
+    }
+}
+
+impl std::fmt::Debug for PumpkinActor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PumpkinActor")
+            .field("name", &self.name)
+            .field("player", &self.player.is_some())
+            .finish()
+    }
+}
+
+impl Actor for PumpkinActor {
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn is_player(&self) -> bool {
+        self.player.is_some()
+    }
+
+    fn unique_id(&self) -> Option<Uuid> {
+        self.player.as_ref().map(|p| p.unique_id())
+    }
+
+    fn world_name(&self) -> Option<String> {
+        self.world.clone()
+    }
+
+    fn location(&self) -> Option<Location> {
+        self.player.as_ref().map(|p| p.location())
+    }
+
+    fn has_permission(&self, permission: &str) -> bool {
+        self.player
+            .as_ref()
+            .is_some_and(|p| p.has_permission(permission))
+    }
+
+    fn is_admin(&self) -> bool {
+        self.is_admin
+    }
+
+    fn as_player(&self) -> Option<Arc<dyn LocalPlayer>> {
+        self.player.clone()
+    }
+
+    fn print_raw(&self, message: &str) {
+        match &self.player {
+            Some(player) => player.print_raw(message),
+            None => log_with_prefix(
+                pumpkin_plugin_api::logging::LogLevel::Info,
+                &self.name,
+                message,
+            ),
+        }
+    }
+
+    fn print_component(&self, component: &TextComponent) {
+        match &self.player {
+            Some(player) => player.print_component(component),
+            None => log_with_prefix(
+                pumpkin_plugin_api::logging::LogLevel::Info,
+                &self.name,
+                &wg_text::to_legacy_string(component),
+            ),
+        }
+    }
+
+    fn print_info(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Info,
+            &self.name,
+            message,
+        );
+    }
+
+    fn print_warning(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Warn,
+            &self.name,
+            message,
+        );
+    }
+
+    fn print_error(&self, message: &str) {
+        log_with_prefix(
+            pumpkin_plugin_api::logging::LogLevel::Error,
+            &self.name,
+            message,
+        );
+    }
+}
+
+/// Build a `LocalPlayer` for every online player on `server`.
+pub fn online_players(server: &Arc<Server>) -> Vec<Arc<dyn LocalPlayer>> {
+    server
+        .get_all_players()
+        .into_iter()
+        .map(|p| Arc::new(PumpkinPlayer::new(p, server.clone())) as Arc<dyn LocalPlayer>)
+        .collect()
+}
