@@ -93,6 +93,18 @@ impl CommandHandler for ListRegions {
         _server: pumpkin_plugin_api::Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
+        // `RegionPermissionModel#mayList` (`RegionCommands.java:471`). It is a plain plugin
+        // node rather than a per-region one, so there is no region to resolve a pattern
+        // against. Java asks `mayList(ownedBy)` and this tree has no `-p`, so `ownedBy` is
+        // null and that is the no-argument form: `worldguard.region.list`.
+        //
+        // Checked before the region manager is fetched, which is what Java's order amounts
+        // to: `checkWorld` and then the permission, with `checkRegionManager` after it.
+        let server = crate::platform().server();
+        if !crate::perms::has_plugin_permission(&sender, &server, "region.list") {
+            return crate::regions::fail(crate::region_ops::NO_PERMISSION);
+        }
+
         let platform = crate::platform();
         let actor = actor_of(&sender);
         let manager = match platform
@@ -145,6 +157,10 @@ impl CommandHandler for ListRegions {
 /// (`getRegionContainer().reload()`, `:115`), and reports to the **sender only**
 /// (`:117`).
 ///
+/// The permission is `@CommandPermissions({"worldguard.reload"})`
+/// (`WorldGuardCommands.java:90`), which the host has no annotation for, so the check the
+/// annotation would have made is made at the top of the handler instead.
+///
 /// Two differences are forced by the files this lives in, and neither is silent:
 ///
 /// * The configuration cannot be reloaded from here. `ConfigurationManager::load` takes
@@ -164,6 +180,19 @@ impl CommandHandler for Reload {
         _server: pumpkin_plugin_api::Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
+        // `@CommandPermissions({"worldguard.reload"})` at `WorldGuardCommands.java:90`, which
+        // Bukkit's framework enforces before the method body runs. Nothing is unloaded until
+        // this has passed.
+        //
+        // `perms::has_plugin_permission` takes the node without the `worldguard:` prefix
+        // because it adds that itself, so this asks for `worldguard:reload` — which is
+        // `nodes::RELOAD`, and is Java's spelling rather than the `worldguard:admin.reload`
+        // this port used to register.
+        let server = crate::platform().server();
+        if !crate::perms::has_plugin_permission(&sender, &server, "reload") {
+            return crate::regions::fail(crate::region_ops::NO_PERMISSION);
+        }
+
         let platform = crate::platform();
         // Persist first, so a region edited in memory is not lost when the files on disk
         // are read back over it. This is Java's `WorldGuardPlatform#unload`.
@@ -228,22 +257,35 @@ impl CommandHandler for Help {
 /// Register a command root under `node`.
 ///
 /// `node` is the bare suffix: the host prefixes it with the plugin name. A node
-/// that already contains a colon is passed through unchanged.
+/// that already contains a colon is passed through unchanged, so `nodes::resolved`
+/// is the single place that decides which of the two it is.
 fn register(context: &Context, command: pumpkin_plugin_api::command::Command, node: &str) {
     // Infallible on this host, but the node is what decides whether the command
     // is visible at all, so the node is asserted against the namespace here
     // rather than left to be discovered in game.
+    let resolved = crate::nodes::resolved(node);
     debug_assert!(
-        crate::nodes::is_own(&format!(
-            "{}{node}",
-            format_args!("{}:", crate::nodes::NAMESPACE)
-        )),
-        "the command root '{node}' would resolve outside the plugin namespace"
+        crate::nodes::is_own(&resolved),
+        "the command root '{node}' would resolve to '{resolved}', which is outside the {}: namespace",
+        crate::nodes::NAMESPACE
     );
     context.register_command(command, node);
 }
 
 /// Register both command roots.
+///
+/// Both are registered against [`crate::nodes::USE`] and against nothing else. Java
+/// declares no permission on `/rg` or `/wg` (`ProtectionCommands.java:38-44`), nor on
+/// `/wg version` or `/wg help` (`WorldGuardCommands.java:80`), so every sender has to
+/// reach those — and this host can express "a requirement", not "no requirement", so the
+/// requirement is a node whose default is `Allow`.
+///
+/// **The root therefore gates nothing, and every subcommand must ask for its own node in
+/// its handler.** That is already the shape of this port — the `may*` calls in
+/// [`crate::claims`], [`crate::members`], [`crate::regions`], [`crate::region_ops`] and
+/// [`crate::region_players`], and the two in this file — and
+/// `every_node_is_either_a_command_root_or_a_handler_check` below fails the build if a node
+/// is registered without one of them.
 pub fn register_all(context: &Context) {
     register_regions(context);
     register_wg(context);
@@ -345,7 +387,30 @@ fn register_regions(context: &Context) {
             )
             .execute(crate::region_ops::Flag),
     )
-    .then(CommandNode::literal("f").execute(crate::region_ops::Flags))
+    // `f` is Java's alias for `flag`, not for the read-only listing: `flag` is declared
+    // `aliases = {"flag", "f"}` (`RegionCommands.java:510`) and the listing is a separate
+    // `flagHelper` with `aliases = "flags"` (`:653`). `f` used to reach `region_ops::Flags`,
+    // so `/rg f spawn block-break deny` did not even parse — the literal had no `<id>` under
+    // it — and a bare `/rg f` printed a flag listing, which is the job of `/rg flags`.
+    // Mirrored from the `flag` branch above, children and all, rather than aliased onto it:
+    // `CommandNode::then` is a name-keyed insert, so one node cannot stand for two names.
+    .then(
+        CommandNode::literal("f")
+            .then(
+                region_id(crate::region_ops::Flag).then(
+                    CommandNode::argument("flag", &ArgumentType::String(StringType::Quotable))
+                        .execute(crate::region_ops::Flag)
+                        .then(
+                            CommandNode::argument(
+                                "value",
+                                &ArgumentType::String(StringType::Greedy),
+                            )
+                            .execute(crate::region_ops::Flag),
+                        ),
+                ),
+            )
+            .execute(crate::region_ops::Flag),
+    )
     .then(
         CommandNode::literal("setpriority")
             .then(
@@ -669,7 +734,7 @@ fn register_regions(context: &Context) {
             .execute(crate::regions::Shrink),
     );
 
-    register(context, command, crate::nodes::REGION_ROOT);
+    register(context, command, crate::nodes::USE);
 }
 
 /// Register `/wg`.
@@ -690,7 +755,7 @@ fn register_wg(context: &Context) {
         ],
     }));
 
-    register(context, command, crate::nodes::ADMIN_ROOT);
+    register(context, command, crate::nodes::USE);
 }
 
 #[cfg(test)]
@@ -845,25 +910,209 @@ mod tests {
         );
     }
 
+    /// A node the plugin registers has to be *reached by something*.
+    ///
+    /// `nodes::ALL` is the list an operator reads to decide what to grant. An entry nothing
+    /// ever asks about is a promise the plugin does not keep: the node resolves, a grant of
+    /// it appears to do nothing, and the only sign of the mistake is a player being refused.
+    ///
+    /// This defect survived a full audit of the permission list, because the audit compared
+    /// `ALL` against the *list of nodes* and never against the *tree* — so
+    /// `worldguard:admin.reload` could be registered, described as "Allows /wg reload", and
+    /// never checked, and `/wg reload` could be reachable by anybody while the operator's
+    /// permissions file said otherwise.
+    ///
+    /// So every entry has to be one of exactly two things:
+    ///
+    /// * a command root — the argument to a `register_command` call, which is the only
+    ///   requirement the host can attach (`plugin/api/context.rs:167-183`); or
+    /// * a node a handler asks for — the string argument of a `perms::has_plugin_permission`
+    ///   call, which is how every other check in this crate is written.
+    ///
+    /// The per-region nodes are not exempt from this and are the reason it matters: they
+    /// cannot be registered at all, so `perms::granted` supplies Java's `OP` default for
+    /// them, and the only thing standing between a player and somebody else's build is one
+    /// of these checks.
+    #[test]
+    fn every_node_is_either_a_command_root_or_a_handler_check() {
+        let roots = root_nodes();
+        let checked = handler_checked_nodes();
+
+        assert!(
+            !roots.is_empty(),
+            "the scan found no command root, so it would pass on an empty tree"
+        );
+        assert!(
+            !checked.is_empty(),
+            "the scan found no `has_plugin_permission` call, so nothing could ever pass"
+        );
+
+        for (node, description) in crate::nodes::ALL {
+            assert!(
+                checked.iter().any(|asked| asked == node) || roots.iter().any(|root| root == node),
+                "{node} ({description}) is registered but nothing reaches it. It is neither a \
+                 command root nor the argument of a `perms::has_plugin_permission` call, so \
+                 granting it does nothing. Either hand it to `register_command` or ask for it \
+                 in the handler."
+            );
+        }
+    }
+
+    /// The nodes the two command roots are actually registered against.
+    ///
+    /// Read out of the `register(...)` calls rather than from [`crate::nodes`], because a
+    /// constant is not proof: the roots were once `REGION_ROOT` and `ADMIN_ROOT` while the
+    /// nodes behind them were op-2, which is what hid `/wg version` from everybody.
+    fn root_nodes() -> Vec<String> {
+        let constants = node_constants();
+        let source = code_under_test();
+
+        let mut roots = Vec::new();
+        let mut at = 0;
+        while let Some(offset) = source[at..].find("register(") {
+            let start = at + offset;
+            let tail = &source[start..];
+            let Some(end) = end_of_call(tail) else {
+                break;
+            };
+            // The third argument is the node. `end_of_call` points just *past* the closing
+            // parenthesis, which would otherwise be glued onto that argument.
+            roots.extend(
+                tail[..end - 1]
+                    .split(',')
+                    .skip(2)
+                    .filter_map(|argument| resolve_node(argument, &constants)),
+            );
+            at = start + "register(".len();
+        }
+        roots
+    }
+
+    /// Every node a `perms::has_plugin_permission` call anywhere in the crate asks for.
+    ///
+    /// Every module that owns a command handler is included, because the whole point is
+    /// that a check may live anywhere — two of the five nodes are asked for outside this
+    /// file, in `claims.rs`.
+    fn handler_checked_nodes() -> Vec<String> {
+        let constants = node_constants();
+        let source = collapsed(&crate_handler_source());
+
+        let open = "perms::has_plugin_permission(";
+        let mut checked = Vec::new();
+        let mut at = 0;
+        while let Some(offset) = source[at..].find(open) {
+            let start = at + offset;
+            let tail = &source[start..];
+            let Some(end) = end_of_call(tail) else {
+                break;
+            };
+            let call = &tail[..end];
+
+            // A quoted node: `has_plugin_permission` takes it without the namespace,
+            // because `perms::PREFIX` adds that, so `"region.claim"` is the node
+            // `worldguard:region.claim`.
+            for quoted in call.split('"').skip(1).step_by(2) {
+                checked.push(format!("{}:{quoted}", crate::nodes::NAMESPACE));
+            }
+            // Or the constant: `crate::nodes::REGION_CLAIM`.
+            for rest in call.split("nodes::").skip(1) {
+                let name: String = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                checked.extend(
+                    constants
+                        .iter()
+                        .find(|(declared, _)| *declared == name)
+                        .map(|(_, node)| node.clone()),
+                );
+            }
+
+            at = start + open.len();
+        }
+        checked
+    }
+
+    /// Every module of the crate that owns a command handler, without comments or tests.
+    fn crate_handler_source() -> String {
+        [
+            include_str!("commands.rs"),
+            include_str!("claims.rs"),
+            include_str!("members.rs"),
+            include_str!("region_ops.rs"),
+            include_str!("region_players.rs"),
+            include_str!("regions.rs"),
+        ]
+        .iter()
+        .map(|whole| blank_comments(&without_tests(whole)))
+        .collect::<Vec<String>>()
+        .join("\n")
+    }
+
+    /// The node a reference to one resolves to.
+    ///
+    /// Two spellings are in use for the same thing: `crate::nodes::REGION_CLAIM`, resolved
+    /// through `nodes.rs`, and a bare `"region.claim"`, which is what
+    /// `perms::has_plugin_permission` takes. A check written either way has to be found, or
+    /// the test fails on correct code.
+    fn resolve_node(reference: &str, constants: &[(String, String)]) -> Option<String> {
+        let reference = reference.trim();
+        let declared = reference
+            .strip_prefix("crate::nodes::")
+            .or_else(|| reference.strip_prefix("nodes::"))
+            .and_then(|name| {
+                constants
+                    .iter()
+                    .find(|(declared, _)| declared == name)
+                    .map(|(_, node)| node.clone())
+            });
+        if let Some(node) = declared {
+            return Some(node);
+        }
+        reference
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once('"'))
+            .map(|(node, _)| format!("{}:{node}", crate::nodes::NAMESPACE))
+    }
+
+    /// Every `pub const NAME: &str = "..."` in `nodes.rs`, as `(name, node)`.
+    ///
+    /// Needed because the roots and the checks are written as constants. Each node constant
+    /// is one such line, which is what keeps this to a single pass over the file.
+    fn node_constants() -> Vec<(String, String)> {
+        blank_comments(include_str!("nodes.rs"))
+            .lines()
+            .filter_map(|line| {
+                let rest = line.trim().strip_prefix("pub const ")?;
+                let (name, rest) = rest.split_once(": &str = \"")?;
+                let value = rest.split_once('"')?;
+                Some((name.to_string(), value.0.to_string()))
+            })
+            .collect()
+    }
+
     /// The code this module governs: everything before the test module, with comments
     /// blanked out.
-    ///
-    /// Everything after the *last* marker is dropped, because the tests name the very text
-    /// they search for and would otherwise match themselves. Comments go too, so prose
-    /// quoting code is not scanned as code.
     fn code_under_test() -> String {
-        let whole = include_str!("commands.rs");
-        let marker = "#[cfg(test)]";
+        blank_comments(&without_tests(include_str!("commands.rs")))
+    }
 
-        // Split on a whole line rather than by substring: this module itself contains the
-        // marker as a string literal, so a plain `rsplit_once` would keep the tests and
-        // have them match their own search text.
-        let head = whole
+    /// Everything before the *first* whole-line `#[cfg(test)]`, which is the test module.
+    ///
+    /// Split on a whole line rather than by substring: a module's tests contain the marker
+    /// as a string literal, so a plain `rsplit_once` would keep them and have them match
+    /// their own search text.
+    fn without_tests(whole: &str) -> String {
+        whole
             .split('\n')
-            .take_while(|line| line.trim() != marker)
+            .take_while(|line| line.trim() != "#[cfg(test)]")
             .collect::<Vec<&str>>()
-            .join("\n");
+            .join("\n")
+    }
 
+    /// Comment text replaced by spaces, so prose quoting code is not scanned as code and a
+    /// commented-out line cannot satisfy an assertion.
+    fn blank_comments(head: &str) -> String {
         head.lines()
             .map(|line| match line.find("//") {
                 Some(at) => {
@@ -875,6 +1124,27 @@ mod tests {
             })
             .collect::<Vec<String>>()
             .join("\n")
+    }
+
+    /// Runs of whitespace collapsed to one space.
+    ///
+    /// A permission check is written across several lines whenever the arguments are long,
+    /// so a search for a whole call has to read the file as one string to see it.
+    fn collapsed(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut pending_space = false;
+        for character in source.chars() {
+            if character.is_whitespace() {
+                pending_space = true;
+                continue;
+            }
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(character);
+        }
+        out
     }
 
     struct ArgumentCall<'a> {

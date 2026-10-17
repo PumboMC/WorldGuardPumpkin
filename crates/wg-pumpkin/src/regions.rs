@@ -59,8 +59,28 @@ fn sender_name(sender: &CommandSender) -> String {
     sender.get_name()
 }
 
+/// Why there is no region manager, split the way Java splits it.
+///
+/// `checkWorld` (`RegionCommandsBase.java:86-112`) is the first of the two checks and it
+/// is the one that answers a sender who is not standing in a world: with no `-w` to read,
+/// only a `LocalPlayer` has a world to fall back on. `checkRegionManager` (`:292-309`)
+/// runs afterwards and has its own sentence for a world whose region data never loaded.
+/// They are two different faults and are not merged into one message here.
+pub(crate) fn no_manager_reason(sender_is_player: bool) -> &'static str {
+    if sender_is_player {
+        // `RegionCommandsBase.java:303-304`, reached when `getRegionContainer().get(world)`
+        // is null.
+        "Region data failed to load for this world. Please ask a server administrator to read the logs to identify the reason."
+    } else {
+        // `RegionCommandsBase.java:107-111`, which builds
+        // `"Please specify " + "the world with -" + flag + " world_name."` with `flag` = 'w'.
+        "Please specify the world with -w world_name."
+    }
+}
+
 /// The region manager for the sender's world.
 pub(crate) fn manager_of(sender: &CommandSender) -> Result<Arc<RegionManager>, CommandError> {
+    let reason = no_manager_reason(sender.as_player().is_some());
     let world = sender
         .world()
         .map(|world| crate::player::world_resource_name(&world))
@@ -68,9 +88,7 @@ pub(crate) fn manager_of(sender: &CommandSender) -> Result<Arc<RegionManager>, C
     crate::platform()
         .region_container()
         .get(&world)
-        .ok_or(CommandError::CommandFailed(legacy(
-            "WorldGuard is not tracking this world.",
-        )))
+        .ok_or(CommandError::CommandFailed(legacy(reason)))
 }
 
 /// Fetch the sender's selection, or explain why there isn't one.
@@ -126,27 +144,38 @@ pub(crate) fn warn_about_save_failures(sender: &CommandSender) {
 
 /// Warn when a region is too flat to be what the player meant.
 ///
-/// Port of `RegionCommandsBase#warnAboutDimensions`, which sends this to the *debug* channel
-/// rather than to the player: it is a note for a server owner reading a log, and printing it
-/// to chat on every `//define` would be noise. The height it reports is `max.y - min.y + 1`,
-/// which is the inclusive count rather than the difference.
+/// Port of `RegionCommandsBase#warnAboutDimensions` (`:359-366`). Java sends this through
+/// `Actor#printDebug` — a channel aimed at the sender, not at the log — and this host
+/// offers no equivalent from a `CommandSender`, so it goes to the server log at info
+/// level instead. The height reported is `max.y - min.y + 1`, the inclusive count rather
+/// than the difference, and a `GlobalProtectedRegion` never warns.
 pub(crate) fn warn_about_dimensions(sender: &CommandSender, region: &Arc<ProtectedRegion>) {
-    use wg_core::protection::regions::RegionType;
-    if region.region_type() == RegionType::Global {
-        return;
-    }
-    let (min, max) = (region.minimum_point(), region.maximum_point());
-    if max.y - min.y <= 2 {
+    if let Some(warning) = dimensions_warning(region) {
         pumpkin_plugin_api::logging::log(
             pumpkin_plugin_api::logging::LogLevel::Info,
-            &format!(
-                "[WorldGuard] (Warning: The height of the region '{}' was {} block(s).)",
-                region.id(),
-                max.y - min.y + 1
-            ),
+            &format!("[WorldGuard] {warning}"),
         );
         let _ = sender;
     }
+}
+
+/// The sentence [`warn_about_dimensions`] logs, or `None` when the region is tall enough.
+///
+/// `RegionCommandsBase.java:365` is
+/// `"(Warning: The height of the region was " + (height + 1) + " block(s).)"`: no region
+/// id, no brackets, and the height is the inclusive block count.
+fn dimensions_warning(region: &Arc<ProtectedRegion>) -> Option<String> {
+    use wg_core::protection::regions::RegionType;
+    if region.region_type() == RegionType::Global {
+        return None;
+    }
+    let (min, max) = (region.minimum_point(), region.maximum_point());
+    (max.y - min.y <= 2).then(|| {
+        format!(
+            "(Warning: The height of the region was {} block(s).)",
+            max.y - min.y + 1
+        )
+    })
 }
 
 /// Tell a player that their new region is now protected, once.
@@ -308,4 +337,64 @@ fn resize(sender: &CommandSender, args: &ConsumedArgs, out: bool) -> Result<i32,
     let verb = if out { "expanded" } else { "shrunk" };
     sender.send_message(legacy(&format!("Region '{}' {verb}.", region.id())));
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sender who is not standing in a world is asked to name one, which is a
+    /// different fault from a world whose region data never loaded.
+    ///
+    /// `checkWorld` answers `"Please specify " + "the world with -" + flag + " world_name."`
+    /// with `flag` = `'w'` (`RegionCommandsBase.java:107-111`); `checkRegionManager`
+    /// answers its own sentence a hundred lines later (`:303-304`). This port used to
+    /// answer `"WorldGuard is not tracking this world."` for both, which describes
+    /// neither.
+    #[test]
+    fn the_two_reasons_for_having_no_manager_are_different_sentences() {
+        assert_eq!(
+            no_manager_reason(false),
+            "Please specify the world with -w world_name."
+        );
+        assert_eq!(
+            no_manager_reason(true),
+            "Region data failed to load for this world. Please ask a server administrator to read the logs to identify the reason."
+        );
+    }
+
+    /// `warnAboutDimensions` names no region.
+    ///
+    /// `RegionCommandsBase.java:365` is
+    /// `"(Warning: The height of the region was " + (height + 1) + " block(s).)"` — the id
+    /// is not part of it. The height is `max.y - min.y + 1`, the inclusive count.
+    #[test]
+    fn the_flat_region_warning_carries_the_height_and_no_id() {
+        let region = ProtectedRegion::cuboid(
+            "spawn",
+            BlockVector3::new(0, 10, 0),
+            BlockVector3::new(9, 11, 9),
+        )
+        .expect("a cuboid");
+        assert_eq!(
+            dimensions_warning(&region),
+            Some("(Warning: The height of the region was 2 block(s).)".to_string())
+        );
+    }
+
+    /// A tall region warns about nothing, and a global one never does.
+    #[test]
+    fn only_a_flat_region_warns_about_its_height() {
+        let tall = ProtectedRegion::cuboid(
+            "spawn",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(9, 9, 9),
+        )
+        .expect("a cuboid");
+        assert_eq!(dimensions_warning(&tall), None);
+        assert_eq!(
+            dimensions_warning(&ProtectedRegion::global(GLOBAL_ID).expect("a global region")),
+            None
+        );
+    }
 }

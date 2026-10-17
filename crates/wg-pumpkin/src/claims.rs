@@ -45,14 +45,25 @@ fn region_from_selection(
     sender: &CommandSender,
     id: &str,
 ) -> Result<Arc<ProtectedRegion>, CommandError> {
+    let (min, max) = selection_bounds(sender)?;
+    ProtectedRegion::cuboid(id, min, max)
+        .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))
+}
+
+/// The two corners of the sender's WorldEdit selection, as `checkRegionFromSelection`
+/// reads them.
+///
+/// Shared with `/rg redefine`, which in 7.0.20 resizes a region to the sender's selection
+/// and takes no position arguments (`RegionCommands.java:186-190`, `:208-212`). Java only
+/// accepts a cuboid or a polygon there (`RegionCommandsBase.java:319-329`); a polygonal
+/// selection is reduced to its bounding box, which is the one place this port is looser
+/// than Java and it is left as it was rather than grown here.
+pub(crate) fn selection_bounds(
+    sender: &CommandSender,
+) -> Result<(BlockVector3, BlockVector3), CommandError> {
     let selection = selection_of(sender)?;
     let ((x0, y0, z0), (x1, y1, z1)) = selection.cuboid_bounds();
-    ProtectedRegion::cuboid(
-        id,
-        BlockVector3::new(x0, y0, z0),
-        BlockVector3::new(x1, y1, z1),
-    )
-    .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))
+    Ok((BlockVector3::new(x0, y0, z0), BlockVector3::new(x1, y1, z1)))
 }
 
 /// Java's `checkRegionDoesNotExist`: refuse rather than rename.
@@ -190,15 +201,15 @@ impl CommandHandler for Claim {
 /// `/rg define <id> [<owner1> ...]`
 ///
 /// Aliases `define`, `def`, `d` and `create`. Java's usage is
-/// `<id> [-f] [<owner1> [<owner2> [<owners...>]]]`; neither switch is expressible in this
-/// tree, so `-g` (make it a `__global__`-style whole-world region) and `-n` (resolve owners
-/// by name only) are not offered.
+/// `[-w <world>] <id> [<owner1> [<owner2> [<owners...>]]]` and its flags are `ngw:`; none
+/// of the switches is expressible in this tree, so `-g` (make it a `__global__`-style
+/// whole-world region) and `-n` (resolve owners by name only) are not offered.
 ///
-/// Port of `RegionCommands#define`. Note that Java does *not* make the sender an owner when
-/// no names are given — `RegionAdder#addOwnersFromCommand` only reads a list when there is
-/// one — so `/rg define spawn` on its own produces an ownerless region, and only someone
-/// holding the `remove` permission for it can delete it. That is reproduced rather than
-/// tidied up.
+/// Port of `RegionCommands#define`. Note that Java does *not* make the sender an owner, and
+/// does not even give it the first name typed: `RegionAdder#addOwnersFromCommand(args, 2)`
+/// starts at positional index 2, so `/rg define spawn alice` produces an ownerless region
+/// and `/rg define spawn alice bob` one whose only owner is `bob`. See [`owner_names`].
+/// That is reproduced rather than tidied up.
 pub struct Define;
 
 impl CommandHandler for Define {
@@ -259,13 +270,29 @@ impl CommandHandler for Define {
 
 /// The owner names after the id, split the way Java's `@ArgList` splits them.
 fn owners_of(args: &ConsumedArgs) -> Vec<String> {
-    word(args, "owners")
-        .map(|rest| {
-            rest.split_whitespace()
-                .map(str::to_owned)
-                .filter(|name| !name.is_empty())
-                .collect()
-        })
+    owner_names(word(args, "owners").as_deref())
+}
+
+/// The owner names `/rg define` actually resolves, given this tree's greedy tail.
+///
+/// Java reads them *positionally*, and the position is one higher than it looks.
+/// `RegionCommands#define` takes the id at index 0 (`RegionCommands.java:147`) and then
+/// calls `task.addOwnersFromCommand(args, 2)` (`:163`), which is
+/// `if (args.argsLength() >= namesIndex) setOwnersInput(args.getSlice(namesIndex))`
+/// (`RegionAdder.java:66-71`). `getSlice(2)` is everything from index 2 on, so the name
+/// at index 1 — the first name after the id — is never read.
+///
+/// This tree's greedy `owners` argument begins at index 1, so losing its first name is
+/// what lands it in the same place. The consequence is reproduced rather than corrected:
+/// `/rg define spawn alice` makes an OWNERLESS region, because the slice is empty,
+/// `DomainInputResolver#call` iterates an empty input and returns an empty domain, and
+/// `RegionAdder#call` adds nothing to it. `/rg define spawn alice bob` makes one with
+/// `bob` as its only owner. There is no error on either path.
+///
+/// `MemberCommands` is *not* affected: it uses `getParsedPaddedSlice(1, 0)`
+/// (`MemberCommands.java:57,89,166,209`), which does start at index 1.
+fn owner_names(tail: Option<&str>) -> Vec<String> {
+    tail.map(|rest| rest.split_whitespace().skip(1).map(str::to_owned).collect())
         .unwrap_or_default()
 }
 
@@ -277,4 +304,28 @@ fn player_of_named(name: &str) -> Option<Arc<PumpkinPlayer>> {
         .into_iter()
         .find(|player| player.get_name() == name)?;
     Some(Arc::new(PumpkinPlayer::new(handle, server)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `/rg define` reads its owners from positional index **2**, so the first name
+    /// after the id is silently dropped.
+    ///
+    /// `RegionCommands#define` takes the id at index 0 (`RegionCommands.java:147`) and
+    /// then calls `task.addOwnersFromCommand(args, 2)` (`:163`), which is
+    /// `if (args.argsLength() >= namesIndex) setOwnersInput(args.getSlice(namesIndex))`
+    /// (`RegionAdder.java:66-71`). `getSlice(2)` is everything from index 2 on, so the
+    /// name at index 1 is never looked at. This tree's greedy `owners` argument begins
+    /// at index 1, so it has to lose its first name to land in the same place.
+    #[test]
+    fn define_drops_the_first_owner_because_java_starts_at_index_two() {
+        // No owners at all: the slice is empty and the region comes out ownerless.
+        assert_eq!(owner_names(None), Vec::<String>::new());
+        assert_eq!(owner_names(Some("alice")), Vec::<String>::new());
+        // One name: java reads `alice bob` as `[bob]`, never `[alice, bob]`.
+        assert_eq!(owner_names(Some("alice bob")), vec!["bob"]);
+        assert_eq!(owner_names(Some("alice bob carol")), vec!["bob", "carol"]);
+    }
 }

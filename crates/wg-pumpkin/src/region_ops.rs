@@ -36,16 +36,19 @@ use crate::regions::fail;
 pub(crate) const NO_PERMISSION: &str = "You don't have permission to do that.";
 
 /// The region manager for the sender's world, or the reason there isn't one.
+///
+/// Java's `checkWorld` (`RegionCommandsBase.java:86-112`) and `checkRegionManager`
+/// (`:292-309`) are two checks and this is both of them, in Java's order; the two
+/// sentences are kept apart by [`crate::regions::no_manager_reason`].
 pub(crate) fn manager_of(sender: &CommandSender) -> Result<Arc<RegionManager>, CommandError> {
+    let reason = crate::regions::no_manager_reason(sender.as_player().is_some());
     let world = sender
         .world()
         .map(|world| crate::player::world_resource_name(&world))
         .unwrap_or_default();
     WorldGuardPlatform::region_container(crate::platform().as_ref())
         .get(&world)
-        .ok_or(CommandError::CommandFailed(legacy(
-            "WorldGuard is not tracking this world.",
-        )))
+        .ok_or(CommandError::CommandFailed(legacy(reason)))
 }
 
 /// Port of `RegionCommandsBase#checkRegionId`.
@@ -197,21 +200,6 @@ pub(crate) fn integer(args: &ConsumedArgs, key: &str) -> Result<i64, CommandErro
             text.trim().parse::<i64>().map_err(|_| not_a_number())
         }
         _ => Err(missing()),
-    }
-}
-
-/// Read a block position argument.
-pub(crate) fn block_position(
-    args: &ConsumedArgs,
-    key: &str,
-) -> Result<wg_core::util::vector::BlockVector3, CommandError> {
-    match args.get_value(key) {
-        Arg::BlockPos(position) => Ok(wg_core::util::vector::BlockVector3::new(
-            position.x, position.y, position.z,
-        )),
-        _ => Err(CommandError::CommandFailed(legacy(&format!(
-            "'{key}' must be a block position."
-        )))),
     }
 }
 
@@ -841,11 +829,15 @@ fn is_descendant(manager: &RegionManager, candidate: &str, ancestor: &str) -> bo
     false
 }
 
-/// `/rg redefine <id> <pt1> <pt2>`
+/// `/rg redefine <id>`
 ///
-/// Aliases `redefine`, `update` and `move`. Java's usage is `<id> [-r] <pt1> <pt2>`; the
-/// `-r` (reselect the sender into the region afterwards) is not expressible here and is
-/// ignored.
+/// Aliases `redefine`, `update` and `move`. Java's usage is `[-w <world>] <id>`
+/// (`RegionCommands.java:186-190`): there are **no** position arguments, and the new
+/// shape comes from the sender's WorldEdit selection through `checkRegionFromSelection`
+/// -> `checkSelection` (`RegionCommands.java:208-212`, `RegionCommandsBase.java:317-333`
+/// and `:260-272`), the same helper `/rg claim` and `/rg define` use. The
+/// `<id> <pt1> <pt2>` form and the `-r` switch belong to WorldGuard 6.x and are gone in
+/// 7.0.20. `-w` and `-g` are not expressible in this tree.
 #[derive(Clone, Copy)]
 pub struct Redefine;
 
@@ -857,13 +849,15 @@ impl CommandHandler for Redefine {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let Some(id) = word(&args, "id") else {
-            return fail("Usage: /rg redefine <id> <pt1> <pt2>");
+            return fail("Usage: /rg redefine <id>");
         };
-        let first = block_position(&args, "pt1")?;
-        let second = block_position(&args, "pt2")?;
 
         let manager = manager_of(&sender)?;
         let region = existing_region(&manager, &id, false)?;
+        // Java checks the permission after the lookup and before the selection is read
+        // (`RegionCommands.java:201-204`), so a region the sender cannot even see is
+        // reported as missing rather than forbidden, and a player without the node is not
+        // told to make a selection first.
         if !crate::perms::has_pattern_permission(
             &sender,
             &crate::platform().server(),
@@ -872,13 +866,19 @@ impl CommandHandler for Redefine {
         ) {
             return fail(crate::region_ops::NO_PERMISSION);
         }
+
+        // `checkRegionFromSelection(sender, id)` (`:208`). Java builds a fresh region
+        // here and copies the existing one's flags, owners, members and parent onto it
+        // (`region.copyFrom(existing)`), then hands it to `RegionAdder`; resizing the
+        // region already in the manager keeps all of that by construction.
+        let (first, second) = crate::claims::selection_bounds(&sender)?;
         region
             .redefine(first, second)
             .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
         save_regions(&manager)?;
 
-        // `RegionCommands.java:224`. The two corners are not repeated here: Java reports that the
-        // area changed, and the caller can read the bounds back with `/rg info`.
+        // `RegionCommands.java:224`. The corners are not repeated here: Java reports that
+        // the area changed, and the caller can read the bounds back with `/rg info`.
         sender.send_message(legacy(&format!(
             "Region '{}' has been updated with a new area.",
             region.id()
@@ -949,6 +949,17 @@ impl CommandHandler for Save {
         _server: pumpkin_plugin_api::Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
+        // Java gates this on `mayForceSaveRegions()` (`RegionCommands.java:930`), node
+        // `worldguard:region.save`. The check has to be in the handler rather than on the
+        // node because the host attaches a permission to the ROOT of a registered command
+        // and nothing else (`plugin/api/context.rs:212-215`) - the root is
+        // `worldguard:use`, which every sender holds, because Java declares no permission
+        // on `/rg` either. So without this line `/rg save` is a button any player can press.
+        if !crate::perms::has_plugin_permission(&sender, &crate::platform().server(), "region.save")
+        {
+            return fail(crate::region_ops::NO_PERMISSION);
+        }
+
         let container = WorldGuardPlatform::region_container(crate::platform().as_ref());
         container.save_all();
         // `RegionCommands.java:963`. This tree has no `-w`, so this is Java's all-worlds
@@ -972,6 +983,16 @@ impl CommandHandler for Load {
         _server: pumpkin_plugin_api::Server,
         _args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
+        // Java gates this on `mayForceLoadRegions()` (`RegionCommands.java:870`), node
+        // `worldguard:region.load`. In-handler for the same reason as `/rg save` above:
+        // the host can only hang a permission off the registered root, and that root is
+        // the node every sender holds. A reload discards every unsaved region edit, so an
+        // ungated one is the most destructive button in the command.
+        if !crate::perms::has_plugin_permission(&sender, &crate::platform().server(), "region.load")
+        {
+            return fail(crate::region_ops::NO_PERMISSION);
+        }
+
         let registry = wg_core::world_guard::installed_flag_registry()
             .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
         crate::platform().region_container().reload(&*registry);
@@ -1030,18 +1051,47 @@ mod tests {
     /// The first line that closes the block at the left margin ends the handler, so this
     /// stops before anything that follows it.
     fn flag_handler() -> String {
+        handler_body("impl CommandHandler for Flag {")
+    }
+
+    /// The body of the `CommandHandler` impl that opens with `marker`.
+    fn handler_body(marker: &str) -> String {
         let source = include_str!("region_ops.rs");
         let head = source
             .split('\n')
             .take_while(|line| line.trim() != "#[cfg(test)]")
             .collect::<Vec<&str>>()
             .join("\n");
-        let start = head
-            .find("impl CommandHandler for Flag {")
-            .expect("the /rg flag handler");
+        let start = head.find(marker).unwrap_or_else(|| panic!("{marker}"));
         let rest = &head[start..];
         let end = rest.find("\n}\n").expect("the end of the handler");
         rest[..end].to_string()
+    }
+
+    /// `/rg redefine` takes an id and nothing else: the new shape comes from the sender's
+    /// WorldEdit selection.
+    ///
+    /// Java's usage is `[-w <world>] <id>` (`RegionCommands.java:186-190`) and the
+    /// region is built by `checkRegionFromSelection` (`RegionCommands.java:208-212`),
+    /// which reads the session selection through `checkSelection`
+    /// (`RegionCommandsBase.java:317-333`, `:260-272`). There are no position arguments.
+    /// The `<id> <pt1> <pt2>` form with a `-r` switch is WorldGuard 6.x.
+    #[test]
+    fn redefine_takes_an_id_and_a_selection_rather_than_two_corners() {
+        let handler = handler_body("impl CommandHandler for Redefine {");
+
+        assert!(
+            !handler.contains("block_position(") && !handler.contains("\"pt1\""),
+            "/rg redefine still reads two block positions, which Java 7.0.20 does not \
+             accept:\n{}",
+            handler
+        );
+        assert!(
+            handler.contains("selection_bounds("),
+            "/rg redefine has to take its new shape from the sender's WorldEdit selection \
+             (`checkRegionFromSelection`), the way /rg claim and /rg define do:\n{}",
+            handler
+        );
     }
 
     /// A one-block cuboid with the given id and priority, parented to `parent`.

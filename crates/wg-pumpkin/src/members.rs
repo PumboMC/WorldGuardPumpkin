@@ -38,6 +38,34 @@ fn names(args: &ConsumedArgs) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Java's `usage` for one of the four commands.
+///
+/// The framework renders this itself when the argument count is too low, so it is the
+/// bare annotation and never carries a `Usage:` prefix — Java contains no such string.
+/// `removemember` (`:148`) and `removeowner` (`:191`) both say `<owners...>`; that is a
+/// copy-and-paste slip in Java's own annotations and is reproduced rather than corrected.
+fn usage(owners: bool, add: bool) -> &'static str {
+    if add && !owners {
+        "<id> <members...>"
+    } else {
+        "<id> <owners...>"
+    }
+}
+
+/// What the remove pair says when it is given no names to remove.
+///
+/// `MemberCommands.java:169-171` and `:212-214` throw
+/// `"List some names to remove, or use -a to remove all."` The add pair has no such
+/// sentence: `min = 2` (`:47`, `:79`) means the framework never lets the handler run
+/// without a name, and answers the short line with its usage annotation instead.
+fn missing_names_message(owners: bool, add: bool) -> &'static str {
+    if add {
+        usage(owners, add)
+    } else {
+        "List some names to remove, or use -a to remove all."
+    }
+}
+
 /// Shared body of the four commands.
 ///
 /// `owners` picks the domain and `add` the direction. The four differ in nothing else, so
@@ -48,18 +76,15 @@ fn apply(
     sender: &CommandSender,
     server: &Arc<Server>,
     args: &ConsumedArgs,
-    command: &str,
     owners: bool,
     add: bool,
 ) -> Result<i32, CommandError> {
-    let usage = format!("Usage: /rg {command} <id> <name>...");
-
     let Some(id) = word(args, "id") else {
-        return fail(&usage);
+        return fail(usage(owners, add));
     };
     let wanted = names(args);
     if wanted.is_empty() {
-        return fail(&usage);
+        return fail(missing_names_message(owners, add));
     }
     let manager = manager_of(sender)?;
     // Java passes `true` in all four commands (`MemberCommands.java:59`, `:93`, `:158`,
@@ -192,7 +217,7 @@ impl CommandHandler for AddMember {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, "addmember", false, true)
+        apply(&sender, &server, &args, false, true)
     }
 }
 
@@ -209,7 +234,7 @@ impl CommandHandler for AddOwner {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, "addowner", true, true)
+        apply(&sender, &server, &args, true, true)
     }
 }
 
@@ -226,7 +251,7 @@ impl CommandHandler for RemoveMember {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, "removemember", false, false)
+        apply(&sender, &server, &args, false, false)
     }
 }
 
@@ -243,6 +268,6 @@ impl CommandHandler for RemoveOwner {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, "removeowner", true, false)
+        apply(&sender, &server, &args, true, false)
     }
 }
