@@ -31,7 +31,6 @@ use wg_core::platform::WorldGuardPlatform;
 
 use crate::player::{PumpkinActor, PumpkinPlayer};
 
-/// The sender as a `wg-core` actor.
 fn actor_of(sender: &CommandSender) -> Arc<dyn wg_core::local_player::Actor> {
     match sender.as_player() {
         Some(player) => {
@@ -52,16 +51,10 @@ fn actor_of(sender: &CommandSender) -> Arc<dyn wg_core::local_player::Actor> {
     }
 }
 
-/// Whether the sender holds op level 3 or above.
-///
-/// Java's `Actor#isAdmin` is `sender.isOp()`, which Bukkit defines as permission
-/// level 3 or higher.
 fn is_admin(sender: &CommandSender) -> bool {
     sender.permission_level() >= pumpkin_plugin_api::command_wit::PermissionLevel::Three
 }
 
-/// Report a failure back to the sender the way Java's commands do.
-/// Send a line to the sender.
 fn say(sender: &CommandSender, message: &str) {
     sender.send_message(crate::player::legacy(message));
 }
@@ -310,7 +303,9 @@ fn register_regions(context: &Context) {
     /// high on every subcommand that takes an argument, which is why none of them could be
     /// run at all.
     fn region_id<H: CommandHandler + Send + Sync + 'static>(handler: H) -> CommandNode {
-        CommandNode::argument("id", &ArgumentType::String(StringType::Quotable)).execute(handler)
+        CommandNode::argument("id", &ArgumentType::String(StringType::Quotable))
+            .suggest(crate::region_ops::RegionSuggestions)
+            .execute(handler)
     }
 
     /// An `<amount>` argument, on the same terms as [`region_id`].
@@ -332,7 +327,7 @@ fn register_regions(context: &Context) {
         CommandNode::argument("owners", &ArgumentType::String(StringType::Greedy)).execute(handler)
     }
 
-    /// A block position, for the commands that take `<pt1> <pt2>`.
+    // A block position, for the commands that take `<pt1> <pt2>`.
     // `region`, `regions` and `rg`, which is the alias set WorldGuard 7 registers on
     // its region root (ProtectionCommands.java:38).
     let command = Command::new(
@@ -367,6 +362,7 @@ fn register_regions(context: &Context) {
             .then(
                 region_id(crate::region_ops::Flag).then(
                     CommandNode::argument("flag", &ArgumentType::String(StringType::Quotable))
+                        .suggest(crate::region_ops::FlagSuggestions)
                         .execute(crate::region_ops::Flag)
                         .then(
                             CommandNode::argument(
@@ -391,6 +387,7 @@ fn register_regions(context: &Context) {
             .then(
                 region_id(crate::region_ops::Flag).then(
                     CommandNode::argument("flag", &ArgumentType::String(StringType::Quotable))
+                        .suggest(crate::region_ops::FlagSuggestions)
                         .execute(crate::region_ops::Flag)
                         .then(
                             CommandNode::argument(

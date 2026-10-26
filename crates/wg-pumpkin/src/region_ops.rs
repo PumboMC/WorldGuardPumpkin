@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use pumpkin_plugin_api::command::{Arg, CommandError, CommandSender, ConsumedArgs};
 use pumpkin_plugin_api::command_wit::Number;
-use pumpkin_plugin_api::commands::CommandHandler;
+use pumpkin_plugin_api::commands::{CommandHandler, CommandSuggestionHandler};
+use pumpkin_plugin_api::text::NamedColor;
 use wg_core::domains::DefaultDomain;
 use wg_core::platform::WorldGuardPlatform;
 use wg_core::protection::flags::registry::FlagRegistry;
@@ -31,6 +32,70 @@ use wg_core::util::locations::Location;
 
 use crate::player::legacy;
 use crate::regions::fail;
+
+/// Tab completion suggestions for region names.
+pub struct RegionSuggestions;
+
+impl CommandSuggestionHandler for RegionSuggestions {
+    fn suggest(
+        &self,
+        _sender: pumpkin_plugin_api::command::CommandSender,
+        _server: pumpkin_plugin_api::Server,
+        request: pumpkin_plugin_api::command::SuggestionRequest,
+    ) -> pumpkin_plugin_api::command::CommandSuggestions {
+        let platform = crate::platform();
+        let mut suggestions = Vec::new();
+        for world_name in platform.world_names() {
+            if let Some(manager) = platform.region_container().get(&world_name) {
+                for region in manager.all() {
+                    suggestions.push(pumpkin_plugin_api::command::CommandSuggestion {
+                        value: region.id().to_string(),
+                        tooltip: None,
+                    });
+                }
+            }
+        }
+        pumpkin_plugin_api::command::CommandSuggestions {
+            start: request.start,
+            length: request.remaining.len() as u32,
+            values: suggestions,
+        }
+    }
+}
+
+/// Tab completion suggestions for flag names.
+pub struct FlagSuggestions;
+
+impl CommandSuggestionHandler for FlagSuggestions {
+    fn suggest(
+        &self,
+        _sender: pumpkin_plugin_api::command::CommandSender,
+        _server: pumpkin_plugin_api::Server,
+        request: pumpkin_plugin_api::command::SuggestionRequest,
+    ) -> pumpkin_plugin_api::command::CommandSuggestions {
+        if let Some(registry) = wg_core::world_guard::installed_flag_registry() {
+            let suggestions = registry
+                .get_all()
+                .iter()
+                .map(|flag| pumpkin_plugin_api::command::CommandSuggestion {
+                    value: flag.name().to_string(),
+                    tooltip: None,
+                })
+                .collect();
+            pumpkin_plugin_api::command::CommandSuggestions {
+                start: request.start,
+                length: request.remaining.len() as u32,
+                values: suggestions,
+            }
+        } else {
+            pumpkin_plugin_api::command::CommandSuggestions {
+                start: request.start,
+                length: request.remaining.len() as u32,
+                values: Vec::new(),
+            }
+        }
+    }
+}
 
 /// Java's WorldGuardExceptionConverter turns every AuthorizationException into this
 /// one sentence, so a refused permission reads the same whichever command refused it.
@@ -628,22 +693,49 @@ impl CommandHandler for Flags {
         // registered flag with its default. The `is_empty` short-circuit this used to
         // have here answered an invented sentence Java does not contain anywhere; the
         // title and no rows is the closest this body gets.
-        let mut out = flag_helper_title(region.id());
+        let title = flag_helper_title(region.id());
         let flags = region.flags();
         let mut names: Vec<&String> = flags.keys().collect();
         names.sort();
+
+        sender.send_message(legacy(&title));
         for name in names {
             let value = &flags[name];
-            out.push('\n');
-            out.push_str(&format!(
-                "  {name} = {}",
-                registry
-                    .get(name)
-                    .map(|flag| flag.display_value(value))
-                    .unwrap_or_else(|| format!("{value:?}"))
-            ));
+            let flag = registry.get(name);
+            let display_value = flag
+                .as_ref()
+                .map(|f| f.display_value(value))
+                .unwrap_or_else(|| format!("{value:?}"));
+
+            // Add clickable [Allow] and [Deny] buttons for StateFlags
+            if let Some(flag) = flag {
+                if let Some(_state_flag) = flag.as_state_flag() {
+                    let allow_cmd = format!("/rg flag {} allow", region.id());
+                    let deny_cmd = format!("/rg flag {} deny", region.id());
+
+                    let allow_btn = pumpkin_plugin_api::text::TextComponent::text(" [Allow]")
+                        .color_named(NamedColor::Green)
+                        .click_run_command(&allow_cmd)
+                        .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set ALLOW"));
+
+                    let deny_btn = pumpkin_plugin_api::text::TextComponent::text(" [Deny]")
+                        .color_named(NamedColor::Red)
+                        .click_run_command(&deny_cmd)
+                        .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set DENY"));
+
+                    let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"))
+                        .add_child(allow_btn)
+                        .add_child(deny_btn);
+                    sender.send_message(line);
+                } else {
+                    let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"));
+                    sender.send_message(line);
+                }
+            } else {
+                let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"));
+                sender.send_message(line);
+            }
         }
-        sender.send_message(legacy(&out));
         Ok(0)
     }
 }

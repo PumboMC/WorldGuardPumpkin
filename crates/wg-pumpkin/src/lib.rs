@@ -61,40 +61,18 @@ use wg_core::world_guard::WorldGuard;
 /// node to start with this followed by a colon, matched case-sensitively.
 pub const PLUGIN: &str = "worldguard";
 
-/// The loaded WorldGuard instance.
-///
-/// A plugin is constructed once by `register_plugin!` and every callback then
-/// runs on `&self`, so the core lives behind a `OnceLock` rather than being
-/// owned by the plugin struct.
 static CORE: OnceLock<Arc<std::sync::Mutex<WorldGuard>>> = OnceLock::new();
 
-/// The platform installed by `on_load`.
-///
-/// `wg-core` looks the platform up through its own global, so this is only
-/// here so that event handlers can reach the same instance the core holds.
 static PLATFORM: OnceLock<Arc<platform::PumpkinPlatform>> = OnceLock::new();
 
-/// The per-player sessions, created by `on_load`.
-///
-/// `/rg toggle-bypass` writes through this and `Guard::allows` reads from it, which is
-/// what makes the toggle do something: consulting the bypass permission on its own would
-/// ignore a player who has turned their bypass off.
 static SESSIONS: OnceLock<Arc<wg_core::session::SessionManager>> = OnceLock::new();
 
-/// The shared WorldGuard core.
-///
-/// # Panics
-/// If called before `on_load` has run.
 pub fn core() -> Arc<std::sync::Mutex<WorldGuard>> {
     CORE.get()
         .expect("WorldGuard core is initialized in on_load")
         .clone()
 }
 
-/// The installed platform.
-///
-/// # Panics
-/// If called before `on_load` has run.
 pub fn platform() -> Arc<platform::PumpkinPlatform> {
     PLATFORM
         .get()
@@ -102,11 +80,6 @@ pub fn platform() -> Arc<platform::PumpkinPlatform> {
         .clone()
 }
 
-/// The session manager, which owns each player's bypass state.
-///
-/// Java's `AbstractSessionManager` is reached through the platform
-/// (`getPlatform().getSessionManager()`); here it is a plugin global, which is
-/// the same lifetime — `on_load` creates it and nothing tears it down.
 pub fn sessions() -> Arc<wg_core::session::SessionManager> {
     SESSIONS
         .get()

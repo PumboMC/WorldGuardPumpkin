@@ -143,6 +143,11 @@ pub trait LocalPlayer: Send + Sync + std::fmt::Debug {
         false
     }
 
+    /// Whether the player is an operator (OP level 3+).
+    fn is_op(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------- messaging
 
     /// Send a message, applying colour macros and macros.

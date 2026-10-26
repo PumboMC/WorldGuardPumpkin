@@ -164,7 +164,8 @@ impl WorldGuardPlatform for PumpkinPlatform {
     fn check_bypass(&self, player: &dyn LocalPlayer, _world: &str) -> bool {
         // Port of `WorldGuardPlatform#hasPermission`: the sender needs
         // `worldguard.bypass` in the world being checked.
-        player.has_permission("worldguard.bypass")
+        // Additionally, OP level 3+ automatically bypasses region protection.
+        player.has_permission("worldguard.bypass") || player.is_op()
     }
 
     fn match_players(

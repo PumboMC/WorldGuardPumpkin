@@ -220,6 +220,10 @@ impl LocalPlayer for PumpkinPlayer {
 
     fn reset_player_time(&self) {}
 
+    fn is_op(&self) -> bool {
+        self.player.get_permission_level() >= pumpkin_plugin_api::permission::PermissionLevel::Three
+    }
+
     // ------------------------------------------------------------------------
 
     fn game_mode(&self) -> GameMode {
