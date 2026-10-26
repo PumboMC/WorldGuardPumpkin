@@ -707,34 +707,24 @@ impl CommandHandler for Flags {
                 .map(|f| f.display_value(value))
                 .unwrap_or_else(|| format!("{value:?}"));
 
-            // Add clickable [Allow] and [Deny] buttons for StateFlags
-            if let Some(flag) = flag {
-                if let Some(_state_flag) = flag.as_state_flag() {
-                    let allow_cmd = format!("/rg flag {} allow", region.id());
-                    let deny_cmd = format!("/rg flag {} deny", region.id());
+            // Add clickable [Allow] and [Deny] buttons for all flags
+            let allow_cmd = format!("/rg flag {} allow", region.id());
+            let deny_cmd = format!("/rg flag {} deny", region.id());
 
-                    let allow_btn = pumpkin_plugin_api::text::TextComponent::text(" [Allow]")
-                        .color_named(NamedColor::Green)
-                        .click_run_command(&allow_cmd)
-                        .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set ALLOW"));
+            let allow_btn = pumpkin_plugin_api::text::TextComponent::text(" [Allow]")
+                .color_named(NamedColor::Green)
+                .click_run_command(&allow_cmd)
+                .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set ALLOW"));
 
-                    let deny_btn = pumpkin_plugin_api::text::TextComponent::text(" [Deny]")
-                        .color_named(NamedColor::Red)
-                        .click_run_command(&deny_cmd)
-                        .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set DENY"));
+            let deny_btn = pumpkin_plugin_api::text::TextComponent::text(" [Deny]")
+                .color_named(NamedColor::Red)
+                .click_run_command(&deny_cmd)
+                .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set DENY"));
 
-                    let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"))
-                        .add_child(allow_btn)
-                        .add_child(deny_btn);
-                    sender.send_message(line);
-                } else {
-                    let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"));
-                    sender.send_message(line);
-                }
-            } else {
-                let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"));
-                sender.send_message(line);
-            }
+            let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"))
+                .add_child(allow_btn)
+                .add_child(deny_btn);
+            sender.send_message(line);
         }
         Ok(0)
     }
