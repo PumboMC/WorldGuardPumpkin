@@ -27,7 +27,7 @@ Install `target/wasm32-wasip2/release/wg_pumpkin.wasm` alongside WorldEditPumpki
 
 - `deny-spawn` is not enforced; several non-player damage branches are not ported.
 - Some event payloads lack a world; their handlers use the primary world, which is incorrect for other worlds.
-- Missing player APIs leave some health, food, weather and time-related flags ineffective.
+- Health, food, exhaustion, fire and fall-distance accessors use Pumpkin's API, but session handlers still need runtime wiring. Weather and time adapters remain incomplete.
 - The flag command does not implement all Java switches or region-group controls. Flag listing and navigation differ from Java.
 - WorldEdit selection IPC is implemented, but protection of WorldEdit edits needs end-to-end verification.
 - YAML compatibility with real Java-produced region files and live persistence need further testing. SQL storage is not supported.

@@ -4,17 +4,7 @@
 //! Java version). Pumpkin's `player` resource is a WIT handle, so every method
 //! here is a forwarding call plus whatever conversion the two type systems need.
 //!
-//! ## Accessors Pumpkin does not expose
-//!
-//! Several `LocalPlayer` methods have no counterpart on Pumpkin's `player`
-//! resource: there is no health or food-level accessor (only the `heal`,
-//! `damage` and `kill` commands), no fire-tick or fall-distance accessor, and
-//! no disconnect — `ban` is the only removal primitive on the handle.
-//!
-//! Rather than silently returning plausible-looking fiction, each of those
-//! returns the vanilla default and documents it. The flags that drive them
-//! (`heal`, `time-lock`, `weather-lock`, `invincible`) therefore become
-//! no-ops. This is a gap against the Java plugin, not a deliberate choice.
+//! Status and entity accessors use the Pumpkin v0.1 plugin API.
 
 use std::sync::Arc;
 
@@ -160,45 +150,53 @@ impl LocalPlayer for PumpkinPlayer {
             });
     }
 
-    // ---- Not exposed by the Pumpkin player resource -------------------------
-    // Each of these returns the vanilla default rather than a fabricated
-    // value, so a flag that reads one back sees a coherent (if inert) world.
-
     fn health(&self) -> f64 {
-        20.0
+        f64::from(self.player.get_health())
     }
 
-    fn set_health(&self, _health: f64) {}
+    fn set_health(&self, health: f64) {
+        self.player.set_health(health as f32);
+    }
 
     fn max_health(&self) -> f64 {
-        20.0
+        f64::from(self.player.get_max_health())
     }
 
     fn food_level(&self) -> i32 {
-        20
+        i32::from(self.player.get_food_level())
     }
 
-    fn set_food_level(&self, _level: i32) {}
+    fn set_food_level(&self, level: i32) {
+        self.player.set_food_level(level.clamp(0, 20) as u8);
+    }
 
     fn saturation(&self) -> f64 {
-        5.0
+        f64::from(self.player.get_saturation())
     }
 
-    fn set_saturation(&self, _saturation: f64) {}
+    fn set_saturation(&self, saturation: f64) {
+        self.player.set_saturation(saturation as f32);
+    }
 
     fn exhaustion(&self) -> f64 {
-        0.0
+        f64::from(self.player.get_exhaustion())
     }
 
-    fn set_exhaustion(&self, _exhaustion: f64) {}
+    fn set_exhaustion(&self, exhaustion: f64) {
+        self.player.set_exhaustion(exhaustion as f32);
+    }
 
     fn fire_ticks(&self) -> i32 {
-        0
+        self.player.as_entity().get_fire_ticks()
     }
 
-    fn set_fire_ticks(&self, _ticks: i32) {}
+    fn set_fire_ticks(&self, ticks: i32) {
+        self.player.as_entity().set_fire_ticks(ticks);
+    }
 
-    fn reset_fall_distance(&self) {}
+    fn reset_fall_distance(&self) {
+        self.player.as_entity().set_fall_distance(0.0);
+    }
 
     fn player_weather(&self) -> WeatherType {
         WeatherType::Clear
