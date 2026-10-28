@@ -351,7 +351,10 @@ fn register_regions(context: &Context) {
     )
     .then(
         CommandNode::literal("flags")
-            .then(region_id(crate::region_ops::Flags))
+            .then(region_id(crate::region_ops::Flags).then(
+                CommandNode::argument("page", &ArgumentType::Long((Some(1), None)))
+                    .execute(crate::region_ops::Flags),
+            ))
             .execute(crate::region_ops::Flags),
     )
     // Java's `flag` usage is `<id> [-p] [-g] [-r] <flag> [-v <values...>]`. This tree has

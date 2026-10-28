@@ -656,11 +656,7 @@ fn flag_helper_title(id: &str) -> String {
     message_box_title(&format!("Flags for {id}"))
 }
 
-/// `/rg flags [-p <page>] [id]`
-///
-/// The flag-only view of [`Info`], which is what Java's separate `flags` command is for.
-/// Java's `usage` is `[-p <page>] [id]` (`RegionCommands.java:654`); the `-p` switch is
-/// not expressible in this tree, so a long list is not paged.
+/// `/rg flags [id] [page]`
 pub struct Flags;
 
 impl CommandHandler for Flags {
@@ -684,48 +680,38 @@ impl CommandHandler for Flags {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
-        // `FlagHelperBox`'s title, verbatim (`FlagHelperBox.java:87`). The body below is NOT
-        // Java's: Java's is a paginated table of every registered flag with dotted
-        // leaders to the value and a "Page X of Y" footer, which is not ported. This
-        // lists the region's own flags and nothing else.
-        //
-        // Java never reports a region with no flags as having none: it lists every
-        // registered flag with its default. The `is_empty` short-circuit this used to
-        // have here answered an invented sentence Java does not contain anywhere; the
-        // title and no rows is the closest this body gets.
         let title = flag_helper_title(region.id());
-        let flags = region.flags();
-        let mut names: Vec<&String> = flags.keys().collect();
-        names.sort();
+        let mut flags = registry.get_all();
+        flags.sort_by(|a, b| a.name().cmp(b.name()));
+        const PAGE_SIZE: usize = 8;
+        let pages = flags.len().div_ceil(PAGE_SIZE).max(1);
+        let page = integer(&args, "page").unwrap_or(1).clamp(1, pages as i64) as usize;
 
         sender.send_message(legacy(&title));
-        for name in names {
-            let value = &flags[name];
-            let flag = registry.get(name);
-            let display_value = flag
-                .as_ref()
-                .map(|f| f.display_value(value))
-                .unwrap_or_else(|| format!("{value:?}"));
-
-            // Add clickable [Allow] and [Deny] buttons for all flags
-            let allow_cmd = format!("/rg flag {} allow", region.id());
-            let deny_cmd = format!("/rg flag {} deny", region.id());
-
-            let allow_btn = pumpkin_plugin_api::text::TextComponent::text(" [Allow]")
-                .color_named(NamedColor::Green)
-                .click_run_command(&allow_cmd)
-                .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set ALLOW"));
-
-            let deny_btn = pumpkin_plugin_api::text::TextComponent::text(" [Deny]")
-                .color_named(NamedColor::Red)
-                .click_run_command(&deny_cmd)
-                .hover_show_text(pumpkin_plugin_api::text::TextComponent::text("Click to set DENY"));
-
-            let line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"))
-                .add_child(allow_btn)
-                .add_child(deny_btn);
+        for flag in flags.iter().skip((page - 1) * PAGE_SIZE).take(PAGE_SIZE) {
+            let name = flag.name();
+            let display_value = region.flags().get(name)
+                .map(|value| flag.display_value(value))
+                .unwrap_or_else(|| "unset".to_string());
+            let mut line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"));
+            if flag.as_state_flag().is_some() {
+                for (label, value, color) in [(" [Allow]", "allow", NamedColor::Green), (" [Deny]", "deny", NamedColor::Red)] {
+                    let command = format!("/rg flag {} {name} {value}", region.id());
+                    line = line.add_child(pumpkin_plugin_api::text::TextComponent::text(label)
+                        .color_named(color)
+                        .click_run_command(&command));
+                }
+            }
             sender.send_message(line);
         }
+        let mut footer = pumpkin_plugin_api::text::TextComponent::text(&format!("Page {page}/{pages}"));
+        for (label, target) in [(" [Previous]", (page > 1).then_some(page - 1)), (" [Next]", (page < pages).then_some(page + 1))] {
+            if let Some(target) = target {
+                footer = footer.add_child(pumpkin_plugin_api::text::TextComponent::text(label)
+                    .click_run_command(&format!("/rg flags {} {target}", region.id())));
+            }
+        }
+        sender.send_message(footer);
         Ok(0)
     }
 }
@@ -1548,6 +1534,7 @@ mod tests {
         let source = include_str!("region_ops.rs");
         let head = source
             .split('\n')
+            .map(|line| line.trim_end_matches('\r'))
             .take_while(|line| line.trim() != "#[cfg(test)]")
             .collect::<Vec<&str>>()
             .join("\n");
