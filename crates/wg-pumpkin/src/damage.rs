@@ -34,18 +34,41 @@ use std::sync::Arc;
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::events::EventHandler;
 use pumpkin_plugin_api::events::entity::{
-    entity_damage_by_block::EntityDamageByBlockEvent,
+    entity_damage::EntityDamageEvent, entity_damage_by_block::EntityDamageByBlockEvent,
     entity_damage_by_entity::EntityDamageByEntityEvent,
 };
 use pumpkin_plugin_api::events::player::player_bed::PlayerBedEnterEvent;
 use pumpkin_plugin_api::events_wit::{
-    EntityDamageByBlockEventData, EntityDamageByEntityEventData, PlayerBedEnterEventData,
+    EntityDamageByBlockEventData, EntityDamageByEntityEventData, EntityDamageEventData,
+    PlayerBedEnterEventData,
 };
 use wg_core::local_player::LocalPlayer;
 use wg_core::protection::flags::builtin;
 
 use crate::events::Guard;
 use crate::player::PumpkinPlayer;
+
+pub struct OnEntityDamage;
+
+impl EventHandler<EntityDamageEvent> for OnEntityDamage {
+    fn handle(&self, server: Server, mut event: EntityDamageEventData) -> EntityDamageEventData {
+        let Some(player) = participant(&server, event.entity_id) else {
+            return event;
+        };
+        let player: Arc<dyn LocalPlayer> = player;
+        let guard = Guard::new(&crate::platform());
+        let session = crate::sessions().get(&player);
+        let location = player.location();
+        let set = guard.regions(&location);
+        if !session.is_initialized() {
+            session.initialize(&player, set.as_ref());
+        }
+        if session.is_invincible() {
+            event.cancelled = true;
+        }
+        event
+    }
+}
 
 /// A player, found by the numeric entity id a damage event carries.
 /// The online player whose numeric entity id is `id`.

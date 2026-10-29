@@ -6,7 +6,7 @@
 //! [`SessionManager`] owns the sessions and is ticked once per second,
 //! matching `AbstractSessionManager#RUN_DELAY`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -68,13 +68,14 @@ impl MoveType {
 #[derive(Debug)]
 pub struct Session {
     disable_bypass: AtomicBool,
-    handlers: RwLock<BTreeMap<&'static str, Box<dyn Handler>>>,
+    handlers: RwLock<Vec<(&'static str, Box<dyn Handler>)>>,
     last_valid: RwLock<Location>,
     last_regions: RwLock<Vec<Arc<ProtectedRegion>>>,
     need_refresh: AtomicBool,
     initialized: AtomicBool,
     /// Wall clock of the last heal or feed tick that changed the player.
     last_vitals_tick: RwLock<Option<Instant>>,
+    last_feed_tick: RwLock<Option<Instant>>,
     god_mode: AtomicBool,
     water_breathing: AtomicBool,
 }
@@ -82,24 +83,22 @@ pub struct Session {
 impl Session {
     /// Create an uninitialised session with the default handler chain.
     pub fn new() -> Self {
-        let mut handlers: BTreeMap<&'static str, Box<dyn Handler>> = BTreeMap::new();
-        handlers.insert("heal", Box::new(VitalsHandler::Heal));
-        handlers.insert("feed", Box::new(VitalsHandler::Feed));
-        handlers.insert("notify-entry", Box::new(NotifyEntryHandler::default()));
-        handlers.insert("notify-exit", Box::new(NotifyExitHandler::default()));
-        handlers.insert("entry", Box::new(EntryHandler::default()));
-        handlers.insert("exit", Box::new(ExitHandler::default()));
-        handlers.insert("farewell", Box::new(FarewellHandler::default()));
-        handlers.insert("greeting", Box::new(GreetingHandler::default()));
-        handlers.insert("game-mode", Box::new(GameModeHandler::default()));
-        handlers.insert("invincibility", Box::new(InvincibilityHandler::default()));
-        handlers.insert("time-lock", Box::new(TimeLockHandler::default()));
-        handlers.insert("weather-lock", Box::new(WeatherLockHandler::default()));
-        handlers.insert("god-mode", Box::new(GodModeHandler));
-        handlers.insert(
-            "water-breathing",
-            Box::new(WaterBreathingHandler::default()),
-        );
+        let handlers: Vec<(&'static str, Box<dyn Handler>)> = vec![
+            ("heal", Box::new(VitalsHandler::Heal)),
+            ("feed", Box::new(VitalsHandler::Feed)),
+            ("notify-entry", Box::new(NotifyEntryHandler::default())),
+            ("notify-exit", Box::new(NotifyExitHandler::default())),
+            ("entry", Box::new(EntryHandler::default())),
+            ("exit", Box::new(ExitHandler::default())),
+            ("farewell", Box::new(FarewellHandler::default())),
+            ("greeting", Box::new(GreetingHandler::default())),
+            ("game-mode", Box::new(GameModeHandler::default())),
+            ("invincibility", Box::new(InvincibilityHandler::default())),
+            ("time-lock", Box::new(TimeLockHandler::default())),
+            ("weather-lock", Box::new(WeatherLockHandler::default())),
+            ("god-mode", Box::new(GodModeHandler)),
+            ("water-breathing", Box::new(WaterBreathingHandler)),
+        ];
 
         Self {
             disable_bypass: AtomicBool::new(false),
@@ -109,6 +108,7 @@ impl Session {
             need_refresh: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             last_vitals_tick: RwLock::new(None),
+            last_feed_tick: RwLock::new(None),
             god_mode: AtomicBool::new(false),
             water_breathing: AtomicBool::new(false),
         }
@@ -154,7 +154,7 @@ impl Session {
     /// `ALLOW` records the grant.
     pub fn is_invincible(&self) -> bool {
         let mut invincible = false;
-        for handler in self.handlers.read().expect("handlers").values() {
+        for (_, handler) in self.handlers.read().expect("handlers").iter() {
             match handler.invincibility() {
                 Some(State::Deny) => return false,
                 Some(State::Allow) => invincible = true,
@@ -166,7 +166,11 @@ impl Session {
 
     /// Whether a handler with the given name is registered.
     pub fn has_handler(&self, name: &str) -> bool {
-        self.handlers.read().expect("handlers").contains_key(name)
+        self.handlers
+            .read()
+            .expect("handlers")
+            .iter()
+            .any(|(key, _)| *key == name)
     }
 
     /// The invincibility a named handler grants, if it is registered.
@@ -174,16 +178,19 @@ impl Session {
         self.handlers
             .read()
             .expect("handlers")
-            .get(name)
-            .and_then(|handler| handler.invincibility())
+            .iter()
+            .find(|(key, _)| *key == name)
+            .and_then(|(_, handler)| handler.invincibility())
     }
 
     /// Register a handler, replacing any with the same name.
     pub fn register(&self, name: &'static str, handler: Box<dyn Handler>) {
-        self.handlers
-            .write()
-            .expect("handlers")
-            .insert(name, handler);
+        let mut handlers = self.handlers.write().expect("handlers");
+        if let Some((_, existing)) = handlers.iter_mut().find(|(key, _)| *key == name) {
+            *existing = handler;
+        } else {
+            handlers.push((name, handler));
+        }
     }
 
     /// Whether the session has been initialised.
@@ -202,7 +209,7 @@ impl Session {
         *self.last_valid.write().expect("session") = current.clone();
         *self.last_regions.write().expect("session") = set.regions();
         self.initialized.store(true, Ordering::Release);
-        for handler in self.handlers.write().expect("handlers").values_mut() {
+        for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
             handler.initialize(player, &current, set);
         }
     }
@@ -210,7 +217,7 @@ impl Session {
     /// Release the handlers, as a quit or world change does.
     pub fn uninitialize(&self, player: &Arc<dyn LocalPlayer>, set: &dyn ApplicableRegionSet) {
         let current = self.last_valid();
-        for handler in self.handlers.write().expect("handlers").values_mut() {
+        for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
             handler.uninitialize(player, &current, set);
         }
         self.initialized.store(false, Ordering::Release);
@@ -226,8 +233,14 @@ impl Session {
     /// Run one tick of the vitals, time and weather handlers.
     pub fn tick(&self, player: &Arc<dyn LocalPlayer>, set: &dyn ApplicableRegionSet) {
         let now = Instant::now();
-        for handler in self.handlers.write().expect("handlers").values_mut() {
-            handler.tick(player, set, now, &self.last_vitals_tick);
+        let invincible = self.is_invincible();
+        for (name, handler) in self.handlers.write().expect("handlers").iter_mut() {
+            let last_tick = if *name == "feed" {
+                &self.last_feed_tick
+            } else {
+                &self.last_vitals_tick
+            };
+            handler.tick(player, set, now, last_tick, invincible);
         }
     }
 
@@ -266,14 +279,14 @@ impl Session {
             .cloned()
             .collect();
 
-        for handler in self.handlers.write().expect("handlers").values_mut() {
+        for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
             if !handler.test_move_to(player, &from, to, to_set, move_type)
                 && move_type.is_cancellable()
             {
                 return Some(from);
             }
         }
-        for handler in self.handlers.write().expect("handlers").values_mut() {
+        for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
             if !handler.on_cross_boundary(player, &from, to, to_set, &entered, &exited, move_type)
                 && move_type.is_cancellable()
             {
@@ -552,6 +565,7 @@ pub trait Handler: Send + Sync + std::fmt::Debug {
         _set: &dyn ApplicableRegionSet,
         _now: Instant,
         _last_vitals: &RwLock<Option<Instant>>,
+        _invincible: bool,
     ) {
     }
 
@@ -780,13 +794,27 @@ pub struct InvincibilityHandler {
 impl Handler for InvincibilityHandler {
     fn initialize(
         &mut self,
-        _player: &Arc<dyn LocalPlayer>,
+        player: &Arc<dyn LocalPlayer>,
         _current: &Location,
         set: &dyn ApplicableRegionSet,
     ) {
         self.invincibility = set
-            .query_value(None, &builtin::INVINCIBILITY)
+            .query_value(Some(&subject(player)), &builtin::INVINCIBILITY)
             .and_then(|v| v.as_state());
+    }
+
+    fn on_cross_boundary(
+        &mut self,
+        player: &Arc<dyn LocalPlayer>,
+        _from: &Location,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        _entered: &[Arc<ProtectedRegion>],
+        _exited: &[Arc<ProtectedRegion>],
+        _move_type: MoveType,
+    ) -> bool {
+        self.initialize(player, to, to_set);
+        true
     }
 
     fn uninitialize(
@@ -1212,7 +1240,10 @@ impl GameModeHandler {
 
 /// `time-lock`.
 #[derive(Debug, Default)]
-pub struct TimeLockHandler;
+pub struct TimeLockHandler {
+    initial: Option<(i64, bool)>,
+    last: Option<String>,
+}
 
 /// Parse a `time-lock` value, matching Java's `([+\-])?\d+` validation.
 fn parse_time_lock(value: &str) -> Option<(i64, bool)> {
@@ -1224,7 +1255,10 @@ fn parse_time_lock(value: &str) -> Option<(i64, bool)> {
         return None;
     }
     let ticks: i64 = digits.parse().ok()?;
-    Some((if negative { -ticks } else { ticks }, negative))
+    Some((
+        if negative { -ticks } else { ticks },
+        value.starts_with(['+', '-']),
+    ))
 }
 
 impl Handler for TimeLockHandler {
@@ -1234,7 +1268,7 @@ impl Handler for TimeLockHandler {
         _current: &Location,
         set: &dyn ApplicableRegionSet,
     ) {
-        apply_time_lock(player, set);
+        self.update(player, set);
     }
 
     fn uninitialize(
@@ -1243,7 +1277,7 @@ impl Handler for TimeLockHandler {
         _current: &Location,
         _set: &dyn ApplicableRegionSet,
     ) {
-        player.reset_player_time();
+        self.restore(player);
     }
 
     fn on_cross_boundary(
@@ -1256,29 +1290,53 @@ impl Handler for TimeLockHandler {
         _exited: &[Arc<ProtectedRegion>],
         _move_type: MoveType,
     ) -> bool {
-        apply_time_lock(player, to_set);
+        self.update(player, to_set);
         true
     }
 }
 
-/// Apply the `time-lock` flag, mirroring `TimeLockFlag#updatePlayerTime`.
-fn apply_time_lock(player: &Arc<dyn LocalPlayer>, set: &dyn ApplicableRegionSet) {
-    let Some(value) = set
-        .query_value(Some(&subject(player)), &builtin::TIME_LOCK)
-        .and_then(|v| v.as_str().map(str::to_string))
-    else {
-        return;
-    };
-    let Some((ticks, relative)) = parse_time_lock(&value) else {
-        return;
-    };
-    player.set_player_time(ticks, relative);
+impl TimeLockHandler {
+    fn restore(&mut self, player: &Arc<dyn LocalPlayer>) {
+        if let Some((time, relative)) = self.initial.take() {
+            if time == 0 && relative {
+                player.reset_player_time();
+            } else {
+                player.set_player_time(time, relative);
+            }
+        }
+        self.last = None;
+    }
+
+    fn update(&mut self, player: &Arc<dyn LocalPlayer>, set: &dyn ApplicableRegionSet) {
+        let value = set
+            .query_value(Some(&subject(player)), &builtin::TIME_LOCK)
+            .and_then(|v| v.as_str().map(str::to_string));
+        if value == self.last {
+            return;
+        }
+        match value.as_deref() {
+            Some(value) => {
+                if self.last.is_none() {
+                    self.initial = Some((
+                        player.player_time_offset(),
+                        player.is_player_time_relative(),
+                    ));
+                }
+                if let Some((ticks, relative)) = parse_time_lock(value) {
+                    player.set_player_time(ticks, relative);
+                }
+            }
+            None => self.restore(player),
+        }
+        self.last = value;
+    }
 }
 
 /// `weather-lock`.
 #[derive(Debug, Default)]
 pub struct WeatherLockHandler {
     initial: Option<WeatherType>,
+    last: Option<WeatherType>,
 }
 
 impl Handler for WeatherLockHandler {
@@ -1288,8 +1346,7 @@ impl Handler for WeatherLockHandler {
         _current: &Location,
         set: &dyn ApplicableRegionSet,
     ) {
-        self.initial = Some(player.player_weather());
-        apply_weather_lock(player, set);
+        self.update(player, set);
     }
 
     fn uninitialize(
@@ -1298,10 +1355,7 @@ impl Handler for WeatherLockHandler {
         _current: &Location,
         _set: &dyn ApplicableRegionSet,
     ) {
-        match self.initial.take() {
-            Some(initial) => player.set_player_weather(initial),
-            None => player.reset_player_weather(),
-        }
+        self.restore(player);
     }
 
     fn on_cross_boundary(
@@ -1314,28 +1368,46 @@ impl Handler for WeatherLockHandler {
         _exited: &[Arc<ProtectedRegion>],
         _move_type: MoveType,
     ) -> bool {
-        apply_weather_lock(player, to_set);
+        self.update(player, to_set);
         true
     }
 }
 
 impl WeatherLockHandler {
+    fn restore(&mut self, player: &Arc<dyn LocalPlayer>) {
+        if self.last.take().is_some() {
+            match self.initial.take() {
+                Some(initial) => player.set_player_weather(initial),
+                None => player.reset_player_weather(),
+            }
+        }
+    }
+
+    fn update(&mut self, player: &Arc<dyn LocalPlayer>, set: &dyn ApplicableRegionSet) {
+        let weather = set
+            .query_value(Some(&subject(player)), &builtin::WEATHER_LOCK)
+            .and_then(|value| match value {
+                FlagValue::WeatherType(weather) => Some(weather),
+                _ => None,
+            });
+        if weather == self.last {
+            return;
+        }
+        match weather {
+            Some(weather) => {
+                if self.last.is_none() {
+                    self.initial = player.player_weather_override();
+                }
+                player.set_player_weather(weather);
+            }
+            None => self.restore(player),
+        }
+        self.last = weather;
+    }
+
     /// The weather the player had before the flag applied.
     pub fn initial_weather(&self) -> Option<WeatherType> {
         self.initial
-    }
-}
-
-fn apply_weather_lock(player: &Arc<dyn LocalPlayer>, set: &dyn ApplicableRegionSet) {
-    if let Some(weather) = set
-        .query_value(Some(&subject(player)), &builtin::WEATHER_LOCK)
-        .and_then(|v| match v {
-            FlagValue::WeatherType(weather) => Some(weather),
-            _ => None,
-        })
-        && player.player_weather() != weather
-    {
-        player.set_player_weather(weather);
     }
 }
 
@@ -1398,6 +1470,7 @@ impl Handler for VitalsHandler {
         set: &dyn ApplicableRegionSet,
         now: Instant,
         last_vitals: &RwLock<Option<Instant>>,
+        invincible: bool,
     ) {
         let (amount_flag, delay_flag, min_flag, max_flag) = self.flags();
         let subj = &subject(player);
@@ -1424,7 +1497,7 @@ impl Handler for VitalsHandler {
         }
         if amount < 0
             && (!matches!(player.game_mode(), GameMode::Survival | GameMode::Adventure)
-                || crate::world_guard::session_invincible(player))
+                || invincible)
         {
             return;
         }
@@ -1463,14 +1536,17 @@ impl Handler for VitalsHandler {
             return;
         }
 
+        let target = if delay == 0 {
+            if amount > 0 { max } else { min }
+        } else {
+            (current + f64::from(amount)).max(min).min(max)
+        };
         match self {
             VitalsHandler::Heal => {
-                let target = if amount > 0 { max } else { min };
                 player.set_health(target);
             }
             VitalsHandler::Feed => {
-                let target = if amount > 0 { max as i32 } else { min as i32 };
-                player.set_food_level(target);
+                player.set_food_level(target as i32);
                 player.set_saturation(player.food_level() as f64);
             }
         }
@@ -1681,7 +1757,7 @@ mod tests {
     #[test]
     fn time_lock_grammar_matches_java() {
         assert_eq!(parse_time_lock("1000"), Some((1000, false)));
-        assert_eq!(parse_time_lock("+1000"), Some((1000, false)));
+        assert_eq!(parse_time_lock("+1000"), Some((1000, true)));
         assert_eq!(parse_time_lock("-1000"), Some((-1000, true)));
         assert_eq!(parse_time_lock(""), None);
         assert_eq!(parse_time_lock("abc"), None);
@@ -1975,6 +2051,35 @@ mod tests {
     }
 
     #[test]
+    fn invincibility_follows_region_entry_and_exit() {
+        let region = cube("region");
+        region.set_flag(
+            &builtin::INVINCIBILITY,
+            Some(FlagValue::State(State::Allow)),
+        );
+        let inside = crate::protection::RegionResultSet::new(vec![region], None);
+        let outside = crate::protection::RegionResultSet::new(vec![], None);
+        let player = player("Steve");
+        let handle = handle(&player);
+        let session = Session::new();
+        session.initialize(&handle, &outside);
+        let destination = Location::new("world", 5.0, 5.0, 5.0);
+        assert!(
+            session
+                .test_move_to(&handle, &destination, &inside, MoveType::Move, false)
+                .is_none()
+        );
+        assert!(session.is_invincible());
+        let destination = Location::new("world", 50.0, 5.0, 50.0);
+        assert!(
+            session
+                .test_move_to(&handle, &destination, &outside, MoveType::Move, false)
+                .is_none()
+        );
+        assert!(!session.is_invincible());
+    }
+
+    #[test]
     fn heal_flag_restores_health() {
         let region = cube("region");
         region.set_flag(&builtin::HEAL_AMOUNT, Some(FlagValue::Int(20)));
@@ -2075,6 +2180,84 @@ mod tests {
 
         handler.uninitialize(&handle, &handle.location(), &set);
         assert_eq!(player.player_time_offset(), 0);
+    }
+
+    #[test]
+    fn leaving_time_and_weather_regions_restores_prior_overrides() {
+        let region = cube("region");
+        region.set_flag(&builtin::TIME_LOCK, Some(FlagValue::String("+1000".into())));
+        region.set_flag(
+            &builtin::WEATHER_LOCK,
+            Some(FlagValue::WeatherType(WeatherType::Clear)),
+        );
+        let inside = crate::protection::RegionResultSet::new(vec![region], None);
+        let outside = crate::protection::RegionResultSet::new(vec![], None);
+        let player = player("Steve");
+        let handle = handle(&player);
+        player.set_player_time(8000, false);
+        player.set_player_weather(WeatherType::Downfall);
+        let mut time = TimeLockHandler::default();
+        let mut weather = WeatherLockHandler::default();
+        time.initialize(&handle, &handle.location(), &outside);
+        weather.initialize(&handle, &handle.location(), &outside);
+        for handler in [
+            &mut time as &mut dyn Handler,
+            &mut weather as &mut dyn Handler,
+        ] {
+            handler.on_cross_boundary(
+                &handle,
+                &handle.location(),
+                &handle.location(),
+                &inside,
+                &[],
+                &[],
+                MoveType::Move,
+            );
+        }
+        assert_eq!(player.player_time_offset(), 1000);
+        assert!(player.is_player_time_relative());
+        assert_eq!(player.player_weather(), WeatherType::Clear);
+        for handler in [
+            &mut time as &mut dyn Handler,
+            &mut weather as &mut dyn Handler,
+        ] {
+            handler.on_cross_boundary(
+                &handle,
+                &handle.location(),
+                &handle.location(),
+                &outside,
+                &[],
+                &[],
+                MoveType::Move,
+            );
+        }
+        assert_eq!(player.player_time_offset(), 8000);
+        assert!(!player.is_player_time_relative());
+        assert_eq!(player.player_weather(), WeatherType::Downfall);
+    }
+
+    #[test]
+    fn delayed_heal_and_feed_apply_amounts_independently() {
+        let region = cube("region");
+        for (flag, amount) in [
+            (&builtin::HEAL_AMOUNT, 2),
+            (&builtin::FEED_AMOUNT, 3),
+            (&builtin::HEAL_DELAY, 5),
+            (&builtin::FEED_DELAY, 5),
+        ] {
+            region.set_flag(flag, Some(FlagValue::Int(amount)));
+        }
+        let set = crate::protection::RegionResultSet::new(vec![region], None);
+        let player = player("Steve");
+        let handle = handle(&player);
+        let session = Session::new();
+        session.initialize(&handle, &set);
+        session.tick(&handle, &set);
+        assert_eq!(player.health(), 12.0);
+        assert_eq!(player.food_level(), 13);
+        session.tick(&handle, &set);
+        assert_eq!(player.health(), 12.0);
+        assert_eq!(player.food_level(), 13);
     }
 
     #[test]

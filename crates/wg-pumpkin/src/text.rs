@@ -1,17 +1,4 @@
-//! Rendering [`wg_core`] text components for Pumpkin.
-//!
-//! `wg-core` builds messages as trees of styled components, exactly as
-//! WorldGuard's `TextComponent` does. Pumpkin's component type is a richer
-//! resource with no flat converter, and the two models do not line up field for
-//! field (`wg-core` keeps a single `Option<Color>`, Pumpkin takes a named or
-//! RGB colour plus separate decoration flags).
-//!
-//! Pumpkin does, however, parse legacy section-sign strings into a component
-//! tree, so the bridge is the same one WorldGuard itself uses for plain-string
-//! flags: render the `wg-core` component back down to a legacy string and let
-//! Pumpkin re-parse it. That keeps this file small and means styling that
-//! `wg-core` understands survives the round trip without a field-by-field
-//! mapping that would silently drop anything the two models disagree on.
+//! Preserves component structure and interactions across the host boundary.
 
 use pumpkin_plugin_api::text::TextComponent as PumpkinText;
 
@@ -29,14 +16,59 @@ fn to_legacy(component: &wg_core::text::TextComponent, out: &mut String) {
 }
 
 /// Convert a `wg-core` component into Pumpkin's.
-///
-/// Click and hover events are dropped: Pumpkin's parser builds them from the
-/// legacy string, and legacy has no encoding for them. Flags that set them
-/// still display their text; only the interactive behaviour is lost.
 pub fn to_pumpkin(component: &wg_core::text::TextComponent) -> PumpkinText {
-    let mut legacy = String::new();
-    to_legacy(component, &mut legacy);
-    PumpkinText::from_legacy_string(&legacy)
+    use pumpkin_plugin_api::text::NamedColor;
+    use wg_core::text::{ClickEvent, Color};
+    let mut text = PumpkinText::from_legacy_string(component.text());
+    if let Some(color) = component.colour() {
+        text = text.color_named(match color {
+            Color::Black => NamedColor::Black,
+            Color::DarkBlue => NamedColor::DarkBlue,
+            Color::DarkGreen => NamedColor::DarkGreen,
+            Color::DarkAqua => NamedColor::DarkAqua,
+            Color::DarkRed => NamedColor::DarkRed,
+            Color::DarkPurple => NamedColor::DarkPurple,
+            Color::Gold => NamedColor::Gold,
+            Color::Gray => NamedColor::Gray,
+            Color::DarkGray => NamedColor::DarkGray,
+            Color::Blue => NamedColor::Blue,
+            Color::Green => NamedColor::Green,
+            Color::Aqua => NamedColor::Aqua,
+            Color::Red => NamedColor::Red,
+            Color::LightPurple => NamedColor::LightPurple,
+            Color::Yellow => NamedColor::Yellow,
+            Color::White => NamedColor::White,
+        });
+    }
+    if let Some(value) = component.bold_value() {
+        text = text.bold(value);
+    }
+    if let Some(value) = component.italic_value() {
+        text = text.italic(value);
+    }
+    if let Some(value) = component.underlined_value() {
+        text = text.underlined(value);
+    }
+    if let Some(value) = component.strikethrough_value() {
+        text = text.strikethrough(value);
+    }
+    if let Some(value) = component.obfuscated_value() {
+        text = text.obfuscated(value);
+    }
+    if let Some(click) = component.click_event() {
+        text = match click {
+            ClickEvent::RunCommand(command) => text.click_run_command(command),
+            ClickEvent::SuggestCommand(command) => text.click_suggest_command(command),
+            ClickEvent::OpenUrl(url) => text.click_open_url(url),
+        };
+    }
+    if let Some(hover) = component.hover_event() {
+        text = text.hover_show_text(PumpkinText::from_legacy_string(&hover.value));
+    }
+    for child in component.children() {
+        text = text.add_child(to_pumpkin(child));
+    }
+    text
 }
 
 /// Render a `wg-core` component to a legacy string, for the raw-send paths.

@@ -147,6 +147,22 @@ impl TextComponent {
         &self.children
     }
 
+    pub fn bold_value(&self) -> Option<bool> {
+        self.bold
+    }
+    pub fn italic_value(&self) -> Option<bool> {
+        self.italic
+    }
+    pub fn underlined_value(&self) -> Option<bool> {
+        self.underlined
+    }
+    pub fn strikethrough_value(&self) -> Option<bool> {
+        self.strikethrough
+    }
+    pub fn obfuscated_value(&self) -> Option<bool> {
+        self.obfuscated
+    }
+
     pub fn with_color(mut self, color: Color) -> Self {
         self.color = Some(color);
         self

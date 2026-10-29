@@ -30,12 +30,7 @@
 //! before returning. Each handler destructures its record for that reason, which
 //! also makes the return path explicit about which fields survive.
 //!
-//! ## Listeners that are registered but inert
-//!
-//! Three handlers below cannot be completed against the pinned Pumpkin API, and
-//! say so where they are defined rather than quietly passing. Each is still
-//! registered: the logic is correct, and it starts working if the host grows the
-//! missing accessor.
+//! Event coverage and remaining host limitations are recorded in `API-AUDIT.md`.
 
 use std::sync::Arc;
 
@@ -510,10 +505,8 @@ impl EventHandler<SignChangeEvent> for OnSignChange {
 
 /// Port of `EntitySpawnListener#onEntitySpawn`.
 ///
-/// **Inert.** `deny-spawn` is a set flag keyed by entity type, and resolving it
-/// needs a `DomainValue` built from the type name plus its owning player.
-/// Pumpkin's payload carries the type name but exposes no way to reach the
-/// spawned entity's handle, so the domain cannot be built.
+/// Still incomplete: type, position and world are available, but Java's plugin-spawn
+/// and tamed-entity exceptions need spawn-reason and ownership information.
 struct OnEntitySpawn;
 
 impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
@@ -524,6 +517,10 @@ impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
 
 /// Register every listener, in the Java declaration order.
 pub fn register_all(context: &Context) {
+    let _ = context.register_event_handler::<
+        pumpkin_plugin_api::events::entity::entity_damage::EntityDamageEvent,
+        _,
+    >(crate::damage::OnEntityDamage, EventPriority::High, true);
     let _ = context.register_event_handler::<BlockBreakEvent, _>(
         OnBlockBreak,
         EventPriority::High,
@@ -577,9 +574,7 @@ pub fn register_all(context: &Context) {
         true,
     );
 
-    // `deny-spawn` is a set flag keyed by entity type and still cannot be completed: see
-    // [`OnEntitySpawn`], which stays registered so it starts working if the host grows the
-    // accessor.
+    // Spawn exceptions still need information absent from this event's payload.
     let _ = context.register_event_handler::<EntitySpawnEvent, _>(
         OnEntitySpawn,
         EventPriority::High,

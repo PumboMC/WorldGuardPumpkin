@@ -94,6 +94,11 @@ fn is_op(sender: &CommandSender) -> bool {
 /// non-operator granted `worldguard:region.flag.regions.member.spawn` passes the member
 /// check and fails the owner check exactly as in Java.
 fn granted(sender: &CommandSender, server: &Arc<Server>, node: &str) -> bool {
+    if let Some(player) = sender.as_player()
+        && let Some(granted) = player.has_permission_set(node)
+    {
+        return granted;
+    }
     sender.has_permission(server, node) || is_op(sender)
 }
 

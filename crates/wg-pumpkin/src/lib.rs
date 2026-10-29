@@ -45,6 +45,7 @@ mod player;
 mod region_ops;
 mod region_players;
 mod regions;
+mod sessions;
 mod text;
 /// Talks to WorldEdit over the host's IPC interface.
 mod worldedit;
@@ -129,7 +130,11 @@ impl Plugin for WorldGuardPumpkin {
         // Clone the handle out of `context` so the sink does not borrow it.
         let server = context.get_server();
         wg_core::world_guard::set_notification_sink(Box::new(move |component| {
-            for player in server.get_all_players() {
+            for player in server
+                .get_all_players()
+                .into_iter()
+                .filter(player::receives_notifications)
+            {
                 player.send_system_message(text::to_pumpkin(component), false);
             }
         }));
@@ -168,6 +173,7 @@ impl Plugin for WorldGuardPumpkin {
 
         events::register_all(&context);
         commands::register_all(&context);
+        sessions::register(&context)?;
 
         pumpkin_plugin_api::logging::log(
             pumpkin_plugin_api::logging::LogLevel::Info,
@@ -182,6 +188,7 @@ impl Plugin for WorldGuardPumpkin {
     }
 
     fn on_unload(&self, _context: Context) -> Result<()> {
+        sessions::stop();
         if let Some(platform) = PLATFORM.get() {
             use wg_core::platform::WorldGuardPlatform;
             platform.unload();

@@ -127,6 +127,9 @@ pub trait LocalPlayer: Send + Sync + std::fmt::Debug {
     fn reset_fall_distance(&self);
 
     fn player_weather(&self) -> WeatherType;
+    fn player_weather_override(&self) -> Option<WeatherType> {
+        Some(self.player_weather())
+    }
     fn set_player_weather(&self, weather: WeatherType);
     fn reset_player_weather(&self);
 

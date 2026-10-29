@@ -21,9 +21,7 @@ use crate::text as wg_text;
 
 /// Minecraft's overworld build bounds.
 ///
-/// Pumpkin's `world` resource exposes no height accessors, so region Y bounds
-/// and the height migration use the vanilla 1.18+ values for every dimension.
-/// A world built with custom generator bounds will be judged against these.
+/// Used for an unresolved world; maximum Y is not exposed by the live-world API.
 const DEFAULT_MIN_Y: i32 = -64;
 const DEFAULT_MAX_Y: i32 = 319;
 
@@ -125,15 +123,27 @@ impl WorldGuardPlatform for PumpkinPlatform {
     }
 
     fn default_game_mode(&self) -> GameMode {
-        GameMode::Survival
+        crate::player::from_pumpkin_gamemode(self.server.get_default_gamemode())
     }
 
     fn broadcast_notification_raw(&self, message: &str) {
-        self.server.broadcast(message);
+        for player in self
+            .server
+            .get_all_players()
+            .into_iter()
+            .filter(crate::player::receives_notifications)
+        {
+            player.send_system_message(crate::player::legacy(message), false);
+        }
     }
 
     fn broadcast_notification_component(&self, component: &TextComponent) {
-        for player in self.server.get_all_players() {
+        for player in self
+            .server
+            .get_all_players()
+            .into_iter()
+            .filter(crate::player::receives_notifications)
+        {
             player.send_system_message(wg_text::to_pumpkin(component), false);
         }
     }
@@ -146,8 +156,11 @@ impl WorldGuardPlatform for PumpkinPlatform {
             .collect()
     }
 
-    fn world_min_y(&self, _world: &str) -> i32 {
-        DEFAULT_MIN_Y
+    fn world_min_y(&self, world: &str) -> i32 {
+        self.server
+            .get_world_by_name(world)
+            .map(|world| world.get_min_y())
+            .unwrap_or(DEFAULT_MIN_Y)
     }
 
     fn world_max_y(&self, _world: &str) -> i32 {

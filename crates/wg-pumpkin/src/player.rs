@@ -16,6 +16,18 @@ use wg_core::local_player::{Actor, GameMode, LocalPlayer, WeatherType};
 use wg_core::text::TextComponent;
 use wg_core::util::locations::Location;
 
+pub(crate) fn receives_notifications(player: &Player) -> bool {
+    player
+        .has_permission_set("worldguard:notify")
+        .or_else(|| player.has_permission_set("worldguard.notify"))
+        .unwrap_or_else(|| {
+            player.has_permission("worldguard:notify")
+                || player.has_permission("worldguard.notify")
+                || player.get_permission_level()
+                    >= pumpkin_plugin_api::permission::PermissionLevel::Three
+        })
+}
+
 use crate::text as wg_text;
 
 /// The world name Pumpkin reports for a player's current world.
@@ -48,7 +60,7 @@ fn to_pumpkin_gamemode(mode: GameMode) -> pumpkin_plugin_api::common::GameMode {
 ///
 /// The two enums differ only in that Pumpkin carries cases Bukkit has no
 /// equivalent for; those fall back to Survival.
-fn from_pumpkin_gamemode(mode: pumpkin_plugin_api::common::GameMode) -> GameMode {
+pub(crate) fn from_pumpkin_gamemode(mode: pumpkin_plugin_api::common::GameMode) -> GameMode {
     use pumpkin_plugin_api::common::GameMode as P;
     match mode {
         P::Survival => GameMode::Survival,
@@ -133,9 +145,25 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn kick(&self, message: &str) {
-        // `player` exposes no disconnect. `ban` is the only removal primitive
-        // and it is not a substitute, so this does nothing.
-        let _ = message;
+        use pumpkin_plugin_api::player::{
+            BedrockDisconnectReason, BedrockKickOptions, JavaKickOptions, SocketTeardownPolicy,
+        };
+        if let Some(java) = self.player.as_java() {
+            java.kick(JavaKickOptions {
+                reason: legacy(message),
+                log_to_console: true,
+                teardown_policy: SocketTeardownPolicy::Graceful,
+            });
+        } else if let Some(bedrock) = self.player.as_bedrock() {
+            bedrock.kick(&BedrockKickOptions {
+                reason: BedrockDisconnectReason::Kicked,
+                message: message.to_string(),
+                skip_message: false,
+                filtered_message: String::new(),
+                log_to_console: true,
+                teardown_policy: SocketTeardownPolicy::Graceful,
+            });
+        }
     }
 
     fn ban(&self, message: &str) {
@@ -199,24 +227,48 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn player_weather(&self) -> WeatherType {
-        WeatherType::Clear
+        self.player_weather_override().unwrap_or(WeatherType::Clear)
     }
 
-    fn set_player_weather(&self, _weather: WeatherType) {}
+    fn player_weather_override(&self) -> Option<WeatherType> {
+        self.player
+            .get_player_weather()
+            .map(|weather| match weather {
+                pumpkin_plugin_api::player::PlayerWeather::Clear => WeatherType::Clear,
+                pumpkin_plugin_api::player::PlayerWeather::Downfall => WeatherType::Downfall,
+            })
+    }
 
-    fn reset_player_weather(&self) {}
+    fn set_player_weather(&self, weather: WeatherType) {
+        use pumpkin_plugin_api::player::PlayerWeather;
+        self.player.set_player_weather(match weather {
+            WeatherType::Clear => PlayerWeather::Clear,
+            // The v0.1 API has no separate thunder override.
+            WeatherType::Downfall | WeatherType::Thunder => PlayerWeather::Downfall,
+        });
+    }
+
+    fn reset_player_weather(&self) {
+        self.player.reset_player_weather();
+    }
 
     fn is_player_time_relative(&self) -> bool {
-        true
+        self.player.is_player_time_relative()
     }
 
     fn player_time_offset(&self) -> i64 {
-        0
+        self.player.get_player_time().unwrap_or(0) as i64
     }
 
-    fn set_player_time(&self, _time: i64, _relative: bool) {}
+    fn set_player_time(&self, time: i64, relative: bool) {
+        // WIT uses u64; wrapping a negative offset would overflow the host's addition.
+        self.player
+            .set_player_time(time.rem_euclid(24_000) as u64, relative);
+    }
 
-    fn reset_player_time(&self) {}
+    fn reset_player_time(&self) {
+        self.player.reset_player_time();
+    }
 
     fn is_op(&self) -> bool {
         self.player.get_permission_level() >= pumpkin_plugin_api::permission::PermissionLevel::Three
