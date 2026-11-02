@@ -33,11 +33,14 @@ pub enum StorageError {
     },
     /// A malformed document.
     Parse { path: PathBuf, message: String },
+    /// An operation would discard unsaved data or is already in progress.
+    Conflict { message: String },
 }
 
 impl std::fmt::Display for StorageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            StorageError::Conflict { message } => write!(f, "{message}"),
             StorageError::Io { path, source } => {
                 write!(
                     f,
@@ -193,6 +196,8 @@ pub struct RegionManager {
     saving: AtomicBool,
     /// Set when a save failed, surfaced by `/rg` as a warning.
     save_failed: AtomicBool,
+    structural_dirty: AtomicBool,
+    load_failed: AtomicBool,
 }
 
 impl RegionManager {
@@ -205,6 +210,8 @@ impl RegionManager {
             index: RwLock::new(RegionIndex::default()),
             saving: AtomicBool::new(false),
             save_failed: AtomicBool::new(false),
+            structural_dirty: AtomicBool::new(false),
+            load_failed: AtomicBool::new(false),
         }
     }
 
@@ -254,6 +261,9 @@ impl RegionManager {
             regions.insert(key.clone(), region.clone());
         }
         self.index.write().expect("region index").insert(&region);
+        if !region.is_transient() {
+            self.structural_dirty.store(true, Ordering::Release);
+        }
         true
     }
 
@@ -263,39 +273,87 @@ impl RegionManager {
         let removed = self.regions.write().expect("region manager").remove(&key);
         if removed.is_some() {
             self.index.write().expect("region index").remove(&key);
+            if removed.as_ref().is_some_and(|r| !r.is_transient()) {
+                self.structural_dirty.store(true, Ordering::Release);
+            }
         }
         removed
     }
 
     /// Whether any region is unsaved.
     pub fn has_changed(&self) -> bool {
-        self.regions
-            .read()
-            .expect("region manager")
-            .values()
-            .any(|region| region.is_dirty())
+        self.structural_dirty.load(Ordering::Acquire)
+            || self
+                .regions
+                .read()
+                .expect("region manager")
+                .values()
+                .any(|region| region.is_dirty())
     }
 
     /// Clear every region without touching the store.
     pub fn clear(&self) {
+        if self.all().iter().any(|r| !r.is_transient()) {
+            self.structural_dirty.store(true, Ordering::Release);
+        }
         self.regions.write().expect("region manager").clear();
         *self.index.write().expect("region index") = RegionIndex::default();
     }
 
-    /// Reload from the backing store, discarding unsaved changes.
+    /// Reload only when doing so will not discard unsaved changes.
     pub fn load(&self, flags: &dyn FlagRegistry) -> Result<(), StorageError> {
-        let loaded = self.database.load_all(flags)?;
-        self.clear();
-        for region in loaded {
-            self.add(region);
+        if self.has_changed() {
+            return Err(StorageError::Conflict {
+                message: format!("Cannot reload '{}': unsaved region changes", self.name),
+            });
         }
+        self.load_discarding_changes(flags)
+    }
+
+    /// Explicitly discard unsaved changes after a successful read.
+    pub fn load_discarding_changes(&self, flags: &dyn FlagRegistry) -> Result<(), StorageError> {
+        let loaded = match self.database.load_all(flags) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                self.load_failed.store(true, Ordering::Release);
+                return Err(error);
+            }
+        };
+        let mut replacement = BTreeMap::new();
+        let mut index = RegionIndex::default();
+        for region in loaded {
+            if replacement.contains_key(region.id()) {
+                return Err(StorageError::Conflict {
+                    message: format!("Duplicate region '{}' in '{}'", region.id(), self.name),
+                });
+            }
+            index.insert(&region);
+            region.clear_dirty();
+            replacement.insert(region.id().to_string(), region);
+        }
+        let mut regions = self.regions.write().expect("region manager");
+        let mut current_index = self.index.write().expect("region index");
+        *regions = replacement;
+        *current_index = index;
+        self.structural_dirty.store(false, Ordering::Release);
+        self.load_failed.store(false, Ordering::Release);
         Ok(())
     }
 
     /// Persist every non-transient region.
     pub fn save(&self) -> Result<(), StorageError> {
+        if self.load_failed.load(Ordering::Acquire) {
+            return Err(StorageError::Conflict {
+                message: format!(
+                    "Cannot save '{}': region data failed to load; resolve the storage error and reload first",
+                    self.name
+                ),
+            });
+        }
         if self.saving.swap(true, Ordering::AcqRel) {
-            return Ok(());
+            return Err(StorageError::Conflict {
+                message: format!("Save already in progress for '{}'", self.name),
+            });
         }
         let regions: Vec<Arc<ProtectedRegion>> = self
             .regions
@@ -308,6 +366,7 @@ impl RegionManager {
         let result = self.database.save_all(&regions);
         if result.is_ok() {
             self.save_failed.store(false, Ordering::Release);
+            self.structural_dirty.store(false, Ordering::Release);
         } else {
             self.save_failed.store(true, Ordering::Release);
         }
@@ -320,6 +379,60 @@ impl RegionManager {
         self.save_failed.load(Ordering::Acquire)
     }
 
+    /// Replace geometry with a newly constructed region of the same ID, preserving
+    /// metadata and reconnecting children. Use instead of mutating indexed bounds.
+    pub fn replace_geometry(
+        &self,
+        replacement: Arc<ProtectedRegion>,
+    ) -> Result<Arc<ProtectedRegion>, String> {
+        let mut regions = self.regions.write().expect("region manager");
+        let old = regions
+            .get(replacement.id())
+            .cloned()
+            .ok_or_else(|| format!("Unknown region '{}'", replacement.id()))?;
+        if old.is_transient() != replacement.is_transient()
+            || !old.is_physical_area()
+            || !replacement.is_physical_area()
+        {
+            return Err(
+                "Geometry replacement requires physical regions with matching persistence".into(),
+            );
+        }
+        replacement.copy_from(&old);
+        let mut index = self.index.write().expect("region index");
+        for child in regions
+            .values()
+            .filter(|r| r.parent_id().as_deref() == Some(old.id()))
+        {
+            child
+                .set_parent(Some(&replacement))
+                .map_err(|_| "Circular parent during geometry replacement".to_string())?;
+        }
+        index.remove(old.id());
+        index.insert(&replacement);
+        regions.insert(replacement.id().to_string(), replacement.clone());
+        self.structural_dirty.store(true, Ordering::Release);
+        Ok(replacement)
+    }
+
+    /// Redefine a cuboid and rebuild its index entry while preserving metadata.
+    pub fn redefine_cuboid(
+        &self,
+        id: &str,
+        first: crate::util::vector::BlockVector3,
+        second: crate::util::vector::BlockVector3,
+    ) -> Result<Arc<ProtectedRegion>, String> {
+        let old = self
+            .get(id)
+            .ok_or_else(|| format!("Unknown region '{id}'"))?;
+        if old.region_type() != RegionType::Cuboid {
+            return Err("Region is not a cuboid; construct replacement geometry explicitly".into());
+        }
+        let replacement =
+            ProtectedRegion::cuboid_with(old.id(), old.is_transient(), first, second)?;
+        self.replace_geometry(replacement)
+    }
+
     /// The regions containing `location`, plus the global region.
     ///
     /// Port of `RegionManager#queryContains`.
@@ -329,6 +442,7 @@ impl RegionManager {
         option: QueryOption,
     ) -> Vec<Arc<ProtectedRegion>> {
         let position = location.to_block_point();
+        let regions = self.regions.read().expect("region manager");
         let ids = self
             .index
             .read()
@@ -337,7 +451,6 @@ impl RegionManager {
 
         let mut found: Vec<Arc<ProtectedRegion>> = Vec::new();
         {
-            let regions = self.regions.read().expect("region manager");
             for id in ids {
                 let Some(region) = regions.get(&id) else {
                     continue;
@@ -347,6 +460,7 @@ impl RegionManager {
                 }
             }
         }
+        drop(regions);
 
         if option.compute_parents() {
             let mut seen: Vec<String> = found.iter().map(|r| r.id().to_string()).collect();
@@ -552,11 +666,60 @@ impl RegionContainer {
             .remove(world);
     }
 
-    /// Load a manager from `database` for `world`, replacing any existing one.
+    /// Construct an unpublished manager. Prefer [`Self::load_checked`].
     pub fn load(&self, world: &str, database: Arc<dyn RegionDatabase>) -> Arc<RegionManager> {
+        Arc::new(RegionManager::new(world, database))
+    }
+
+    /// Load privately, publishing only after a complete successful read. Existing
+    /// dirty managers are never replaced implicitly.
+    pub fn load_checked(
+        &self,
+        world: &str,
+        database: Arc<dyn RegionDatabase>,
+        flags: &dyn FlagRegistry,
+    ) -> Result<Arc<RegionManager>, StorageError> {
+        let _guard = self.lock.lock().expect("region container lock");
+        let mut managers = self.managers.write().expect("region container");
+        if managers.get(world).is_some_and(|m| m.has_changed()) {
+            return Err(StorageError::Conflict {
+                message: format!("Cannot replace '{world}': unsaved region changes"),
+            });
+        }
         let manager = Arc::new(RegionManager::new(world, database));
-        self.put(manager.clone());
-        manager
+        manager.load(flags)?;
+        managers.insert(world.to_string(), manager.clone());
+        Ok(manager)
+    }
+
+    /// Return per-world reload failures without discarding dirty managers.
+    pub fn reload_checked(&self, flags: &dyn FlagRegistry) -> Vec<(String, StorageError)> {
+        self.managers
+            .read()
+            .expect("region container")
+            .values()
+            .filter_map(|manager| {
+                manager
+                    .load(flags)
+                    .err()
+                    .map(|e| (manager.name().to_string(), e))
+            })
+            .collect()
+    }
+
+    /// Return per-world save failures to the caller.
+    pub fn save_all_checked(&self) -> Vec<(String, StorageError)> {
+        self.managers
+            .read()
+            .expect("region container")
+            .values()
+            .filter_map(|manager| {
+                manager
+                    .save()
+                    .err()
+                    .map(|e| (manager.name().to_string(), e))
+            })
+            .collect()
     }
 
     /// Reload every world's regions.
@@ -846,7 +1009,13 @@ fn marshal_region(
 
     let mut flag_values = BTreeMap::new();
     for (name, value) in region.flags() {
-        let Some(flag) = flags.get(&name) else {
+        // Group companions are stored on regions but deliberately not registered.
+        // Java retains their flag handles in the map; our name-keyed map must
+        // resolve the companion through its parent before marshalling it.
+        let Some(flag) = flags
+            .get(&name)
+            .or_else(|| flags.get(name.strip_suffix("-group")?)?.region_group_flag())
+        else {
             continue;
         };
         flag_values.insert(name, flag.marshal(&value));
@@ -943,7 +1112,8 @@ impl RegionDatabase for YamlRegionDatabase {
         let mut processor = self.processor();
         if let Err(err) = processor.load() {
             // A missing file is not an error: the world simply has no regions.
-            if !self.path.exists() {
+            if matches!(&err, crate::yaml::LoadError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
+            {
                 return Ok(Vec::new());
             }
             return Err(match err {
@@ -958,6 +1128,15 @@ impl RegionDatabase for YamlRegionDatabase {
             });
         }
 
+        if processor
+            .get_property("regions")
+            .is_some_and(|value| value.as_map().is_none())
+        {
+            return Err(StorageError::Parse {
+                path: self.path.clone(),
+                message: "'regions' must be a mapping".into(),
+            });
+        }
         let region_data = processor.get_nodes("regions");
         let mut loaded: Vec<Arc<ProtectedRegion>> = Vec::new();
         let mut pending: Vec<(String, String)> = Vec::new();
@@ -966,10 +1145,10 @@ impl RegionDatabase for YamlRegionDatabase {
             let kind = match node.get("type").and_then(Value::as_str) {
                 Some(kind) => kind,
                 None => {
-                    crate::world_guard::log_warning(&format!(
-                        "Undefined region type for region '{id}'!"
-                    ));
-                    continue;
+                    return Err(StorageError::Parse {
+                        path: self.path.clone(),
+                        message: format!("Missing type for region '{id}'"),
+                    });
                 }
             };
 
@@ -1038,7 +1217,10 @@ impl RegionDatabase for YamlRegionDatabase {
             };
 
             let Some(region) = result else {
-                continue;
+                return Err(StorageError::Parse {
+                    path: self.path.clone(),
+                    message: format!("Invalid geometry or type for region '{id}'"),
+                });
             };
 
             if let Some(priority) = node.get("priority").and_then(Value::as_i64) {
@@ -1073,18 +1255,25 @@ impl RegionDatabase for YamlRegionDatabase {
             .map(|r| (r.id().to_string(), r.clone()))
             .collect();
         for (id, parent_id) in pending {
-            let Some(parent) = by_id.get(&parent_id) else {
-                crate::world_guard::log_warning(&format!("Unknown region parent: {parent_id}"));
-                continue;
+            let Some(parent) = by_id.get(&crate::util::normalize(&parent_id)) else {
+                return Err(StorageError::Parse {
+                    path: self.path.clone(),
+                    message: format!("Unknown parent '{parent_id}' for region '{id}'"),
+                });
             };
             let Some(region) = by_id.get(&id) else {
                 continue;
             };
             if region.set_parent(Some(parent)).is_err() {
-                crate::world_guard::log_warning(&format!(
-                    "Circular inheritance detected! Can't set the parent of '{id}' to parent '{parent_id}'"
-                ));
+                return Err(StorageError::Parse {
+                    path: self.path.clone(),
+                    message: format!("Circular parent '{parent_id}' for region '{id}'"),
+                });
             }
+        }
+
+        for region in &loaded {
+            region.clear_dirty();
         }
 
         Ok(loaded)
@@ -1225,6 +1414,116 @@ mod tests {
     use crate::protection::flags::registry::SimpleFlagRegistry;
     use crate::protection::flags::value::{FlagValue, State};
     use crate::util::vector::BlockVector3;
+
+    #[test]
+    fn replacing_geometry_reindexes_and_preserves_relationships() {
+        let dir = temp_dir("replace-geometry");
+        let manager = RegionManager::new("world", driver(&dir).get("world"));
+        let parent = cube(
+            "parent",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(10, 10, 10),
+        );
+        parent.set_priority(7);
+        parent.set_flag(&PVP, Some(FlagValue::State(State::Deny)));
+        let child = cube(
+            "child",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(1, 1, 1),
+        );
+        child.set_parent(Some(&parent)).unwrap();
+        manager.add(parent);
+        manager.add(child.clone());
+        for (min, max, present, absent) in [
+            (0, 40, 32, 50),
+            (100, 110, 105, 32),
+            (-10000, 10000, 9000, 11000),
+            (200, 210, 205, 9000),
+        ] {
+            let replacement = cube(
+                "parent",
+                BlockVector3::new(min, 0, min),
+                BlockVector3::new(max, 10, max),
+            );
+            let replacement = manager.replace_geometry(replacement).unwrap();
+            assert_eq!(replacement.priority(), 7);
+            assert_eq!(replacement.flag(&PVP), Some(FlagValue::State(State::Deny)));
+            assert!(Arc::ptr_eq(&child.parent().unwrap(), &replacement));
+            let query = |x| {
+                manager
+                    .query_contains(
+                        &Location::new("world", x as f64, 5.0, x as f64),
+                        QueryOption::None,
+                    )
+                    .iter()
+                    .any(|r| r.id() == "parent")
+            };
+            assert!(query(present));
+            assert!(!query(absent));
+        }
+        let poly = ProtectedRegion::polygonal(
+            "parent",
+            vec![
+                BlockVector2::new(100, 100),
+                BlockVector2::new(110, 100),
+                BlockVector2::new(110, 110),
+                BlockVector2::new(100, 110),
+            ],
+            20,
+            30,
+        )
+        .unwrap();
+        manager.replace_geometry(poly).unwrap();
+        manager.save().unwrap();
+        let loaded = RegionManager::new("world", driver(&dir).get("world"));
+        loaded.load(&registry()).unwrap();
+        assert!(
+            loaded
+                .get("parent")
+                .unwrap()
+                .contains(BlockVector3::new(105, 25, 105))
+        );
+        assert!(Arc::ptr_eq(
+            &loaded.get("child").unwrap().parent().unwrap(),
+            &loaded.get("parent").unwrap()
+        ));
+    }
+
+    #[test]
+    fn failed_load_is_not_published_and_dirty_reload_is_refused() {
+        let dir = temp_dir("failed-load");
+        let db = driver(&dir).get("world");
+        std::fs::create_dir_all(db.path().parent().unwrap()).unwrap();
+        std::fs::write(db.path(), "regions: [bad").unwrap();
+        let container = Arc::new(RegionContainer::new());
+        assert!(
+            container
+                .load_checked("world", db.clone(), &registry())
+                .is_err()
+        );
+        assert!(container.get("world").is_none());
+        let set = container.create_query().applicable_regions(
+            &Location::new("world", 0., 0., 0.),
+            QueryOption::None,
+            &config(),
+        );
+        assert_eq!(
+            set.query_value(None, &PVP),
+            Some(FlagValue::State(State::Deny))
+        );
+        assert_eq!(std::fs::read_to_string(db.path()).unwrap(), "regions: [bad");
+        let manager = Arc::new(RegionManager::new("world", db));
+        manager.add(cube(
+            "kept",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(1, 1, 1),
+        ));
+        container.put(manager.clone());
+        assert!(manager.load(&registry()).is_err());
+        assert!(manager.get("kept").is_some());
+        assert!(manager.load_discarding_changes(&registry()).is_err());
+        assert!(manager.get("kept").is_some());
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let mut dir = std::env::temp_dir();
@@ -1712,6 +2011,32 @@ mod tests {
     }
 
     #[test]
+    fn companion_group_flags_survive_save_and_reload() {
+        use crate::protection::flags::value::RegionGroup;
+        let dir = temp_dir("companion-group");
+        let flags = Arc::new(registry());
+        let driver = DirectoryYamlDriver::new(&dir, "regions.yml", flags.clone());
+        let manager = RegionManager::new("world", driver.get("world"));
+        let region = ProtectedRegion::global("__global__").unwrap();
+        let group = BLOCK_BREAK.region_group_flag().unwrap();
+        region.set_flag(&BLOCK_BREAK, Some(FlagValue::State(State::Deny)));
+        region.set_flag(
+            &group,
+            Some(FlagValue::RegionGroup(RegionGroup::NonMembers)),
+        );
+        manager.add(region);
+        manager.save().unwrap();
+        let text = std::fs::read_to_string(dir.join("world").join("regions.yml")).unwrap();
+        assert!(text.contains("block-break-group: NON_MEMBERS"), "{text}");
+        let reloaded = RegionManager::new("world", driver.get("world"));
+        reloaded.load(flags.as_ref()).unwrap();
+        assert_eq!(
+            reloaded.get("__global__").unwrap().flag(&group),
+            Some(FlagValue::RegionGroup(RegionGroup::NonMembers))
+        );
+    }
+
+    #[test]
     fn inheritance_round_trips() {
         let dir = temp_dir("inherit");
         let driver = driver(&dir);
@@ -1810,7 +2135,7 @@ mod tests {
     }
 
     #[test]
-    fn unknown_region_types_are_skipped_with_a_warning() {
+    fn unknown_region_types_fail_load_without_overwriting() {
         let dir = temp_dir("unknown-type");
         std::fs::create_dir_all(dir.join("world")).unwrap();
         std::fs::write(
@@ -1821,7 +2146,8 @@ mod tests {
 
         let flags = registry();
         let manager = RegionManager::new("world", driver(&dir).get("world"));
-        manager.load(&flags).expect("load");
+        assert!(manager.load(&flags).is_err());
+        assert!(manager.save().is_err());
         assert_eq!(manager.size(), 0);
     }
 
@@ -1859,7 +2185,9 @@ mod tests {
         let dir = temp_dir("container");
         let container = Arc::new(RegionContainer::new());
         let driver = driver(&dir);
-        let manager = container.load("world", driver.get("world"));
+        let manager = container
+            .load_checked("world", driver.get("world"), &registry())
+            .unwrap();
         manager.add(cube("r", BlockVector3::ZERO, BlockVector3::new(1, 1, 1)));
 
         assert!(container.contains_key("world"));
@@ -1925,7 +2253,9 @@ mod tests {
     fn a_non_state_flag_comes_from_the_highest_priority_region() {
         let dir = temp_dir("priority-order");
         let container = Arc::new(RegionContainer::new());
-        let manager = container.load("world", driver(&dir).get("world"));
+        let manager = container
+            .load_checked("world", driver(&dir).get("world"), &registry())
+            .unwrap();
 
         // Added low-priority first, so a bucket-ordered walk yields it first — the exact
         // situation the missing sort mishandles.
@@ -1981,7 +2311,9 @@ mod tests {
     fn a_non_state_flag_comes_from_the_highest_priority_region_when_sorted() {
         let dir = temp_dir("priority-order-sort");
         let container = Arc::new(RegionContainer::new());
-        let manager = container.load("world", driver(&dir).get("world"));
+        let manager = container
+            .load_checked("world", driver(&dir).get("world"), &registry())
+            .unwrap();
 
         let low = ProtectedRegion::cuboid(
             "aaa-low",

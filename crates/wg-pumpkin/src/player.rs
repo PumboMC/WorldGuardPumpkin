@@ -35,15 +35,30 @@ fn world_name(player: &Player) -> String {
     world_resource_name(&player.get_world())
 }
 
-/// Pumpkin reports worlds by dimension (`minecraft:overworld`); WorldGuard
-/// stores them by the folder name (`world`). Strip the namespace so the two
-/// agree.
+/// A stable region/config key for a live world.
+///
+/// On the public 0.2.1 host, `get_name` returns the same level name for every
+/// dimension. Keep the existing overworld key, but distinguish the other
+/// dimensions so `-w` never edits a different world's regions.
 pub fn world_resource_name(world: &World) -> String {
-    let name = world.get_name();
-    match name.split_once(':') {
-        Some((namespace, rest)) if namespace == "minecraft" => rest.to_string(),
-        _ => name,
+    region_world_name(&world.get_name(), &world.get_dimension())
+}
+
+fn region_world_name(name: &str, dimension: &str) -> String {
+    match dimension {
+        "minecraft:overworld" => name.to_string(),
+        "minecraft:the_nether" => format!("{name}_nether"),
+        "minecraft:the_end" => format!("{name}_the_end"),
+        _ => format!("{name}_{}", dimension.replace([':', '/'], "_")),
     }
+}
+
+pub(crate) fn world_by_name(server: &Server, name: &str) -> Option<World> {
+    server
+        .get_all_worlds()
+        .into_iter()
+        .find(|world| world_resource_name(world).eq_ignore_ascii_case(name))
+        .or_else(|| server.get_world_by_name(name))
 }
 
 /// Translate a `wg-core` game mode into Pumpkin's.
@@ -285,7 +300,7 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn teleport(&self, location: &Location, success: Option<&str>, fail: Option<&str>) {
-        let Some(world) = self.server.get_world_by_name(&location.extent) else {
+        let Some(world) = world_by_name(&self.server, &location.extent) else {
             if let Some(fail) = fail {
                 self.print_raw(fail);
             }
@@ -501,4 +516,27 @@ pub fn online_players(server: &Arc<Server>) -> Vec<Arc<dyn LocalPlayer>> {
         .into_iter()
         .map(|p| Arc::new(PumpkinPlayer::new(p, server.clone())) as Arc<dyn LocalPlayer>)
         .collect()
+}
+
+#[cfg(test)]
+mod world_name_tests {
+    use super::region_world_name;
+
+    #[test]
+    fn dimensions_with_the_same_host_level_name_have_separate_region_keys() {
+        assert_eq!(region_world_name("world", "minecraft:overworld"), "world");
+        assert_eq!(
+            region_world_name("world", "minecraft:the_nether"),
+            "world_nether"
+        );
+        assert_eq!(
+            region_world_name("world", "minecraft:the_end"),
+            "world_the_end"
+        );
+        assert_eq!(region_world_name("other", "minecraft:overworld"), "other");
+        assert_eq!(
+            region_world_name("world", "plugin:moon/base"),
+            "world_plugin_moon_base"
+        );
+    }
 }

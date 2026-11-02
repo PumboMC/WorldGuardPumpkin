@@ -40,8 +40,8 @@ use pumpkin_plugin_api::events::block::{
     block_place::BlockPlaceEvent, sign_change::SignChangeEvent,
 };
 use pumpkin_plugin_api::events::entity::{
-    entity_damage_by_entity::EntityDamageByEntityEvent, entity_explode::EntityExplodeEvent,
-    entity_spawn::EntitySpawnEvent,
+    creature_spawn::CreatureSpawnEvent, entity_damage_by_entity::EntityDamageByEntityEvent,
+    entity_explode::EntityExplodeEvent, entity_spawn::EntitySpawnEvent,
 };
 use pumpkin_plugin_api::events::player::{
     player_chat::PlayerChatEvent, player_command_send::PlayerCommandSendEvent,
@@ -50,8 +50,8 @@ use pumpkin_plugin_api::events::player::{
 use pumpkin_plugin_api::events::{EventHandler, EventPriority};
 use pumpkin_plugin_api::events_wit::{
     BlockBreakEventData, BlockCanBuildEventData, BlockExplodeEventData, BlockPlaceEventData,
-    EntityExplodeEventData, EntitySpawnEventData, PlayerChatEventData, PlayerCommandSendEventData,
-    PlayerInteractEventData, SignChangeEventData,
+    CreatureSpawnEventData, EntityExplodeEventData, EntitySpawnEventData, PlayerChatEventData,
+    PlayerCommandSendEventData, PlayerInteractEventData, SignChangeEventData,
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::config::ConfigurationManager;
@@ -74,9 +74,8 @@ pub(crate) fn block_location(world: &str, x: i32, y: i32, z: i32) -> Location {
 
 /// The flags an entity explosion is judged against.
 ///
-/// Java checks `creeper-explosion` and `other-explosion` together for a charged
-/// entity; `block-explode` only ever consults `other-explosion`, because a block
-/// explosion is never a creeper's.
+/// The host omits the explosion source. Checking both is conservative and can
+/// block an unrelated explosion; it cannot classify the actual cause.
 fn explosion_flags() -> Vec<Arc<dyn Flag>> {
     vec![
         builtin::CREEPER_EXPLOSION.clone(),
@@ -235,12 +234,9 @@ impl Guard {
     }
 
     /// The primary world name, for events that carry no actor to ask.
-    pub(crate) fn default_world(&self) -> String {
-        self.platform
-            .world_names()
-            .first()
-            .cloned()
-            .unwrap_or_default()
+    pub(crate) fn default_world(&self) -> Option<String> {
+        let worlds = self.platform.world_names();
+        (worlds.len() == 1).then(|| worlds[0].clone())
     }
 }
 
@@ -350,7 +346,9 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
             Some(pos) => block_location(&player.world_name(), pos.x, pos.y, pos.z),
             None => player.location(),
         };
-        let cancelled = cancelled || !guard.check(&location, &player, &builtin::USE);
+        let flag = interaction_flag(&action, &block);
+        let cancelled =
+            cancelled || flag.is_some_and(|flag| !guard.check(&location, &player, flag));
         PlayerInteractEventData {
             player: player.into_handle(),
             action,
@@ -358,6 +356,45 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
             block,
             cancelled,
         }
+    }
+}
+
+fn interaction_flag(
+    action: &pumpkin_plugin_api::events_wit::InteractAction,
+    block: &str,
+) -> Option<&'static Arc<dyn Flag>> {
+    use pumpkin_plugin_api::events_wit::InteractAction;
+    if !matches!(action, InteractAction::RightClickBlock) {
+        return None;
+    }
+    let name = block.strip_prefix("minecraft:").unwrap_or(block);
+    if matches!(
+        name,
+        "chest"
+            | "trapped_chest"
+            | "ender_chest"
+            | "barrel"
+            | "hopper"
+            | "dispenser"
+            | "dropper"
+            | "furnace"
+            | "blast_furnace"
+            | "smoker"
+            | "brewing_stand"
+    ) || name.ends_with("shulker_box")
+    {
+        Some(&builtin::CHEST_ACCESS)
+    } else if matches!(
+        name,
+        "lever" | "stone_button" | "polished_blackstone_button" | "note_block" | "bell"
+    ) || name.ends_with("_button")
+        || name.ends_with("_door")
+        || name.ends_with("_trapdoor")
+        || name.ends_with("_fence_gate")
+    {
+        Some(&builtin::USE)
+    } else {
+        None
     }
 }
 
@@ -440,7 +477,10 @@ impl EventHandler<EntityExplodeEvent> for OnEntityExplode {
         // An explosion is judged with no actor: it is governed by the explosion
         // flags alone, exactly as in Java.
         let (x, y, z) = event.position;
-        let location = Location::new(guard.default_world(), x, y, z);
+        let Some(world) = guard.default_world() else {
+            return event;
+        };
+        let location = Location::new(world, x, y, z);
         if !guard
             .regions(&location)
             .test_state(None, &explosion_flags())
@@ -458,16 +498,20 @@ impl EventHandler<BlockExplodeEvent> for OnBlockExplode {
     fn handle(&self, _server: Server, mut event: BlockExplodeEventData) -> BlockExplodeEventData {
         let platform = crate::platform();
         let guard = Guard::new(&platform);
+        let Some(world) = guard.default_world() else {
+            return event;
+        };
         let location = block_location(
-            &guard.default_world(),
+            &world,
             event.block_pos.x,
             event.block_pos.y,
             event.block_pos.z,
         );
-        // A block explosion is never a creeper's, so only `other-explosion`.
+        // This event is fired for block destruction by any explosion, not only
+        // explosions originating from blocks. The source is not in the payload.
         if !guard
             .regions(&location)
-            .test_state(None, &[builtin::OTHER_EXPLOSION.clone()])
+            .test_state(None, &explosion_flags())
         {
             event.cancelled = true;
         }
@@ -505,12 +549,56 @@ impl EventHandler<SignChangeEvent> for OnSignChange {
 
 /// Port of `EntitySpawnListener#onEntitySpawn`.
 ///
-/// Still incomplete: type, position and world are available, but Java's plugin-spawn
-/// and tamed-entity exceptions need spawn-reason and ownership information.
+/// The type is a numeric ID, and there is no creature classification or reason.
 struct OnEntitySpawn;
 
 impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
     fn handle(&self, _server: Server, event: EntitySpawnEventData) -> EntitySpawnEventData {
+        event
+    }
+}
+
+// The generic spawn event supplies a numeric type ID, not a registry name or
+// creature classification. The separate creature event supplies both a name
+// and world, although on this host it only fires for egg/bucket spawn paths.
+struct OnCreatureSpawn;
+
+fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
+    let entity_type = entity_type
+        .strip_prefix("minecraft:")
+        .unwrap_or(entity_type);
+    value
+        .and_then(|v| {
+            v.as_set().map(|items| {
+                items.iter().any(|item| {
+                    item.as_str().is_some_and(|name| {
+                        name.strip_prefix("minecraft:").unwrap_or(name) == entity_type
+                    })
+                })
+            })
+        })
+        .unwrap_or(false)
+}
+
+impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
+    fn handle(&self, _server: Server, mut event: CreatureSpawnEventData) -> CreatureSpawnEventData {
+        let guard = Guard::new(&crate::platform());
+        let (x, y, z) = event.position;
+        let location = Location::new(
+            crate::player::world_resource_name(&event.target_world),
+            x,
+            y,
+            z,
+        );
+        let regions = guard.regions(&location);
+        if !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
+            || spawn_denied_by_list(
+                regions.query_value(None, &builtin::DENY_SPAWN),
+                &event.entity_type,
+            )
+        {
+            event.cancelled = true;
+        }
         event
     }
 }
@@ -577,6 +665,11 @@ pub fn register_all(context: &Context) {
     // Spawn exceptions still need information absent from this event's payload.
     let _ = context.register_event_handler::<EntitySpawnEvent, _>(
         OnEntitySpawn,
+        EventPriority::High,
+        true,
+    );
+    let _ = context.register_event_handler::<CreatureSpawnEvent, _>(
+        OnCreatureSpawn,
         EventPriority::High,
         true,
     );
@@ -659,4 +752,42 @@ pub fn register_all(context: &Context) {
         EventPriority::High,
         true,
     );
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+    use pumpkin_plugin_api::events_wit::InteractAction::*;
+
+    #[test]
+    fn block_interactions_only_classify_known_targets() {
+        assert!(interaction_flag(&LeftClickBlock, "chest").is_none());
+        assert!(interaction_flag(&RightClickAir, "air").is_none());
+        assert!(interaction_flag(&RightClickBlock, "stone").is_none());
+        assert_eq!(
+            interaction_flag(&RightClickBlock, "minecraft:chest")
+                .unwrap()
+                .name(),
+            "chest-access"
+        );
+        assert_eq!(
+            interaction_flag(&RightClickBlock, "oak_door")
+                .unwrap()
+                .name(),
+            "use"
+        );
+    }
+
+    #[test]
+    fn absent_spawn_list_does_not_deny() {
+        assert!(!spawn_denied_by_list(None, "minecraft:cow"));
+        let list = || {
+            Some(FlagValue::Set(vec![FlagValue::String(
+                "minecraft:cow".into(),
+            )]))
+        };
+        assert!(spawn_denied_by_list(list(), "cow"));
+        assert!(spawn_denied_by_list(list(), "minecraft:cow"));
+        assert!(!spawn_denied_by_list(list(), "pig"));
+    }
 }

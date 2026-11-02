@@ -32,6 +32,90 @@
 //! which is exactly what an earlier version of `cuboid_bounds` did.
 
 use pumpkin_plugin_api::ipc;
+use wg_core::local_player::LocalPlayer;
+use wg_core::platform::WorldGuardPlatform;
+
+#[derive(Debug, PartialEq)]
+struct EditRequest {
+    player: String,
+    level: String,
+    dimension: String,
+    position: (i32, i32, i32),
+    actions: u8,
+}
+
+fn decode_edit(mut input: &[u8]) -> Result<EditRequest, String> {
+    if !input.starts_with(&[1, 4]) {
+        return Err("Unsupported edit authorization request".into());
+    }
+    input = &input[2..];
+    let mut string = || -> Result<String, String> {
+        let length = input.get(..2).ok_or("Truncated edit request")?;
+        let length = u16::from_le_bytes([length[0], length[1]]) as usize;
+        let value = std::str::from_utf8(input.get(2..2 + length).ok_or("Truncated edit request")?)
+            .map_err(|_| "Invalid edit UTF-8")?
+            .to_string();
+        input = &input[2 + length..];
+        Ok(value)
+    };
+    let player = string()?;
+    let level = string()?;
+    let dimension = string()?;
+    if input.len() != 13 || input[12] == 0 || input[12] > 3 {
+        return Err("Invalid edit request bounds/actions".into());
+    }
+    let coordinate = |i| i32::from_le_bytes(input[i..i + 4].try_into().expect("checked length"));
+    Ok(EditRequest {
+        player,
+        level,
+        dimension,
+        position: (coordinate(0), coordinate(4), coordinate(8)),
+        actions: input[12],
+    })
+}
+
+/// Authenticated WorldEdit-only IPC, checked again for every actual block write.
+pub fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
+    let request = decode_edit(message)?;
+    let platform = crate::platform();
+    let server = platform.server();
+    let handle = server
+        .get_player_by_name(&request.player)
+        .ok_or("Edit actor is offline or not a player")?;
+    let world = server
+        .get_all_worlds()
+        .into_iter()
+        .find(|world| {
+            world.get_name() == request.level && world.get_dimension() == request.dimension
+        })
+        .ok_or("Unknown edit world")?;
+    let world = crate::player::world_resource_name(&world);
+    let player = crate::player::PumpkinPlayer::new(handle, server);
+    let bypass = crate::sessions().has_bypass_for(player.unique_id(), &world, || {
+        platform.check_bypass(&player, &world)
+    });
+    let location = wg_core::util::locations::Location::new(
+        &world,
+        f64::from(request.position.0),
+        f64::from(request.position.1),
+        f64::from(request.position.2),
+    );
+    let mut flags = Vec::new();
+    if request.actions & 1 != 0 {
+        flags.push(wg_core::protection::flags::builtin::BLOCK_BREAK.clone());
+    }
+    if request.actions & 2 != 0 {
+        flags.push(wg_core::protection::flags::builtin::BLOCK_PLACE.clone());
+    }
+    let allowed = bypass
+        || platform.region_container().create_query().test_build(
+            &location,
+            &player,
+            &flags,
+            &platform.configuration().get(&world),
+        );
+    Ok(vec![1, u8::from(allowed)])
+}
 
 /// WorldEdit's plugin name, which is also the IPC recipient.
 pub const WORLDEDIT: &str = "WorldEditPumpkin";
@@ -251,6 +335,38 @@ mod tests {
     use super::*;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn edit_authorization_rejects_truncated_invalid_and_trailing_payloads() {
+        let mut request = vec![1, 4];
+        for value in ["Alex", "world", "minecraft:the_nether"] {
+            put_str(&mut request, value);
+        }
+        for coordinate in [-1_i32, 64, 20] {
+            request.extend_from_slice(&coordinate.to_le_bytes());
+        }
+        request.push(3);
+        assert_eq!(
+            decode_edit(&request).unwrap(),
+            EditRequest {
+                player: "Alex".into(),
+                level: "world".into(),
+                dimension: "minecraft:the_nether".into(),
+                position: (-1, 64, 20),
+                actions: 3
+            }
+        );
+        for end in 0..request.len() {
+            assert!(decode_edit(&request[..end]).is_err(), "length {end}");
+        }
+        request.push(0);
+        assert!(decode_edit(&request).is_err());
+        request.pop();
+        *request.last_mut().unwrap() = 0;
+        assert!(decode_edit(&request).is_err());
+        request[4] = 255;
+        assert!(decode_edit(&request).is_err());
+    }
 
     #[test]
     fn a_single_block_selection_is_a_single_block_region() {

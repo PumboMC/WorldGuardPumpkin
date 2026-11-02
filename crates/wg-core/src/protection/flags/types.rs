@@ -1205,6 +1205,44 @@ impl LocationFlag {
             base: FlagBase::new(name, default_group),
         }
     }
+
+    fn validate_location(
+        context: &FlagContext,
+        mut location: Location,
+    ) -> Result<FlagValue, InvalidFlagFormat> {
+        if ![
+            location.x,
+            location.y,
+            location.z,
+            f64::from(location.yaw),
+            f64::from(location.pitch),
+        ]
+        .into_iter()
+        .all(f64::is_finite)
+        {
+            return Err(InvalidFlagFormat::new("Expected 'here' or x,y,z."));
+        }
+        if context.env().bounded_location_flags
+            && let Some(region) = context.region()
+        {
+            if !region.contains(location.to_vector().to_block_point()) {
+                if !context.env().allow_location_flag_outside_region {
+                    return Err(InvalidFlagFormat::new(
+                        "You can't set that flag outside of the region boundaries.",
+                    ));
+                }
+                if let Ok(player) = context.player_sender() {
+                    player.print_debug("WARNING: Flag location is outside of region.");
+                }
+            }
+            // Java clamps only bounded region flags, after the boundary check.
+            location.y = location.y.clamp(
+                0.0,
+                f64::from(context.env().world_max_y.unwrap_or(i32::MAX)).max(0.0),
+            );
+        }
+        Ok(FlagValue::Location(location))
+    }
 }
 
 impl Flag for LocationFlag {
@@ -1225,7 +1263,6 @@ impl Flag for LocationFlag {
         let player = context.player_sender()?;
         let world = player.world_name();
         let here = player.location();
-        let world_for_value = world.clone();
 
         let location = if input.eq_ignore_ascii_case("here") {
             Some(here)
@@ -1243,12 +1280,18 @@ impl Flag for LocationFlag {
             let yaw = if parts.len() < 4 {
                 0.0
             } else {
-                parts[3].trim().parse::<f32>().unwrap_or(0.0)
+                parts[3]
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| InvalidFlagFormat::new("Expected 'here' or x,y,z."))?
             };
             let pitch = if parts.len() < 5 {
                 0.0
             } else {
-                parts[4].trim().parse::<f32>().unwrap_or(0.0)
+                parts[4]
+                    .trim()
+                    .parse::<f32>()
+                    .map_err(|_| InvalidFlagFormat::new("Expected 'here' or x,y,z."))?
             };
             Some(Location::new(world, x, y, z).with_rotation(yaw, pitch))
         };
@@ -1260,17 +1303,7 @@ impl Flag for LocationFlag {
             None => return Err(InvalidFlagFormat::new("Expected 'here' or x,y,z.")),
         };
 
-        if context.env().bounded_location_flags {
-            if let Some(region) = context.get("region") {
-                let _ = region;
-            }
-        }
-
-        let max_y = context.env().world_max_y.unwrap_or(i32::MAX);
-        let clamped = location.to_vector().clamp_y(f64::MIN, f64::from(max_y));
-        Ok(FlagValue::Location(
-            clamped.pipe_location(world_for_value, location),
-        ))
+        Self::validate_location(context, location)
     }
 
     fn unmarshal(&self, value: Option<&Value>) -> Option<FlagValue> {
@@ -1335,18 +1368,6 @@ impl Flag for LocationFlag {
     }
 
     impl_flag!();
-}
-
-/// Rebuild a `Location` from a clamped vector while keeping yaw, pitch and the
-/// original world.
-trait PipeLocation {
-    fn pipe_location(self, world: String, original: Location) -> Location;
-}
-
-impl PipeLocation for Vector3 {
-    fn pipe_location(self, world: String, original: Location) -> Location {
-        Location::new(world, self.x, self.y, self.z).with_rotation(original.yaw, original.pitch)
-    }
 }
 
 /// `VectorFlag` — `here` or `x,y,z`.
@@ -1573,42 +1594,23 @@ fn now_millis() -> i64 {
         .unwrap_or_default()
 }
 
-/// Parse `YYYY-MM-DDTHH:MM:SS[.fff]Z` into epoch milliseconds.
-///
-/// Deliberately narrow: `TimestampFlag` is only ever fed values that
-/// `DateTimeFormatter.ISO_DATE_TIME` produced, which is exactly this shape.
+/// Java accepts ISO local date-times (interpreted as UTC) and explicit offsets.
 fn parse_iso8601(input: &str) -> Option<i64> {
-    let bytes = input.as_bytes();
-    if bytes.len() < 20 {
-        return None;
-    }
-    let year: i64 = input.get(0..4)?.parse().ok()?;
-    let month: i64 = input.get(5..7)?.parse().ok()?;
-    let day: i64 = input.get(8..10)?.parse().ok()?;
-    let hour: i64 = input.get(11..13)?.parse().ok()?;
-    let minute: i64 = input.get(14..16)?.parse().ok()?;
-    let second: i64 = input.get(17..19)?.parse().ok()?;
-
-    let mut millis = 0i64;
-    let rest = &input[19..];
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let digits: String = fraction.chars().take_while(char::is_ascii_digit).collect();
-        let padded = format!("{:0<3}", &digits[..digits.len().min(3)]);
-        millis = padded.parse().ok()?;
-    }
-    if !rest
-        .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
-        .ends_with('Z')
-    {
-        return None;
-    }
-
-    let days = days_from_civil(year, month, day);
-    Some(((days * 86_400) + hour * 3600 + minute * 60 + second) * 1000 + millis)
+    use time::{OffsetDateTime, PrimitiveDateTime, format_description::well_known::Iso8601};
+    let (_, clock) = input.split_once(['T', 't'])?;
+    let date_time = if clock.contains(['Z', 'z', '+', '-']) {
+        OffsetDateTime::parse(input, &Iso8601::DEFAULT).ok()?
+    } else {
+        PrimitiveDateTime::parse(input, &Iso8601::DEFAULT)
+            .ok()?
+            .assume_utc()
+    };
+    i64::try_from(date_time.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's
 /// algorithm).
+#[cfg(test)]
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -2037,6 +2039,58 @@ mod tests {
         );
     }
 
+    #[test]
+    fn bounded_locations_enforce_region_and_override_before_clamping() {
+        use super::super::value::FlagEnv;
+        use crate::protection::regions::ProtectedRegion;
+        use crate::util::vector::BlockVector3;
+        let region = ProtectedRegion::cuboid(
+            "test",
+            BlockVector3::new(0, -64, 0),
+            BlockVector3::new(10, 400, 10),
+        )
+        .unwrap();
+        let env = FlagEnv {
+            bounded_location_flags: true,
+            world_max_y: Some(319),
+            ..Default::default()
+        };
+        let context = FlagContext::create()
+            .region(region.clone())
+            .env(env.clone())
+            .build();
+        let here = Location::new("world", 5.0, 350.0, 5.0).with_rotation(90.0, 45.0);
+        let parsed = LocationFlag::validate_location(&context, here.clone()).unwrap();
+        assert_eq!(parsed.as_location().unwrap().y, 319.0);
+        assert_eq!(parsed.as_location().unwrap().yaw, 90.0);
+        let outside = Location::new("world", 11.0, 50.0, 5.0);
+        assert!(LocationFlag::validate_location(&context, outside.clone()).is_err());
+        let override_context = FlagContext::create()
+            .region(region.clone())
+            .env(FlagEnv {
+                allow_location_flag_outside_region: true,
+                ..env
+            })
+            .build();
+        assert!(LocationFlag::validate_location(&override_context, outside).is_ok());
+        let unbounded = FlagContext::create()
+            .region(region)
+            .env(FlagEnv {
+                world_max_y: Some(319),
+                ..Default::default()
+            })
+            .build();
+        assert_eq!(
+            LocationFlag::validate_location(&unbounded, here.clone()).unwrap(),
+            FlagValue::Location(here)
+        );
+        assert!(
+            LocationFlag::validate_location(&unbounded, Location::new("world", f64::NAN, 0.0, 0.0))
+                .is_err()
+        );
+        assert!(context.copy_with(None, None, None).region().is_some());
+    }
+
     /// `LocationFlag` never hands out a bare `Location`: both `parseInput` and
     /// `unmarshal` build a `LazyLocation` (`LocationFlag.java:51,64,119`), so
     /// `/rg info` and `/rg flag` render through `LazyLocation#toString` — world
@@ -2145,6 +2199,27 @@ mod tests {
             flag.parse_input(&ctx("yesterday")).unwrap_err().0,
             "Expected 'now' or ISO 8601 formatted input."
         );
+    }
+
+    #[test]
+    fn timestamps_accept_local_and_offset_and_reject_invalid_dates() {
+        let expected = parse_iso8601("2025-01-01T00:00:00Z").unwrap();
+        assert_eq!(parse_iso8601("2025-01-01T00:00:00"), Some(expected));
+        assert_eq!(parse_iso8601("2025-01-01T01:00:00+01:00"), Some(expected));
+        assert_eq!(parse_iso8601("2024-12-31T19:00:00-05:00"), Some(expected));
+        assert_eq!(
+            parse_iso8601("2025-01-01T00:00:00.123456789Z"),
+            Some(expected + 123)
+        );
+        for bad in [
+            "2025-02-30T00:00:00Z",
+            "2025-01-01T25:00:00Z",
+            "2025/01/01T00:00:00Z",
+            "2025-01-01T00:00:00.1Zjunk",
+            "2025-01-01T00:00:00+99:00",
+        ] {
+            assert_eq!(parse_iso8601(bad), None, "{bad}");
+        }
     }
 
     #[test]

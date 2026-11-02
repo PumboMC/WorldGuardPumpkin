@@ -15,6 +15,7 @@ use pumpkin_plugin_api::events_wit::{
 use pumpkin_plugin_api::scheduler::SchedulerExt;
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::local_player::LocalPlayer;
+use wg_core::platform::WorldGuardPlatform;
 use wg_core::session::{MoveType, RUN_DELAY_TICKS};
 use wg_core::util::locations::Location;
 
@@ -93,13 +94,28 @@ fn test_move(
     if !session.is_initialized() {
         session.initialize(&player, guard.regions(&player.location()).as_ref());
     }
+    // A later listener may have cancelled or redirected the previous event.
+    // Reconcile before validating the next move using the host's actual position.
+    let actual = player.location();
+    session.test_move_to(
+        &player,
+        &actual,
+        guard.regions(&actual).as_ref(),
+        MoveType::OtherNonCancellable,
+        false,
+    );
+    let platform = crate::platform();
+    let bypass = crate::sessions().has_bypass(&player, &destination.extent, |player, world| {
+        platform.check_bypass(player.as_ref(), world)
+    });
     session
-        .test_move_to(
+        .test_move_to_with_bypass(
             &player,
             &destination,
             guard.regions(&destination).as_ref(),
             move_type,
             move_type != MoveType::Move,
+            bypass,
         )
         .is_none()
 }

@@ -200,14 +200,19 @@ pub(crate) fn inform_new_user(
 /// Warn that a region covers vanilla's spawn protection, which WorldGuard cannot override.
 ///
 /// Port of `RegionCommandsBase#checkSpawnOverlap`. Java returns whether it warned, because
-/// callers use that to narrow a page of flag output; here the return is dropped, since the
-/// only callers print something after it.
+/// callers use that to narrow a page of flag output.
 pub(crate) fn check_spawn_overlap(sender: &CommandSender, region: &Arc<ProtectedRegion>) {
+    check_spawn_overlap_in(sender, &region_world(sender), region);
+}
+
+pub(crate) fn check_spawn_overlap_in(
+    sender: &CommandSender,
+    world: &str,
+    region: &Arc<ProtectedRegion>,
+) -> bool {
     let platform = crate::platform();
-    let Some(bounds) =
-        WorldGuardPlatform::spawn_protection_bounds(platform.as_ref(), &region_world(sender))
-    else {
-        return;
+    let Some(bounds) = WorldGuardPlatform::spawn_protection_bounds(platform.as_ref(), world) else {
+        return false;
     };
     // The platform reports spawn protection as a 2D area and a height, which is what
     // Bukkit gives; the region is 3D, so both axes have to be compared and the heights too.
@@ -215,8 +220,11 @@ pub(crate) fn check_spawn_overlap(sender: &CommandSender, region: &Arc<Protected
     let ((lo_x, lo_z), (hi_x, hi_z)) = bounds;
     let overlaps = max.x >= lo_x && max.z >= lo_z && min.x <= hi_x && min.z <= hi_z;
     if overlaps {
-        sender.send_error(legacy("Warning! This region overlaps vanilla's spawn protection. WorldGuard cannot override this, and only server operators will be able to interact with this area."));
+        let message = wg_core::text::TextComponent::colored("Warning!", wg_core::text::Color::Red)
+            .append(wg_core::text::TextComponent::colored(" This region overlaps vanilla's spawn protection. WorldGuard cannot override this, and only server operators will be able to interact with this area.", wg_core::text::Color::White));
+        sender.send_message(crate::text::to_pumpkin(&message));
     }
+    overlaps
 }
 
 /// The sender's world, which `check_spawn_overlap` needs and the region does not carry.
@@ -283,15 +291,16 @@ fn resize(sender: &CommandSender, args: &ConsumedArgs, out: bool) -> Result<i32,
         .unwrap_or_default();
     let here = wg_core::util::locations::Location::new(&world, x, y, z);
 
-    let regions = manager.query_contains(
-        &here,
-        wg_core::protection::managers::QueryOption::ComputeParents,
-    );
-    // `query_contains` also appends the ancestors of what it found and the world's
-    // `__global__`, and it does not sort unless asked, so this takes whichever of those comes
-    // first. Unlike `region_here`, which refuses and lists them when several overlap, this
-    // picks one; which one is decided by the index rather than by priority. That is
-    // pre-existing and left alone — the gate below is asked for whichever region was picked.
+    let regions: Vec<_> = manager
+        .query_contains(&here, wg_core::protection::managers::QueryOption::Sort)
+        .into_iter()
+        .filter(|region| region.is_physical_area())
+        .collect();
+    if regions.len() > 1 {
+        return fail(
+            "You are standing in multiple regions. Use /rg redefine <id> with a selection instead.",
+        );
+    }
     let Some(region) = regions.into_iter().next() else {
         return fail("You are not standing in a region.");
     };
@@ -315,19 +324,23 @@ fn resize(sender: &CommandSender, args: &ConsumedArgs, out: bool) -> Result<i32,
     }
 
     let (min, max) = (region.minimum_point(), region.maximum_point());
-    // The region's own bounds are inclusive of `min` and exclusive of `max`,
-    // so growing by `n` moves `max` out by `n` and shrinking moves it in by `n`.
+    // Bounds are inclusive. A one-block region remains a valid result.
     let step = if out { amount } else { -amount };
-    let new_max = BlockVector3::new(max.x + step, max.y + step, max.z + step);
+    let add = |value: i32| {
+        value.checked_add(step).ok_or_else(|| {
+            CommandError::CommandFailed(legacy(
+                "The resulting region is outside the coordinate range.",
+            ))
+        })
+    };
+    let new_max = BlockVector3::new(add(max.x)?, add(max.y)?, add(max.z)?);
 
-    if new_max.x <= min.x || new_max.y <= min.y || new_max.z <= min.z {
+    if new_max.x < min.x || new_max.y < min.y || new_max.z < min.z {
         return fail("That would shrink the region out of existence.");
     }
 
-    // Resize the existing region rather than building a new one, so its flags,
-    // members, priority and parent are preserved without copying them across.
-    region
-        .redefine(min, new_max)
+    let region = manager
+        .redefine_cuboid(region.id(), min, new_max)
         .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
 
     manager.save().map_err(|problem| {

@@ -110,6 +110,9 @@ pub const USE: &str = "worldguard:use";
 /// permissions file contains.
 pub const RELOAD: &str = "worldguard:reload";
 
+/// Region protection bypass; the host applies explicit denials before the operator default.
+pub const BYPASS: &str = "worldguard:bypass";
+
 /// `/rg list`, `RegionPermissionModel.mayList` (`:121-123`).
 pub const REGION_LIST: &str = "worldguard:region.list";
 
@@ -147,12 +150,13 @@ pub const REGION_LOAD: &str = "worldguard:region.load";
 /// operator reading the node list is entitled to take literally, and
 /// `commands::tests::every_node_is_either_a_command_root_or_a_handler_check` is what
 /// enforces the second half.
-pub const ALL: [(&str, &str); 7] = [
+pub const ALL: [(&str, &str); 8] = [
     (
         USE,
         "Allows using /rg and /wg at all, and seeing their help.",
     ),
     (RELOAD, "Allows /wg reload."),
+    (BYPASS, "Allows bypassing region protection."),
     (REGION_LIST, "Allows /rg list."),
     (REGION_SAVE, "Allows /rg save."),
     (REGION_LOAD, "Allows /rg load."),

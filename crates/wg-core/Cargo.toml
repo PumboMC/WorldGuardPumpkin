@@ -10,6 +10,7 @@ description = "Platform-independent core of the WorldGuard port for PumpkinMC (r
 uuid.workspace = true
 # Java's `java.text.Normalizer.Form.NFC`, used by `com.sk89q.worldguard.util.Normal`.
 unicode-normalization = { version = "0.1", default-features = false, features = ["std"] }
+time = { version = "0.3", default-features = false, features = ["parsing", "std"] }
 
 [features]
 default = []

@@ -60,6 +60,14 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
         let session = crate::sessions().get(&player);
         let location = player.location();
         let set = guard.regions(&location);
+        if is_fall_damage(&event.damage_type)
+            && set.query_state(
+                Some(&wg_core::protection::association::subject(player.as_ref())),
+                std::slice::from_ref(&*builtin::FALL_DAMAGE),
+            ) == Some(wg_core::protection::flags::value::State::Deny)
+        {
+            event.cancelled = true;
+        }
         if !session.is_initialized() {
             session.initialize(&player, set.as_ref());
         }
@@ -68,6 +76,13 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
         }
         event
     }
+}
+
+fn is_fall_damage(kind: &pumpkin_plugin_api::DamageType) -> bool {
+    matches!(
+        kind,
+        pumpkin_plugin_api::DamageType::Fall | pumpkin_plugin_api::DamageType::FlyIntoWall
+    )
 }
 
 /// A player, found by the numeric entity id a damage event carries.
@@ -142,8 +157,9 @@ impl EventHandler<EntityDamageByEntityEvent> for OnEntityDamageByEntity {
 
 /// Port of `RegionFlagsListener#onEntityDamage`, the fall-damage branch.
 ///
-/// Java folds `FLY_INTO_WALL` in with `FALL` and hands both to `FALL_DAMAGE`; the host reports
-/// both as the cause `fall`, so one check covers the pair. Every other cause falls through,
+/// Generic damage handles ordinary fall and fly-into-wall damage. This additional
+/// block-specific event checks a fall cause when the host actually emits one.
+/// Every other cause falls through,
 /// because Java's chain has no other branch here — drowning, cactus and starvation are not
 /// region flags.
 pub struct OnEntityDamageByBlock;
@@ -164,7 +180,7 @@ impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
         let platform = crate::platform();
         let guard = Guard::new(&platform);
         let at = victim.location();
-        if guard.allows(&at, &victim, &builtin::FALL_DAMAGE) {
+        if !guard.denied_at(&at, &victim, &builtin::FALL_DAMAGE) {
             return event;
         }
         guard.deny_with(&at, &victim, "take that kind of damage");
@@ -203,5 +219,19 @@ impl EventHandler<PlayerBedEnterEvent> for OnPlayerBedEnter {
             bed_pos,
             cancelled,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fall_damage_types_are_distinct() {
+        assert!(is_fall_damage(&pumpkin_plugin_api::DamageType::Fall));
+        assert!(is_fall_damage(&pumpkin_plugin_api::DamageType::FlyIntoWall));
+        assert!(!is_fall_damage(
+            &pumpkin_plugin_api::DamageType::FallingAnvil
+        ));
     }
 }

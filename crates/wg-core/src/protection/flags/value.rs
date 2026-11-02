@@ -441,6 +441,7 @@ pub struct FlagContext {
     input: String,
     objects: BTreeMap<String, Arc<Value>>,
     env: FlagEnv,
+    region: Option<Arc<crate::protection::regions::ProtectedRegion>>,
 }
 
 impl FlagContext {
@@ -451,12 +452,17 @@ impl FlagContext {
             input: String::new(),
             objects: BTreeMap::new(),
             env: FlagEnv::default(),
+            region: None,
         }
     }
 
     /// The platform facts supplied by the command layer.
     pub fn env(&self) -> &FlagEnv {
         &self.env
+    }
+
+    pub fn region(&self) -> Option<&crate::protection::regions::ProtectedRegion> {
+        self.region.as_deref()
     }
 
     pub fn set_env(&mut self, env: FlagEnv) {
@@ -523,6 +529,7 @@ impl FlagContext {
                 .unwrap_or_else(|| self.input.clone()),
             objects: objects.unwrap_or_else(|| self.objects.clone()),
             env: self.env.clone(),
+            region: self.region.clone(),
         }
     }
 }
@@ -534,9 +541,14 @@ pub struct FlagContextBuilder {
     input: String,
     objects: BTreeMap<String, Arc<Value>>,
     env: FlagEnv,
+    region: Option<Arc<crate::protection::regions::ProtectedRegion>>,
 }
 
 impl FlagContextBuilder {
+    pub fn region(mut self, region: Arc<crate::protection::regions::ProtectedRegion>) -> Self {
+        self.region = Some(region);
+        self
+    }
     pub fn sender(mut self, sender: Arc<dyn Actor>) -> Self {
         self.sender = Some(sender);
         self
@@ -573,6 +585,7 @@ impl FlagContextBuilder {
             input: self.input,
             objects: self.objects,
             env: self.env,
+            region: self.region,
         }
     }
 }

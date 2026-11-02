@@ -7,20 +7,16 @@
 //!
 //! ## Why the arguments are not read positionally
 //!
-//! Java takes these with `@Arg`, `@Optional` and `@ArgList`, so it can accept a flag in any
-//! position and a variable-length tail. This host has no optional argument: a node either
-//! requires its argument or the line fails to parse. Every command here therefore takes its
-//! required arguments in Java's order and nothing else, and the handler applies Java's
-//! defaults for the flags it cannot express. Where Java's `usage` puts a flag before the
-//! arguments (`/rg flag -s <id> <flag>`), the flag is dropped and the rest keeps its order —
-//! which is the closest this tree can get, and is documented on each command.
+//! Most subcommands map their required arguments to the host's fixed command tree;
+//! unsupported Java switches are documented at their call sites. `/rg flag` and
+//! `/rg flags` parse a greedy tail instead, preserving Java's switches, quoting
+//! and interactive helper commands.
 
 use std::sync::Arc;
 
 use pumpkin_plugin_api::command::{Arg, CommandError, CommandSender, ConsumedArgs};
 use pumpkin_plugin_api::command_wit::Number;
 use pumpkin_plugin_api::commands::{CommandHandler, CommandSuggestionHandler};
-use pumpkin_plugin_api::text::NamedColor;
 use wg_core::domains::DefaultDomain;
 use wg_core::platform::WorldGuardPlatform;
 use wg_core::protection::flags::registry::FlagRegistry;
@@ -64,7 +60,9 @@ impl CommandSuggestionHandler for RegionSuggestions {
 }
 
 /// Tab completion suggestions for flag names.
-pub struct FlagSuggestions;
+pub struct FlagSuggestions {
+    pub listing: bool,
+}
 
 impl CommandSuggestionHandler for FlagSuggestions {
     fn suggest(
@@ -73,26 +71,94 @@ impl CommandSuggestionHandler for FlagSuggestions {
         _server: pumpkin_plugin_api::Server,
         request: pumpkin_plugin_api::command::SuggestionRequest,
     ) -> pumpkin_plugin_api::command::CommandSuggestions {
-        if let Some(registry) = wg_core::world_guard::installed_flag_registry() {
-            let suggestions = registry
-                .get_all()
+        use crate::flag_args::Completion;
+        let (offset, target) = crate::flag_args::completion(&request.remaining, self.listing);
+        let platform = crate::platform();
+        let registry = wg_core::world_guard::installed_flag_registry();
+        let names: Vec<String> = match target {
+            Completion::Region => platform
+                .world_names()
                 .iter()
-                .map(|flag| pumpkin_plugin_api::command::CommandSuggestion {
-                    value: flag.name().to_string(),
+                .filter_map(|world| platform.region_container().get(world))
+                .flat_map(|manager| {
+                    manager
+                        .all()
+                        .iter()
+                        .map(|r| r.id().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect(),
+            Completion::Flag => registry
+                .as_ref()
+                .map(|r| r.get_all().iter().map(|f| f.name().to_string()).collect())
+                .unwrap_or_default(),
+            Completion::World => platform
+                .world_names()
+                .into_iter()
+                .map(|name| {
+                    if name.contains(' ') {
+                        format!("\"{name}\"")
+                    } else {
+                        name
+                    }
+                })
+                .collect(),
+            Completion::Group => [
+                "all",
+                "members",
+                "owners",
+                "nonmembers",
+                "nonowners",
+                "none",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+            Completion::Value(name) => registry
+                .as_ref()
+                .and_then(|registry| {
+                    wg_core::protection::flags::builtin::fuzzy_match_flag(registry.as_ref(), &name)
+                })
+                .map(|flag| {
+                    if flag.as_state_flag().is_some() {
+                        vec!["allow".to_string(), "deny".to_string()]
+                    } else if flag
+                        .as_any()
+                        .is::<wg_core::protection::flags::BooleanFlag>()
+                    {
+                        vec!["true".to_string(), "false".to_string()]
+                    } else if flag
+                        .as_any()
+                        .is::<wg_core::protection::flags::LocationFlag>()
+                    {
+                        vec!["here".to_string()]
+                    } else {
+                        flag.suggested_values()
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect()
+                    }
+                })
+                .unwrap_or_default(),
+            Completion::None => Vec::new(),
+        };
+        let prefix = request.remaining[offset..].to_lowercase();
+        let mut names: Vec<_> = names
+            .into_iter()
+            .filter(|name| name.to_lowercase().starts_with(&prefix))
+            .collect();
+        names.sort();
+        names.dedup();
+        pumpkin_plugin_api::command::CommandSuggestions {
+            start: request.start + offset as u32,
+            length: (request.remaining.len() - offset) as u32,
+            values: names
+                .into_iter()
+                .map(|value| pumpkin_plugin_api::command::CommandSuggestion {
+                    value,
                     tooltip: None,
                 })
-                .collect();
-            pumpkin_plugin_api::command::CommandSuggestions {
-                start: request.start,
-                length: request.remaining.len() as u32,
-                values: suggestions,
-            }
-        } else {
-            pumpkin_plugin_api::command::CommandSuggestions {
-                start: request.start,
-                length: request.remaining.len() as u32,
-                values: Vec::new(),
-            }
+                .collect(),
         }
     }
 }
@@ -646,17 +712,86 @@ impl CommandHandler for Info {
     }
 }
 
-/// `FlagHelperBox`'s title, port of `FlagHelperBox.java:87`.
-///
-/// `super("Flags for " + region.getId(), "/rg flags -w ...")`: no quotes, no colon and
-/// no word "region". `FlagHelperBox` extends `PaginationBox` extends `MessageBox`, so
-/// the title is centred in the same 47-column page `/rg info`'s box is, with the same
-/// struck-through dashes.
-fn flag_helper_title(id: &str) -> String {
-    message_box_title(&format!("Flags for {id}"))
+fn flag_world(
+    sender: &CommandSender,
+    requested: Option<&str>,
+) -> Result<(String, Arc<RegionManager>), CommandError> {
+    let platform = crate::platform();
+    let world = match requested {
+        Some(name) => crate::player::world_by_name(&platform.server(), name).ok_or_else(|| {
+            CommandError::CommandFailed(legacy(&format!("Unknown world: {name}")))
+        })?,
+        None => sender.world().ok_or_else(|| {
+            CommandError::CommandFailed(legacy("Please specify the world with -w world_name."))
+        })?,
+    };
+    let name = crate::player::world_resource_name(&world);
+    if !platform.configuration().get(&name).use_regions {
+        return Err(CommandError::CommandFailed(legacy(
+            "Region support is disabled in the target world. It can be enabled per-world in WorldGuard's configuration files. However, you may need to restart your server afterwards.",
+        )));
+    }
+    let manager = platform.region_container().get(&name)
+        .ok_or_else(|| CommandError::CommandFailed(legacy("Region data failed to load for this world. Please ask a server administrator to read the logs to identify the reason.")))?;
+    Ok((name, manager))
 }
 
-/// `/rg flags [id] [page]`
+fn flag_region_here(
+    sender: &CommandSender,
+    world: &str,
+    manager: &RegionManager,
+) -> Result<Arc<ProtectedRegion>, CommandError> {
+    if sender.as_player().is_none() {
+        return Err(CommandError::CommandFailed(legacy(
+            "Please specify the region with /region flags -w world_name region_name.",
+        )));
+    }
+    let here = location_of(sender)?;
+    let regions = manager.query_contains(&here, QueryOption::Sort);
+    if regions.len() < 2 {
+        return match regions.into_iter().next() {
+            Some(region) => Ok(region),
+            None => {
+                sender.send_message(crate::text::to_pumpkin(&TextComponent::colored("You're not standing in any regions. Using the global region for this world instead.", Color::Gray)));
+                existing_region(manager, crate::regions::GLOBAL_ID, true)
+            }
+        };
+    }
+    let server = crate::platform().server();
+    let mut line = TextComponent::colored("Current regions: ", Color::Gold);
+    let mut hidden = 0;
+    let mut shown = 0;
+    for region in regions {
+        if !crate::perms::has_pattern_permission(sender, &server, "info", &region) {
+            hidden += 1;
+            continue;
+        }
+        if shown > 0 {
+            line = line.append(TextComponent::of(", "));
+        }
+        line = line.append(
+            TextComponent::colored(region.id(), Color::Aqua)
+                .hover_text("Click to pick this region")
+                .click_run_command(format!("/rg flags -w \"{world}\" {}", region.id())),
+        );
+        shown += 1;
+    }
+    if hidden > 0 {
+        line = line.append(TextComponent::colored(
+            format!(
+                "{}{hidden} hidden regions",
+                if shown > 0 { ", and " } else { "" }
+            ),
+            Color::Gray,
+        ));
+    }
+    sender.send_message(crate::text::to_pumpkin(&line));
+    Err(CommandError::CommandFailed(legacy(
+        "You're standing in several regions (please pick one).",
+    )))
+}
+
+/// `/rg flags [-w world] [-p page] [id]`
 pub struct Flags;
 
 impl CommandHandler for Flags {
@@ -666,54 +801,86 @@ impl CommandHandler for Flags {
         _server: pumpkin_plugin_api::Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        let manager = manager_of(&sender)?;
-        let region = match word(&args, "id") {
-            Some(id) => existing_region(&manager, &id, true)?,
-            None => region_here(&sender, &manager, true, None)?,
-        };
+        let result = (|| {
+            let options = crate::flag_args::FlagArgs::parse(
+                &word(&args, "arguments").unwrap_or_default(),
+                true,
+            )
+            .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
+            let (world, manager) = flag_world(&sender, options.world.as_deref())?;
+            let region = match options.id {
+                Some(id) => existing_region(&manager, &id, true)?,
+                None => flag_region_here(&sender, &world, &manager)?,
+            };
 
-        let registry = wg_core::world_guard::installed_flag_registry()
-            .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
-        // `mayLookup` again: `/rg flags` and `/rg info -s` share the same node in Java.
-        let server = crate::platform().server();
-        if !crate::perms::has_pattern_permission(&sender, &server, "info", &region) {
-            return fail(crate::region_ops::NO_PERMISSION);
-        }
-
-        let title = flag_helper_title(region.id());
-        let mut flags = registry.get_all();
-        flags.sort_by(|a, b| a.name().cmp(b.name()));
-        const PAGE_SIZE: usize = 8;
-        let pages = flags.len().div_ceil(PAGE_SIZE).max(1);
-        let page = integer(&args, "page").unwrap_or(1).clamp(1, pages as i64) as usize;
-
-        sender.send_message(legacy(&title));
-        for flag in flags.iter().skip((page - 1) * PAGE_SIZE).take(PAGE_SIZE) {
-            let name = flag.name();
-            let display_value = region.flags().get(name)
-                .map(|value| flag.display_value(value))
-                .unwrap_or_else(|| "unset".to_string());
-            let mut line = pumpkin_plugin_api::text::TextComponent::text(&format!("  {name} = {display_value}"));
-            if flag.as_state_flag().is_some() {
-                for (label, value, color) in [(" [Allow]", "allow", NamedColor::Green), (" [Deny]", "deny", NamedColor::Red)] {
-                    let command = format!("/rg flag {} {name} {value}", region.id());
-                    line = line.add_child(pumpkin_plugin_api::text::TextComponent::text(label)
-                        .color_named(color)
-                        .click_run_command(&command));
-                }
+            let registry = wg_core::world_guard::installed_flag_registry()
+                .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
+            // `mayLookup` again: `/rg flags` and `/rg info -s` share the same node in Java.
+            let server = crate::platform().server();
+            if !crate::perms::has_pattern_permission(&sender, &server, "info", &region) {
+                return fail(crate::region_ops::NO_PERMISSION);
             }
-            sender.send_message(line);
-        }
-        let mut footer = pumpkin_plugin_api::text::TextComponent::text(&format!("Page {page}/{pages}"));
-        for (label, target) in [(" [Previous]", (page > 1).then_some(page - 1)), (" [Next]", (page < pages).then_some(page + 1))] {
-            if let Some(target) = target {
-                footer = footer.add_child(pumpkin_plugin_api::text::TextComponent::text(label)
-                    .click_run_command(&format!("/rg flags {} {target}", region.id())));
-            }
-        }
-        sender.send_message(footer);
-        Ok(0)
+
+            send_flag_helper(
+                &sender,
+                &world,
+                &region,
+                registry.as_ref(),
+                options.page.unwrap_or(1),
+            )?;
+            Ok(0)
+        })();
+        flag_feedback(&sender, result)
     }
+}
+
+fn flag_feedback(
+    sender: &CommandSender,
+    result: Result<i32, CommandError>,
+) -> Result<i32, CommandError> {
+    match result {
+        // On the public release, CommandFailed becomes `command.exception`, whose
+        // vanilla translation discards the supplied reason. Send Java's error
+        // directly instead of hiding invalid pages, syntax or permission failures.
+        Err(CommandError::CommandFailed(message)) => {
+            sender.send_error(message);
+            Ok(1)
+        }
+        other => other,
+    }
+}
+
+fn send_flag_helper(
+    sender: &CommandSender,
+    world: &str,
+    region: &Arc<ProtectedRegion>,
+    registry: &dyn FlagRegistry,
+    requested: i64,
+) -> Result<(), CommandError> {
+    let server = crate::platform().server();
+    let helper = crate::flag_helper::FlagHelper {
+        world,
+        region,
+        registry,
+        mono_space: sender.as_player().is_none(),
+        spawn_overlap: crate::regions::check_spawn_overlap_in(sender, world, region),
+        may_set: &|flag| {
+            crate::perms::has_pattern_permission(
+                sender,
+                &server,
+                &crate::perms::flag_node(flag.name()),
+                region,
+            )
+        },
+        may_set_value: &|flag, value| {
+            crate::perms::may_set_flag_with_value(sender, &server, region, flag.name(), value)
+        },
+    };
+    let page = helper
+        .page(requested)
+        .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
+    sender.send_message(crate::text::to_pumpkin(&page));
+    Ok(())
 }
 
 /// `/rg flag`'s `buildFlagWarning` warning, port of `RegionCommands.java:113-125`.
@@ -835,10 +1002,7 @@ const FLAG_USAGE: &str = "<id> <flag> [-w world] [-g group] [value]";
 
 /// `/rg flag <id> <flag> [value]`
 ///
-/// Java's usage is `<id> [-p] [-g] [-r] <flag> [-v <values...>]`: the flags choose which
-/// regions and players the change applies to, and `-v` supplies the value. This tree
-/// cannot express the leading switches, so the handler always applies to the one named
-/// region and to its players.
+/// Java's `-w`, `-g`, `-e` and helper-return `-h` switches are parsed from the raw tail.
 pub struct Flag;
 
 impl CommandHandler for Flag {
@@ -848,160 +1012,237 @@ impl CommandHandler for Flag {
         _server: pumpkin_plugin_api::Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        let Some(id) = word(&args, "id") else {
-            return fail(FLAG_USAGE);
-        };
-        let Some(flag_name) = word(&args, "flag") else {
-            return fail(FLAG_USAGE);
-        };
-        let manager = manager_of(&sender)?;
-        let region = existing_region(&manager, &id, true)?;
+        let result = (|| {
+            crate::regions::warn_about_save_failures(&sender);
+            let options = crate::flag_args::FlagArgs::parse(
+                &word(&args, "arguments").unwrap_or_default(),
+                false,
+            )
+            .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
+            let Some(id) = options.id else {
+                return fail(FLAG_USAGE);
+            };
+            let Some(flag_name) = options.flag else {
+                return fail(FLAG_USAGE);
+            };
+            let (world, manager) = flag_world(&sender, options.world.as_deref())?;
+            let region = existing_region(&manager, &id, true)?;
 
-        if !crate::perms::may_set_flag(&sender, &crate::platform().server(), &region) {
-            return fail(crate::region_ops::NO_PERMISSION);
-        }
-
-        let registry = wg_core::world_guard::installed_flag_registry()
-            .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
-        // Java resolves the flag with `Flags.fuzzyMatchFlag`, which strips dashes and
-        // ignores case, so `/rg flag spawn blockbreak deny` works there. `fuzzy_match_flag`
-        // was a faithful port with no production caller; an exact lookup is the difference
-        // between a working command and "Unknown flag".
-        let Some(flag) = registry.get(&flag_name).or_else(|| {
-            wg_core::protection::flags::builtin::fuzzy_match_flag(registry.as_ref(), &flag_name)
-        }) else {
-            return unknown_flag(&sender, &*registry, &region, &flag_name);
-        };
-
-        // Java's *second* flag check, `maySetFlag(existing, foundFlag, value)` at
-        // `RegionCommands.java:572` — a separate permission from the `flag.regions` one
-        // above, and the one that makes that check worth anything. The node it asks about
-        // carries the flag name and the sanitised value
-        // (`RegionPermissionModel.java:147-162`), and on Bukkit it is undeclared, so it
-        // falls to `Permission.DEFAULT_PERMISSION`: only an operator holds it. Asking just
-        // the first node lets anybody granted `worldguard:region.flag.regions.<id>` set
-        // **any** flag to **any** value on that region.
-        //
-        // Java puts it here for two reasons that are both load-bearing. It is *after* the
-        // resolution above, because the node is built from `foundFlag.getName()` rather
-        // than from what the player typed; and it is *before* everything below, which is
-        // why one call covers all three of Java's branches — a value, a removal
-        // (`value == null`, so the node's value is `unset`) and the `-g` group form — and
-        // why the flag list for an unknown flag is still reachable without it.
-        //
-        // The value is the one as typed, because Java checks at `:572` before `setFlag` has
-        // parsed it into a `FlagValue` at `:600`.
-        let value = word(&args, "value");
-
-        // Java's two warnings, at `RegionCommands.java:555-567`, which sit between the
-        // resolution and that check — so a sender who is then refused the flag's own
-        // permission has already been warned, and a *removal* (no `value`) is not warned
-        // at all. Both conditions are reproduced rather than tidied up.
-        if value.is_some()
-            && let Some(warning) = flag_warning_for(&flag)
-        {
-            // `Display`, not `crate::text::to_legacy_string`: the latter emits the
-            // colour and drops the decorations, and the bold on `WARNING:` is half of
-            // what Java prints.
-            sender.send_message(legacy(&warning.message().to_string()));
-            // `if (!sender.isPlayer()) sender.printRaw(url)` — the link in the warning
-            // is only clickable for a player, so a console or command block gets the URL
-            // on a line of its own.
-            if sender.as_player().is_none() {
-                sender.send_message(legacy(warning.url()));
+            if !crate::perms::may_set_flag(&sender, &crate::platform().server(), &region) {
+                return fail(crate::region_ops::NO_PERMISSION);
             }
-        }
 
-        if !crate::perms::may_set_flag_with_value(
-            &sender,
-            &crate::platform().server(),
-            &region,
-            flag.name(),
-            value.as_deref(),
-        ) {
-            return fail(crate::region_ops::NO_PERMISSION);
-        }
+            let registry = wg_core::world_guard::installed_flag_registry()
+                .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
+            // Java resolves the flag with `Flags.fuzzyMatchFlag`, which strips dashes and
+            // ignores case, so `/rg flag spawn blockbreak deny` works there. `fuzzy_match_flag`
+            // was a faithful port with no production caller; an exact lookup is the difference
+            // between a working command and "Unknown flag".
+            let Some(flag) = registry.get(&flag_name).or_else(|| {
+                wg_core::protection::flags::builtin::fuzzy_match_flag(registry.as_ref(), &flag_name)
+            }) else {
+                return unknown_flag(&sender, &*registry, &region, &flag_name);
+            };
 
-        // No `value` argument clears the flag, which is how WorldEdit's `-v` with nothing
-        // after it behaves and how `flag` is removed at all.
-        let value = match value {
-            None => None,
-            Some(text) => {
-                // LocationFlag#parseInput reads context.getPlayerSender() in *both*
-                // branches - line 50 for "here", line 57 for plain x,y,z - so a context
-                // with no sender made "/rg flag <id> teleport ..." and "... spawn ..."
-                // fail with "Not a player" for every sender, players included. Java
-                // builds the context with setSender(sender); FlagContextBuilder::sender
-                // existed here with no caller at all.
-                let mut builder = FlagContext::create().input(text);
-                if let Some(handle) = sender.as_player() {
-                    let player: Arc<dyn wg_core::local_player::LocalPlayer> =
-                        Arc::new(crate::player::PumpkinPlayer::new(
-                            handle,
-                            Arc::clone(&crate::platform().server()),
+            // Java's *second* flag check, `maySetFlag(existing, foundFlag, value)` at
+            // `RegionCommands.java:572` — a separate permission from the `flag.regions` one
+            // above, and the one that makes that check worth anything. The node it asks about
+            // carries the flag name and the sanitised value
+            // (`RegionPermissionModel.java:147-162`), and on Bukkit it is undeclared, so it
+            // falls to `Permission.DEFAULT_PERMISSION`: only an operator holds it. Asking just
+            // the first node lets anybody granted `worldguard:region.flag.regions.<id>` set
+            // **any** flag to **any** value on that region.
+            //
+            // Java puts it here for two reasons that are both load-bearing. It is *after* the
+            // resolution above, because the node is built from `foundFlag.getName()` rather
+            // than from what the player typed; and it is *before* everything below, which is
+            // why one call covers all three of Java's branches — a value, a removal
+            // (`value == null`, so the node's value is `unset`) and the `-g` group form — and
+            // why the flag list for an unknown flag is still reachable without it.
+            //
+            // The value is the one as typed, because Java checks at `:572` before `setFlag` has
+            // parsed it into a `FlagValue` at `:600`.
+            let value = options.value;
+            let helper_page = options.page;
+
+            // Java's two warnings, at `RegionCommands.java:555-567`, which sit between the
+            // resolution and that check — so a sender who is then refused the flag's own
+            // permission has already been warned, and a *removal* (no `value`) is not warned
+            // at all. Both conditions are reproduced rather than tidied up.
+            if value.is_some()
+                && let Some(warning) = flag_warning_for(&flag)
+            {
+                // `Display`, not `crate::text::to_legacy_string`: the latter emits the
+                // colour and drops the decorations, and the bold on `WARNING:` is half of
+                // what Java prints.
+                sender.send_message(legacy(&warning.message().to_string()));
+                // `if (!sender.isPlayer()) sender.printRaw(url)` — the link in the warning
+                // is only clickable for a player, so a console or command block gets the URL
+                // on a line of its own.
+                if sender.as_player().is_none() {
+                    sender.send_message(legacy(warning.url()));
+                }
+            }
+
+            if !crate::perms::may_set_flag_with_value(
+                &sender,
+                &crate::platform().server(),
+                &region,
+                flag.name(),
+                value.as_deref(),
+            ) {
+                return fail(crate::region_ops::NO_PERMISSION);
+            }
+
+            // Parse the group before the value, and mutate neither if either is invalid.
+            if value.is_some()
+                && let Some(limitation) = crate::capabilities::limitation(flag.name())
+            {
+                sender.send_message(legacy(&format!("§eWarning: {}: {limitation}", flag.name())));
+            }
+            let group_value = options
+                .group
+                .as_ref()
+                .map(|group| {
+                    let group_flag = flag.region_group_flag().ok_or_else(|| {
+                        CommandError::CommandFailed(legacy(&format!(
+                            "Region flag '{}' does not have a group flag!",
+                            flag.name()
+                        )))
+                    })?;
+                    group_flag
+                        .parse_input(&FlagContext::create().input(group).build())
+                        .map_err(|problem| CommandError::CommandFailed(legacy(&problem.0)))
+                })
+                .transpose()?;
+            let value = match value {
+                None => None,
+                Some(text) => {
+                    // LocationFlag#parseInput reads context.getPlayerSender() in *both*
+                    // branches - line 50 for "here", line 57 for plain x,y,z - so a context
+                    // with no sender made "/rg flag <id> teleport ..." and "... spawn ..."
+                    // fail with "Not a player" for every sender, players included. Java
+                    // builds the context with setSender(sender); FlagContextBuilder::sender
+                    // existed here with no caller at all.
+                    let platform = crate::platform();
+                    let config_world = sender
+                        .world()
+                        .map(|world| crate::player::world_resource_name(&world))
+                        .unwrap_or_else(|| world.clone());
+                    let env = wg_core::protection::flags::value::FlagEnv {
+                        bounded_location_flags: platform
+                            .configuration()
+                            .get(&config_world)
+                            .bounded_location_flags,
+                        allow_location_flag_outside_region: crate::perms::has_pattern_permission(
+                            &sender,
+                            &platform.server(),
+                            "locationoverride",
+                            &region,
+                        ),
+                        world_max_y: Some(platform.world_max_y(&config_world)),
+                    };
+                    let mut builder = FlagContext::create()
+                        .input(text)
+                        .region(region.clone())
+                        .env(env);
+                    if let Some(handle) = sender.as_player() {
+                        let player: Arc<dyn wg_core::local_player::LocalPlayer> =
+                            Arc::new(crate::player::PumpkinPlayer::new(
+                                handle,
+                                Arc::clone(&crate::platform().server()),
+                            ));
+                        builder = builder.sender(Arc::new(
+                            crate::player::PumpkinActor::from_player(player, true),
                         ));
-                    builder = builder.sender(Arc::new(crate::player::PumpkinActor::from_player(
-                        player, true,
+                    }
+                    let context = builder.build();
+                    Some(
+                        flag.parse_input(&context)
+                            .map_err(|problem| CommandError::CommandFailed(legacy(&problem.0)))?,
+                    )
+                }
+            };
+
+            // Java's two templates, from `RegionCommands.java:606` and `:621`. The name is
+            // the flag's canonical one rather than what the player typed, so `/rg flag r
+            // BLOCK-BREAK deny` answers "block-break". The removal branch also clears the
+            // companion group flag, which Java does at `:614-618` and we did not: a stale
+            // `block-break-group` would otherwise survive in `regions.yml`.
+            match value.as_ref() {
+                Some(current) => {
+                    region.set_flag(&flag, Some(current.clone()));
+                    save_regions(&manager)?;
+                    if helper_page.is_none() {
+                        sender.send_message(legacy(&format!(
+                            "Region flag {} set on '{}' to '{}'.",
+                            flag.name(),
+                            region.id(),
+                            flag.display_value(current)
+                        )));
+                    }
+                }
+                None if options.group.is_none() => {
+                    region.set_flag(&flag, None);
+                    if let Some(group) = flag.region_group_flag() {
+                        region.set_flag(&group, None);
+                    }
+                    save_regions(&manager)?;
+                    if helper_page.is_none() {
+                        sender.send_message(legacy(&format!(
+                            "Region flag {} removed from '{}'. (Any -g(roups) were also removed.)",
+                            flag.name(),
+                            region.id()
+                        )));
+                    }
+                }
+                None => {}
+            }
+            if let Some(value) = group_value {
+                let group = flag
+                    .region_group_flag()
+                    .expect("group was checked before parsing");
+                if group.default_value().as_ref() == Some(&value) {
+                    region.set_flag(&group, None);
+                    sender.send_message(legacy(&format!(
+                        "Region group flag for '{}' reset to default.",
+                        flag.name()
+                    )));
+                } else {
+                    region.set_flag(&group, Some(value));
+                    sender.send_message(legacy(&format!(
+                        "Region group flag for '{}' set.",
+                        flag.name()
                     )));
                 }
-                let context = builder.build();
-                Some(
-                    flag.parse_input(&context)
-                        .map_err(|problem| CommandError::CommandFailed(legacy(&problem.0)))?,
-                )
-            }
-        };
-
-        // Java's two templates, from `RegionCommands.java:606` and `:621`. The name is
-        // the flag's canonical one rather than what the player typed, so `/rg flag r
-        // BLOCK-BREAK deny` answers "block-break". The removal branch also clears the
-        // companion group flag, which Java does at `:614-618` and we did not: a stale
-        // `block-break-group` would otherwise survive in `regions.yml`.
-        match value.as_ref() {
-            Some(current) => {
-                region.set_flag(&flag, Some(current.clone()));
                 save_regions(&manager)?;
-                sender.send_message(legacy(&format!(
-                    "Region flag {} set on '{}' to '{}'.",
-                    flag.name(),
-                    region.id(),
-                    flag.display_value(current)
-                )));
             }
-            None => {
-                region.set_flag(&flag, None);
-                if let Some(group) = flag.region_group_flag() {
-                    region.set_flag(&group, None);
-                }
-                save_regions(&manager)?;
-                sender.send_message(legacy(&format!(
-                    "Region flag {} removed from '{}'. (Any -g(roups) were also removed.)",
-                    flag.name(),
-                    region.id()
-                )));
-            }
-        }
 
-        // Java's `else` branch at `:642-650`, which runs on **every** `/rg flag` that
-        // got this far — a set, a removal and `-g` alike — and only `-h` skips it. It is
-        // the sender's confirmation of what the region's flags now are, so it is printed
-        // after the "set"/"removed" sentence rather than instead of it.
-        //
-        // `-h` pages the flag list instead of printing this, and `-h` is not expressible
-        // in this tree, so there is nothing to skip.
-        let registry = wg_core::world_guard::installed_flag_registry();
-        let context = PrintoutContext {
-            registry: registry
-                .as_deref()
-                .map(|registry| registry as &dyn FlagRegistry),
-            teleport_location: false,
-            perms: printout_perms(&sender, &crate::platform().server(), &region),
-        };
-        sender.send_message(legacy(&current_flags_line(&region, &context)));
-        // `checkSpawnOverlap(sender, world, existing)`, the same helper `/rg info` and
-        // `/rg define` end with.
-        crate::regions::check_spawn_overlap(&sender, &region);
-        Ok(0)
+            // Java's `else` branch at `:642-650`, which runs on **every** `/rg flag` that
+            // got this far — a set, a removal and `-g` alike — and only `-h` skips it. It is
+            // the sender's confirmation of what the region's flags now are, so it is printed
+            // after the "set"/"removed" sentence rather than instead of it.
+            //
+            // `-h` returns to the helper page instead of printing the current flags.
+            let registry = wg_core::world_guard::installed_flag_registry();
+            if let (Some(page), Some(registry)) = (helper_page, registry.as_deref()) {
+                send_flag_helper(&sender, &world, &region, registry, page)?;
+                return Ok(0);
+            }
+            let context = PrintoutContext {
+                registry: registry
+                    .as_deref()
+                    .map(|registry| registry as &dyn FlagRegistry),
+                teleport_location: false,
+                perms: printout_perms(&sender, &crate::platform().server(), &region),
+            };
+            sender.send_message(legacy(&current_flags_line(&region, &context)));
+            // `checkSpawnOverlap(sender, world, existing)`, the same helper `/rg info` and
+            // `/rg define` end with.
+            crate::regions::check_spawn_overlap_in(&sender, &world, &region);
+            Ok(0)
+        })();
+        flag_feedback(&sender, result)
     }
 }
 
@@ -1342,13 +1583,13 @@ impl CommandHandler for Redefine {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
-        // `checkRegionFromSelection(sender, id)` (`:208`). Java builds a fresh region
-        // here and copies the existing one's flags, owners, members and parent onto it
-        // (`region.copyFrom(existing)`), then hands it to `RegionAdder`; resizing the
-        // region already in the manager keeps all of that by construction.
+        // A fresh shape replaces the old geometry, including polygon points,
+        // while the manager preserves metadata/parent links and reindexes it.
         let (first, second) = crate::claims::selection_bounds(&sender)?;
-        region
-            .redefine(first, second)
+        let replacement = ProtectedRegion::cuboid(region.id(), first, second)
+            .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
+        let region = manager
+            .replace_geometry(replacement)
             .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
         save_regions(&manager)?;
 
@@ -1436,7 +1677,30 @@ impl CommandHandler for Save {
         }
 
         let container = WorldGuardPlatform::region_container(crate::platform().as_ref());
-        container.save_all();
+        let unavailable: Vec<_> = crate::platform()
+            .world_names()
+            .into_iter()
+            .filter(|world| !container.contains_key(world))
+            .collect();
+        if !unavailable.is_empty() {
+            sender.send_error(legacy(&format!(
+                "Save refused: region data is unavailable for {}. Fix the files and reload first.",
+                unavailable.join(", ")
+            )));
+            return Ok(1);
+        }
+        let failures = container.save_all_checked();
+        if !failures.is_empty() {
+            sender.send_error(legacy(&format!(
+                "Could not save all worlds: {}",
+                failures
+                    .iter()
+                    .map(|(world, error)| format!("{world}: {error}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+            return Ok(1);
+        }
         // `RegionCommands.java:963`. This tree has no `-w`, so this is Java's all-worlds
         // branch and its all-worlds sentence.
         sender.send_message(legacy("Successfully saved the region data for all worlds."));
@@ -1446,9 +1710,8 @@ impl CommandHandler for Save {
 
 /// `/rg load`
 ///
-/// Aliases `load` and `reload`. Java's `-w` (skip saving first) is not expressible here,
-/// so the container is saved before it is reloaded: discarding an unsaved edit would lose
-/// whatever the player had just done.
+/// Aliases `load` and `reload`. Dirty state must be saved explicitly first;
+/// never save over external edits as a side effect of loading them.
 pub struct Load;
 
 impl CommandHandler for Load {
@@ -1470,7 +1733,10 @@ impl CommandHandler for Load {
 
         let registry = wg_core::world_guard::installed_flag_registry()
             .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
-        crate::platform().region_container().reload(&*registry);
+        if let Err(error) = crate::platform().reload_regions(registry) {
+            sender.send_error(legacy(&error));
+            return Ok(1);
+        }
         // `RegionCommands.java:902`. Java's grammar is wrong here — "Successfully **load**
         // the region data" — and it is reproduced verbatim rather than corrected, because a
         // player comparing the two builds should not see the message change under them.
@@ -2090,7 +2356,7 @@ mod tests {
             handler
         );
         assert!(
-            handler.contains("check_spawn_overlap("),
+            handler.contains("check_spawn_overlap_in("),
             "/rg flag must finish with `checkSpawnOverlap`, the way /rg info does:\n{}",
             handler
         );
@@ -2135,29 +2401,6 @@ mod tests {
         );
     }
 
-    /// `/rg flags`'s title is `Flags for <id>` and nothing else.
-    ///
-    /// `FlagHelperBox.java:87` is `super("Flags for " + region.getId(), ..)`. This used
-    /// to be `Flags for region '<id>':` — three differences, one of them a word Java
-    /// does not have and two of them punctuation it does not have either. `MessageBox`
-    /// centres the title the same way it centres `/rg info`'s, so the dashes are Java's
-    /// too.
-    #[test]
-    fn the_flags_title_is_javas_flags_for_the_id() {
-        // "Flags for spawn" is 15 columns of a 47-column page, so 32 are left, halved to
-        // 16 and one taken by each space: 15 dashes a side.
-        let title = flag_helper_title("spawn");
-        assert_eq!(title, "--------------- Flags for spawn ---------------");
-        assert_eq!(title.len(), 47, "the box fills the page");
-
-        for unwanted in ["'", "region", ":"] {
-            assert!(
-                !title.contains(unwanted),
-                "{unwanted:?} is not in Java's title: {title}"
-            );
-        }
-    }
-
     /// Java's `/rg flags` never short-circuits a region with no flags.
     ///
     /// `FlagHelperBox` has one line per *registered* flag, so an empty region is never
@@ -2178,7 +2421,7 @@ mod tests {
             "Java lists every registered flag, so there is no empty case to short-circuit:\n{handler}"
         );
         assert!(
-            handler.contains("flag_helper_title("),
+            handler.contains("send_flag_helper("),
             "/rg flags must print Java's title:\n{handler}"
         );
     }

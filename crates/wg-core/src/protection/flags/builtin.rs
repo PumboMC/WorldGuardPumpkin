@@ -654,6 +654,12 @@ pub fn inbuilt_names() -> Vec<String> {
 /// because conflicts are ignored.
 pub fn register_all(registry: &dyn FlagRegistry) {
     for flag in inbuilt() {
+        if registry
+            .get(flag.name())
+            .is_some_and(|existing| Arc::ptr_eq(&existing, &flag))
+        {
+            continue;
+        }
         if let Err(err) = registry.register(flag) {
             crate::world_guard::log_warning(&format!("flag already registered: {}", err.0));
         }

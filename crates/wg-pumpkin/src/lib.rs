@@ -31,10 +31,13 @@
 //! * Only the `data/` WASI preopen is reachable, which is the plugin's config
 //!   directory.
 
+mod capabilities;
 mod claims;
 mod commands;
 mod damage;
 mod events;
+mod flag_args;
+mod flag_helper;
 /// Selection-driven `/rg` subcommands.
 mod members;
 mod nature;
@@ -53,7 +56,6 @@ mod worldedit;
 use std::sync::{Arc, OnceLock};
 
 use pumpkin_plugin_api::{Context, Plugin, PluginMetadata, Result};
-use wg_core::protection::flags::registry::SimpleFlagRegistry;
 use wg_core::world_guard::WorldGuard;
 
 /// The plugin name.
@@ -95,6 +97,20 @@ impl Plugin for WorldGuardPumpkin {
         Self
     }
 
+    fn handle_ipc_message(
+        &self,
+        sender: pumpkin_plugin_api::ipc::PluginId,
+        message: pumpkin_plugin_api::ipc::IpcMessage,
+    ) -> Result<pumpkin_plugin_api::ipc::IpcMessage> {
+        if sender != worldedit::WORLDEDIT {
+            return Err("Only WorldEdit may request edit authorization".into());
+        }
+        if PLATFORM.get().is_none() || SESSIONS.get().is_none() {
+            return Err("WorldGuard is not initialized; edit refused".into());
+        }
+        worldedit::authorize_edit(&message)
+    }
+
     fn metadata(&self) -> PluginMetadata {
         PluginMetadata {
             name: PLUGIN.to_string(),
@@ -117,6 +133,12 @@ impl Plugin for WorldGuardPumpkin {
     }
 
     fn on_load(&self, context: Context) -> Result<()> {
+        // Activate before storage loading. The write guard stays required if this
+        // plugin later fails/unloads, and IPC errors then refuse edits.
+        let activated = pumpkin_plugin_api::ipc::send_ipc_message(worldedit::WORLDEDIT, &[1, 3]);
+        if !matches!(activated, Ok(Ok(answer)) if answer == [1, 2]) {
+            return Err("WorldEdit's protection bridge is missing/incompatible. Install matching WorldEdit and WorldGuard builds.".into());
+        }
         let data_folder = context.get_data_folder();
 
         // Warnings are routed to Pumpkin's logger rather than to stdout, which
@@ -139,14 +161,16 @@ impl Plugin for WorldGuardPumpkin {
             }
         }));
 
-        let flags = Arc::new(SimpleFlagRegistry::new());
+        // Commands and persistence must use the same registry. A separate empty
+        // registry silently omitted every flag saved in a brand-new world.
+        let mut guard = WorldGuard::new();
+        let flags = Arc::clone(guard.flag_registry());
         let platform = Arc::new(platform::PumpkinPlatform::new(
             context.get_server(),
             std::path::PathBuf::from(&data_folder),
             flags.clone(),
-        ));
+        )?);
 
-        let mut guard = WorldGuard::new();
         guard.setup(platform.clone());
 
         let core = Arc::new(std::sync::Mutex::new(guard));

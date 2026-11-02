@@ -20,42 +20,8 @@ wg-core = { path = "../wg-core" }
 uuid.workspace = true
 
 [package.metadata.component]
-# BUILD THIS PLUGIN AGAINST THE SAME PUMPKIN COMMIT AS THE SERVER.
-#
-# Both paths above must resolve to the same commit as the server binary. There is
-# no negotiation: the host type-checks a component's exports against its own WIT
-# when it loads, so a plugin built from the wrong commit is rejected before
-# `init-plugin` runs - no command registers, no event binds, and nothing in the
-# plugin is testable. The failure reads
-# "Plugin was built against a different iteration of the API".
-#
-# `v0.1` is a directory name, not a version contract. Pumpkin edits the contents
-# of `crates/pumpkin-plugin-wit/v0.1` without renaming it, so "v0.1" proves
-# nothing, and neither does the version string - both of these commits report
-# `0.2.0+26.3-26.51`:
-#
-#   official release   tag `0.2.0+26.3-26.51`   204a94ed8   20 Sep
-#   master             b0c48b2d7   12 Oct, and later
-#
-# They differ by 1,790 lines *inside* the same `v0.1` tree, including two added
-# fields on `block-burn-event-data`. `handle-event` takes the whole `Event` enum,
-# so that one changed record breaks every plugin, not only ones that use it.
-# This is why `pumpkin-plugin-api` and this `target` must be switched together.
-#
-# Both paths are moving checkouts. Check what they actually resolved to before
-# trusting a build:
-#
-#   git -C ../../../Pumpkin rev-parse --short HEAD
-#
-# An earlier comment here claimed to be "verified against 204a94ed" while
-# pointing at `../../../Pumpkin`, which had since moved to master. The claim went
-# stale silently. Check the commit, not the version.
-#
-# The two lines are source-compatible - the changes were additive - so switching
-# is a change to both paths and needs no code change.
-#
-#   git -C ../../../Pumpkin checkout 204a94ed8
-#
-# The host accepts both v0.1 and v0.2 components, but the SDK crate is still
-# bound to v0.1, so the component target has to match it.
+# Target the public Pumpkin 0.2.1+26.3-26.51 release (24 October 2026).
+# Pumpkin-release must be commit 224f9f8144ca53a8d0800acb87607d714196e2a6,
+# with v0.1 WIT tree 5aeec84177a489e920a22532e5aff2b5f9279c1b.
+# Do not build against upstream HEAD: the SDK and server WIT must match.
 target = { path = "../../../Pumpkin-release/crates/pumpkin-plugin-wit/v0.1" }

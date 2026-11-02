@@ -187,20 +187,19 @@ impl CommandHandler for Reload {
         }
 
         let platform = crate::platform();
-        // Persist first, so a region edited in memory is not lost when the files on disk
-        // are read back over it. This is Java's `WorldGuardPlatform#unload`.
-        WorldGuardPlatform::unload(platform.as_ref());
-
-        // `getRegionContainer().reload()`. `/wg reload` used to leave the in-memory regions
-        // exactly as they were and report success, which is the one thing the command exists
-        // to prevent.
         let registry = wg_core::world_guard::installed_flag_registry().ok_or_else(|| {
             CommandError::CommandFailed(crate::player::legacy("WorldGuard is not loaded."))
         })?;
-        platform.region_container().reload(&*registry);
+        if let Err(error) = platform.reload_regions(registry) {
+            sender.send_error(crate::player::legacy(&error));
+            return Ok(1);
+        }
 
         // Java's `sender.print(...)`: the sender, and nobody else.
-        say(&sender, "WorldGuard configuration reloaded.");
+        say(
+            &sender,
+            "Regions reloaded. Configuration changes require a restart.",
+        );
         Ok(0)
     }
 }
@@ -351,30 +350,20 @@ fn register_regions(context: &Context) {
     )
     .then(
         CommandNode::literal("flags")
-            .then(region_id(crate::region_ops::Flags).then(
-                CommandNode::argument("page", &ArgumentType::Long((Some(1), None)))
+            .then(
+                CommandNode::argument("arguments", &ArgumentType::String(StringType::Greedy))
+                    .suggest(crate::region_ops::FlagSuggestions { listing: true })
                     .execute(crate::region_ops::Flags),
-            ))
+            )
             .execute(crate::region_ops::Flags),
     )
-    // Java's `flag` usage is `<id> [-p] [-g] [-r] <flag> [-v <values...>]`. This tree has
-    // no optional argument, so the switches are dropped and the required order kept; the
-    // handler applies the value to the one named region.
+    // Parse Java's switches in the handler rather than losing them in the host tree.
     .then(
         CommandNode::literal("flag")
             .then(
-                region_id(crate::region_ops::Flag).then(
-                    CommandNode::argument("flag", &ArgumentType::String(StringType::Quotable))
-                        .suggest(crate::region_ops::FlagSuggestions)
-                        .execute(crate::region_ops::Flag)
-                        .then(
-                            CommandNode::argument(
-                                "value",
-                                &ArgumentType::String(StringType::Greedy),
-                            )
-                            .execute(crate::region_ops::Flag),
-                        ),
-                ),
+                CommandNode::argument("arguments", &ArgumentType::String(StringType::Greedy))
+                    .suggest(crate::region_ops::FlagSuggestions { listing: false })
+                    .execute(crate::region_ops::Flag),
             )
             .execute(crate::region_ops::Flag),
     )
@@ -388,18 +377,9 @@ fn register_regions(context: &Context) {
     .then(
         CommandNode::literal("f")
             .then(
-                region_id(crate::region_ops::Flag).then(
-                    CommandNode::argument("flag", &ArgumentType::String(StringType::Quotable))
-                        .suggest(crate::region_ops::FlagSuggestions)
-                        .execute(crate::region_ops::Flag)
-                        .then(
-                            CommandNode::argument(
-                                "value",
-                                &ArgumentType::String(StringType::Greedy),
-                            )
-                            .execute(crate::region_ops::Flag),
-                        ),
-                ),
+                CommandNode::argument("arguments", &ArgumentType::String(StringType::Greedy))
+                    .suggest(crate::region_ops::FlagSuggestions { listing: false })
+                    .execute(crate::region_ops::Flag),
             )
             .execute(crate::region_ops::Flag),
     )
@@ -935,7 +915,9 @@ mod tests {
 
         for (node, description) in crate::nodes::ALL {
             assert!(
-                checked.iter().any(|asked| asked == node) || roots.iter().any(|root| root == node),
+                node == crate::nodes::BYPASS
+                    || checked.iter().any(|asked| asked == node)
+                    || roots.iter().any(|root| root == node),
                 "{node} ({description}) is registered but nothing reaches it. It is neither a \
                  command root nor the argument of a `perms::has_plugin_permission` call, so \
                  granting it does nothing. Either hand it to `register_command` or ask for it \

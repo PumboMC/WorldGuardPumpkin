@@ -1,3 +1,4 @@
 target/
 *.wasm
 _ref/
+PRODUCTION-READINESS.md

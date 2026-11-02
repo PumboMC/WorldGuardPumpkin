@@ -95,11 +95,41 @@ fn is_op(sender: &CommandSender) -> bool {
 /// check and fails the owner check exactly as in Java.
 fn granted(sender: &CommandSender, server: &Arc<Server>, node: &str) -> bool {
     if let Some(player) = sender.as_player()
-        && let Some(granted) = player.has_permission_set(node)
+        && let Some(value) =
+            explicit_permission(node, |candidate| player.has_permission_set(candidate))
     {
-        return granted;
+        return value;
     }
     sender.has_permission(server, node) || is_op(sender)
+}
+
+// Match the release host's exact, namespace wildcard, then parent traversal order.
+fn explicit_permission(node: &str, lookup: impl Fn(&str) -> Option<bool>) -> Option<bool> {
+    if let Some(value) = lookup(node) {
+        return Some(value);
+    }
+    let (namespace, path) = node.split_once(':')?;
+    if path.contains(':') {
+        return None;
+    }
+    if let Some(value) = lookup(&format!("{namespace}:*")) {
+        return Some(value);
+    }
+    let parts: Vec<_> = path.split('.').collect();
+    let mut current = format!("{namespace}:");
+    for (i, part) in parts.iter().enumerate() {
+        current.push_str(part);
+        if let Some(value) = lookup(&current) {
+            return Some(value);
+        }
+        if i + 1 < parts.len() {
+            if let Some(value) = lookup(&format!("{current}.*")) {
+                return Some(value);
+            }
+            current.push('.');
+        }
+    }
+    None
 }
 
 /// Where the sender stands with respect to a region.
@@ -323,6 +353,32 @@ pub(crate) fn may_set_parent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_exact_and_wildcard_denials_precede_operator_fallback() {
+        let node = "worldguard:region.flag.spawn";
+        for denied in [
+            node,
+            "worldguard:*",
+            "worldguard:region",
+            "worldguard:region.*",
+            "worldguard:region.flag.*",
+        ] {
+            assert_eq!(
+                explicit_permission(node, |candidate| (candidate == denied).then_some(false)),
+                Some(false)
+            );
+        }
+        assert_eq!(explicit_permission(node, |_| None), None);
+        assert_eq!(
+            explicit_permission(node, |candidate| match candidate {
+                "worldguard:region.flag.spawn" => Some(true),
+                "worldguard:*" => Some(false),
+                _ => None,
+            }),
+            Some(true)
+        );
+    }
 
     /// The three nodes for one verb and one region, spelled out by hand rather than by the
     /// function under test.

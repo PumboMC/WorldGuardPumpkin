@@ -68,7 +68,8 @@ impl FlagValueCalculator {
 
     /// The regions in walk order.
     pub fn applicable(&self) -> &[Arc<ProtectedRegion>] {
-        &self.applicable
+        let len = self.applicable.len() - usize::from(self.global_region.is_some());
+        &self.applicable[..len]
     }
 
     /// The effective priority, with `__global__` forced to `i32::MIN`.
@@ -731,7 +732,7 @@ impl ApplicableRegionSet for FailedLoadRegionSet {
         _subject: Option<&dyn RegionAssociable>,
         flag: &Arc<dyn Flag>,
     ) -> Vec<FlagValue> {
-        if Arc::ptr_eq(flag, &crate::protection::flags::builtin::BUILD) {
+        if flag.as_state_flag().is_some() {
             return vec![FlagValue::State(State::Deny)];
         }
         if Arc::ptr_eq(flag, &crate::protection::flags::builtin::DENY_MESSAGE) {
@@ -745,7 +746,7 @@ impl ApplicableRegionSet for FailedLoadRegionSet {
         _subject: Option<&dyn RegionAssociable>,
         flag: &Arc<dyn Flag>,
     ) -> Option<FlagValue> {
-        if Arc::ptr_eq(flag, &crate::protection::flags::builtin::BUILD) {
+        if flag.as_state_flag().is_some() {
             return Some(FlagValue::State(State::Deny));
         }
         if Arc::ptr_eq(flag, &crate::protection::flags::builtin::DENY_MESSAGE) {
@@ -932,6 +933,42 @@ mod tests {
         assert_eq!(
             calc.query_value(None, &PVP),
             Some(FlagValue::State(State::Allow))
+        );
+    }
+
+    #[test]
+    fn equal_priority_child_precedes_parent_for_both_values() {
+        for (parent_value, child_value) in
+            [(State::Deny, State::Allow), (State::Allow, State::Deny)]
+        {
+            let parent = cube("aaa");
+            let child = cube("zzz");
+            child.set_parent(Some(&parent)).unwrap();
+            parent.set_flag(&PVP, Some(FlagValue::State(parent_value)));
+            child.set_flag(&PVP, Some(FlagValue::State(child_value)));
+            for regions in [
+                vec![parent.clone(), child.clone()],
+                vec![child.clone(), parent.clone()],
+            ] {
+                assert_eq!(
+                    calculator(regions).query_value(None, &PVP),
+                    Some(FlagValue::State(child_value))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn global_is_fallback_not_public_region() {
+        let global = ProtectedRegion::global("__global__").unwrap();
+        global.set_flag(&PVP, Some(FlagValue::State(State::Deny)));
+        let set = RegionResultSet::new(vec![], Some(global));
+        assert_eq!(set.size(), 0);
+        assert!(set.regions().is_empty());
+        assert!(set.is_owner_of_all(&TestPlayer::new("alex")));
+        assert_eq!(
+            set.query_value(None, &PVP),
+            Some(FlagValue::State(State::Deny))
         );
     }
 

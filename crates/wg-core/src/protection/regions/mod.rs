@@ -251,6 +251,11 @@ impl ProtectedRegion {
     ///
     /// The corners are normalised, so they may be given in either order.
     pub fn redefine(&self, pt1: BlockVector3, pt2: BlockVector3) -> Result<(), String> {
+        if self.region_type() != RegionType::Cuboid {
+            return Err(
+                "redefine requires a cuboid; replace polygon geometry through RegionManager".into(),
+            );
+        }
         self.recompute_bounds(&[pt1, pt2])
     }
 
@@ -832,11 +837,19 @@ fn point_in_polygon(
     inside
 }
 
-/// Sort regions the way `ProtectedRegion#compareTo` does: priority
-/// descending, then id ascending.
+/// Normative order: priority descending, descendants before ancestors on ties.
 pub fn compare_regions(a: &ProtectedRegion, b: &ProtectedRegion) -> std::cmp::Ordering {
+    fn depth(region: &ProtectedRegion) -> usize {
+        let mut depth = 0;
+        let mut parent = region.parent();
+        while let Some(node) = parent {
+            depth += 1;
+            parent = node.parent();
+        }
+        depth
+    }
     match b.priority().cmp(&a.priority()) {
-        std::cmp::Ordering::Equal => a.id().cmp(b.id()),
+        std::cmp::Ordering::Equal => depth(b).cmp(&depth(a)).then_with(|| a.id().cmp(b.id())),
         other => other,
     }
 }

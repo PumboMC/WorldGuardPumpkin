@@ -255,6 +255,19 @@ impl Session {
         move_type: MoveType,
         forced: bool,
     ) -> Option<Location> {
+        self.test_move_to_with_bypass(player, to, to_set, move_type, forced, false)
+    }
+
+    /// Validate and update a move, exempting only entry/exit restrictions when bypassing.
+    pub fn test_move_to_with_bypass(
+        &self,
+        player: &Arc<dyn LocalPlayer>,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        move_type: MoveType,
+        forced: bool,
+        bypass: bool,
+    ) -> Option<Location> {
         let mut forced = forced;
         if !forced && self.need_refresh.swap(false, Ordering::AcqRel) {
             forced = true;
@@ -286,9 +299,21 @@ impl Session {
                 return Some(from);
             }
         }
-        for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
-            if !handler.on_cross_boundary(player, &from, to, to_set, &entered, &exited, move_type)
-                && move_type.is_cancellable()
+        for (name, handler) in self.handlers.write().expect("handlers").iter_mut() {
+            let handler_move = if bypass && (*name == "entry" || *name == "exit") {
+                MoveType::OtherNonCancellable
+            } else {
+                move_type
+            };
+            if !handler.on_cross_boundary(
+                player,
+                &from,
+                to,
+                to_set,
+                &entered,
+                &exited,
+                handler_move,
+            ) && move_type.is_cancellable()
             {
                 return Some(from);
             }
@@ -740,6 +765,7 @@ impl Handler for ExitHandler {
             // The value went away; a DENY that used to apply still does.
             (None, Some(last)) => {
                 if last.as_state().is_some_and(|s| s == State::Deny)
+                    && !(move_type.is_teleport() && self.exit_via_teleport)
                     && move_type.is_cancellable()
                     && !self.override_allowed(to_set, player)
                 {
@@ -751,12 +777,12 @@ impl Handler for ExitHandler {
             (None, None) => {}
             // A value changed.
             (Some(current), last) if last.as_ref() != Some(current) => {
-                let last_allowed = last
+                let last_denied = last
                     .as_ref()
                     .and_then(FlagValue::as_state)
-                    .is_some_and(|s| s == State::Allow);
+                    .is_some_and(|s| s == State::Deny);
                 if allowed
-                    && !last_allowed
+                    && last_denied
                     && !(move_type.is_teleport() && self.exit_via_teleport)
                     && move_type.is_cancellable()
                     && !self.override_allowed(to_set, player)
@@ -1910,6 +1936,64 @@ mod tests {
             None
         );
         assert_eq!(session.last_valid(), destination);
+    }
+
+    #[test]
+    fn bypass_exempts_entry_and_exit_but_updates_exit_state() {
+        let region = cube("region");
+        region.set_flag(&builtin::ENTRY, Some(FlagValue::State(State::Deny)));
+        region.set_flag(&builtin::EXIT, Some(FlagValue::State(State::Deny)));
+        let inside = crate::protection::RegionResultSet::new(vec![region], None);
+        let outside = crate::protection::RegionResultSet::new(vec![], None);
+        let player = player("Alex");
+        let handle = handle(&player);
+        let session = Session::new();
+        session.initialize(&handle, &outside);
+        let in_region = Location::new("world", 5.0, 5.0, 5.0);
+        let away = Location::new("world", 50.0, 5.0, 50.0);
+        assert!(
+            session
+                .test_move_to(&handle, &in_region, &inside, MoveType::Move, false)
+                .is_some()
+        );
+        assert!(
+            session
+                .test_move_to_with_bypass(&handle, &in_region, &inside, MoveType::Move, false, true)
+                .is_none()
+        );
+        assert!(
+            session
+                .test_move_to(&handle, &away, &outside, MoveType::Move, false)
+                .is_some()
+        );
+        assert!(
+            session
+                .test_move_to_with_bypass(&handle, &away, &outside, MoveType::Move, false, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn entering_exit_allow_from_unset_is_not_denied() {
+        let region = cube("region");
+        region.set_flag(&builtin::EXIT, Some(FlagValue::State(State::Allow)));
+        let inside = crate::protection::RegionResultSet::new(vec![region], None);
+        let outside = crate::protection::RegionResultSet::new(vec![], None);
+        let player = player("Alex");
+        let handle = handle(&player);
+        let session = Session::new();
+        session.initialize(&handle, &outside);
+        assert!(
+            session
+                .test_move_to(
+                    &handle,
+                    &Location::new("world", 5.0, 5.0, 5.0),
+                    &inside,
+                    MoveType::Move,
+                    false
+                )
+                .is_none()
+        );
     }
 
     #[test]

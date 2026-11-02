@@ -42,7 +42,7 @@ impl PumpkinPlatform {
         server: Server,
         config_dir: PathBuf,
         flags: Arc<wg_core::protection::flags::registry::SimpleFlagRegistry>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let server = Arc::new(server);
         let regions = Arc::new(RegionContainer::new());
 
@@ -67,19 +67,35 @@ impl PumpkinPlatform {
             DirectoryYamlDriver::new(config_dir.join("regions"), "regions.yml", flags.clone());
         for world in server.get_all_worlds() {
             let name = crate::player::world_resource_name(&world);
-            if let Err(error) = regions.load(&name, driver.get(&name)).load(flags.as_ref()) {
-                wg_core::world_guard::log_warning(&format!(
-                    "failed to load regions for world '{name}': {error}"
-                ));
+            match regions.load_checked(&name, driver.get(&name), flags.as_ref()) {
+                Ok(manager) => {
+                    for region in manager.all() {
+                        for flag in region.flags().keys() {
+                            if let Some(limitation) = crate::capabilities::limitation(flag) {
+                                wg_core::world_guard::log_warning(&format!(
+                                    "Region '{name}/{}', flag '{flag}': {limitation}",
+                                    region.id()
+                                ));
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    // Keep listeners installed: a missing manager fails closed in
+                    // RegionQuery and cannot overwrite the unreadable region file.
+                    wg_core::world_guard::log_warning(&format!(
+                        "Regions unavailable for world '{name}': {error}. Region actions are denied until the file is fixed and regions are reloaded."
+                    ));
+                }
             }
         }
 
-        Self {
+        Ok(Self {
             server,
             config_dir,
             regions,
             config,
-        }
+        })
     }
 
     /// The server handle, shared with every [`crate::player::PumpkinPlayer`].
@@ -90,6 +106,54 @@ impl PumpkinPlatform {
     /// The loaded configuration, keyed by world.
     pub fn configuration(&self) -> Arc<wg_core::config::ConfigurationManager> {
         self.config.clone()
+    }
+
+    /// Reload clean managers and retry worlds that failed their initial read.
+    pub fn reload_regions(
+        &self,
+        flags: Arc<wg_core::protection::flags::registry::SimpleFlagRegistry>,
+    ) -> Result<(), String> {
+        let dirty: Vec<_> = self
+            .regions
+            .loaded()
+            .iter()
+            .filter_map(|world| self.regions.get(world))
+            .filter(|manager| manager.has_changed() || manager.save_failed())
+            .map(|manager| manager.name().to_string())
+            .collect();
+        if !dirty.is_empty() {
+            return Err(format!(
+                "Reload refused: unsaved changes or save failures in {}. Save explicitly first; no worlds were reloaded.",
+                dirty.join(", ")
+            ));
+        }
+        let driver = DirectoryYamlDriver::new(
+            self.config_dir.join("regions"),
+            "regions.yml",
+            flags.clone(),
+        );
+        let mut failures = Vec::new();
+        for world in self.server.get_all_worlds() {
+            let name = crate::player::world_resource_name(&world);
+            let result = match self.regions.get(&name) {
+                Some(manager) => manager.load(flags.as_ref()),
+                None => self
+                    .regions
+                    .load_checked(&name, driver.get(&name), flags.as_ref())
+                    .map(|_| ()),
+            };
+            if let Err(error) = result {
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(format!(
+                "Region reload failed: {}. Other worlds may have reloaded; failed reads preserve existing protection.",
+                failures.join("; ")
+            ))
+        }
     }
 }
 
@@ -119,7 +183,17 @@ impl WorldGuardPlatform for PumpkinPlatform {
     }
 
     fn unload(&self) {
-        self.regions.save_all();
+        // Clean managers must not overwrite externally edited files on shutdown.
+        for world in self.regions.loaded() {
+            if let Some(manager) = self.regions.get(&world)
+                && manager.has_changed()
+                && let Err(error) = manager.save()
+            {
+                wg_core::world_guard::log_warning(&format!(
+                    "Failed to save regions for '{world}' during unload: {error}"
+                ));
+            }
+        }
     }
 
     fn default_game_mode(&self) -> GameMode {
@@ -157,8 +231,7 @@ impl WorldGuardPlatform for PumpkinPlatform {
     }
 
     fn world_min_y(&self, world: &str) -> i32 {
-        self.server
-            .get_world_by_name(world)
+        crate::player::world_by_name(&self.server, world)
             .map(|world| world.get_min_y())
             .unwrap_or(DEFAULT_MIN_Y)
     }
@@ -175,10 +248,8 @@ impl WorldGuardPlatform for PumpkinPlatform {
     }
 
     fn check_bypass(&self, player: &dyn LocalPlayer, _world: &str) -> bool {
-        // Port of `WorldGuardPlatform#hasPermission`: the sender needs
-        // `worldguard.bypass` in the world being checked.
-        // Additionally, OP level 3+ automatically bypasses region protection.
-        player.has_permission("worldguard.bypass") || player.is_op()
+        // The release API has no world-scoped permission lookup.
+        player.has_permission(crate::nodes::BYPASS)
     }
 
     fn match_players(
