@@ -615,11 +615,11 @@ impl ProtectedRegion {
                 let min = self.minimum_point();
                 let max = self.maximum_point();
                 position.x >= min.x
-                    && position.x < max.x + 1
+                    && position.x <= max.x
                     && position.y >= min.y
-                    && position.y < max.y + 1
+                    && position.y <= max.y
                     && position.z >= min.z
-                    && position.z < max.z + 1
+                    && position.z <= max.z
             }
             Geometry::Polygonal {
                 points,
@@ -695,7 +695,29 @@ impl ProtectedRegion {
         let Some(clip) = other.to_shape() else {
             return false;
         };
-        subject.intersects(&clip)
+        // Area intersection discards zero-area contacts, but region containment
+        // includes polygon edges and vertices. Such contacts must also count
+        // for claim overlap checks; otherwise another player can claim blocks
+        // already protected by a polygon. Use integer segment tests rather than
+        // enumerating blocks, even for very large regions.
+        subject.intersects(&clip) || self.outlines_touch(other)
+    }
+
+    fn outlines_touch(&self, other: &ProtectedRegion) -> bool {
+        let y = self.minimum_point().y.max(other.minimum_point().y);
+        let a = self.points();
+        let b = other.points();
+        if a.iter()
+            .any(|p| other.contains(BlockVector3::new(p.x, y, p.z)))
+            || b.iter()
+                .any(|p| self.contains(BlockVector3::new(p.x, y, p.z)))
+        {
+            return true;
+        }
+        (0..a.len()).any(|i| {
+            (0..b.len())
+                .any(|j| segments_touch(a[i], a[(i + 1) % a.len()], b[j], b[(j + 1) % b.len()]))
+        })
     }
 
     /// Whether the two regions' bounding boxes overlap, inclusive on all axes.
@@ -720,8 +742,8 @@ impl ProtectedRegion {
                 Some(Shape::Rect(crate::util::area::Rect::new(
                     f64::from(min.x),
                     f64::from(min.z),
-                    f64::from(max.x - min.x + 1),
-                    f64::from(max.z - min.z + 1),
+                    f64::from(max.x) - f64::from(min.x) + 1.0,
+                    f64::from(max.z) - f64::from(min.z) + 1.0,
                 )))
             }
             Geometry::Polygonal { points, .. } => Some(Shape::Polygon(Polygon::new(
@@ -737,6 +759,33 @@ impl ProtectedRegion {
     pub fn contains_location(&self, location: &Location) -> bool {
         self.contains(location.to_block_point())
     }
+}
+
+/// Inclusive segment intersection with enough precision for all i32 coordinates.
+fn segments_touch(a: BlockVector2, b: BlockVector2, c: BlockVector2, d: BlockVector2) -> bool {
+    fn orientation(a: BlockVector2, b: BlockVector2, c: BlockVector2) -> i128 {
+        (i128::from(b.x) - i128::from(a.x)) * (i128::from(c.z) - i128::from(a.z))
+            - (i128::from(b.z) - i128::from(a.z)) * (i128::from(c.x) - i128::from(a.x))
+    }
+    fn on_segment(a: BlockVector2, b: BlockVector2, p: BlockVector2) -> bool {
+        p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.z >= a.z.min(b.z) && p.z <= a.z.max(b.z)
+    }
+    let (ab_c, ab_d, cd_a, cd_b) = (
+        orientation(a, b, c),
+        orientation(a, b, d),
+        orientation(c, d, a),
+        orientation(c, d, b),
+    );
+    (ab_c == 0 && on_segment(a, b, c))
+        || (ab_d == 0 && on_segment(a, b, d))
+        || (cd_a == 0 && on_segment(c, d, a))
+        || (cd_b == 0 && on_segment(c, d, b))
+        || ((ab_c > 0) != (ab_d > 0)
+            && (cd_a > 0) != (cd_b > 0)
+            && ab_c != 0
+            && ab_d != 0
+            && cd_a != 0
+            && cd_b != 0)
 }
 
 impl ProtectedRegion {
@@ -819,8 +868,9 @@ fn point_in_polygon(
         };
 
         if x1 <= target_x && target_x <= x2 {
-            let crossproduct = i64::from(target_z - z1) * i64::from(x2 - x1)
-                - i64::from(z2 - z1) * i64::from(target_x - x1);
+            let crossproduct = (i128::from(target_z) - i128::from(z1))
+                * (i128::from(x2) - i128::from(x1))
+                - (i128::from(z2) - i128::from(z1)) * (i128::from(target_x) - i128::from(x1));
             if crossproduct == 0 {
                 if (z1 <= target_z) == (target_z <= z2) {
                     return true; // on edge
@@ -1107,17 +1157,134 @@ mod tests {
     }
 
     #[test]
+    fn polygon_boundary_blocks_are_reported_by_claim_overlap_query() {
+        use crate::protection::flags::registry::FlagRegistry;
+        use crate::protection::managers::{
+            QueryOption, RegionDatabase, RegionManager, StorageError,
+        };
+        #[derive(Debug)]
+        struct EmptyDatabase;
+        impl RegionDatabase for EmptyDatabase {
+            fn name(&self) -> String {
+                "test".into()
+            }
+            fn load_all(
+                &self,
+                _: &dyn FlagRegistry,
+            ) -> Result<Vec<Arc<ProtectedRegion>>, StorageError> {
+                Ok(vec![])
+            }
+            fn save_all(&self, _: &[Arc<ProtectedRegion>]) -> Result<(), StorageError> {
+                Ok(())
+            }
+        }
+        for points in [
+            vec![
+                BlockVector2::new(0, 0),
+                BlockVector2::new(10, 0),
+                BlockVector2::new(10, 10),
+                BlockVector2::new(0, 10),
+            ],
+            vec![
+                BlockVector2::new(0, 10),
+                BlockVector2::new(10, 10),
+                BlockVector2::new(10, 0),
+                BlockVector2::new(0, 0),
+            ],
+        ] {
+            let manager = RegionManager::new("world", Arc::new(EmptyDatabase));
+            let polygon = ProtectedRegion::polygonal("polygon", points, 0, 10).unwrap();
+            manager.add(polygon.clone());
+            for (x, z) in [(0, 5), (10, 5), (5, 0), (5, 10), (0, 0), (10, 10)] {
+                let claim = ProtectedRegion::cuboid("claim", cube(x, 5, z), cube(x, 5, z)).unwrap();
+                assert!(polygon.contains(cube(x, 5, z)));
+                assert_eq!(
+                    manager
+                        .query_intersecting(&claim, QueryOption::ComputeParents)
+                        .len(),
+                    1,
+                    "{x},{z}"
+                );
+                assert!(claim.intersects(&polygon));
+            }
+            let outside =
+                ProtectedRegion::cuboid("outside", cube(11, 5, 5), cube(11, 5, 5)).unwrap();
+            assert!(
+                manager
+                    .query_intersecting(&outside, QueryOption::None)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn polygon_intersections_include_shared_edges_and_vertices() {
+        let polygon = |id, points| ProtectedRegion::polygonal(id, points, 0, 10).unwrap();
+        let a = polygon(
+            "a",
+            vec![
+                BlockVector2::new(0, 0),
+                BlockVector2::new(10, 0),
+                BlockVector2::new(10, 10),
+                BlockVector2::new(0, 10),
+            ],
+        );
+        let edge = polygon(
+            "edge",
+            vec![
+                BlockVector2::new(10, 2),
+                BlockVector2::new(15, 2),
+                BlockVector2::new(15, 8),
+                BlockVector2::new(10, 8),
+            ],
+        );
+        let vertex = polygon(
+            "vertex",
+            vec![
+                BlockVector2::new(10, 10),
+                BlockVector2::new(15, 10),
+                BlockVector2::new(15, 15),
+                BlockVector2::new(10, 15),
+            ],
+        );
+        assert!(a.intersects(&edge) && edge.intersects(&a));
+        assert!(a.intersects(&vertex) && vertex.intersects(&a));
+    }
+
+    #[test]
+    fn boundary_arithmetic_handles_extreme_coordinates() {
+        let min = i32::MIN;
+        let max = i32::MAX;
+        let region = ProtectedRegion::polygonal(
+            "extreme",
+            vec![
+                BlockVector2::new(min, min),
+                BlockVector2::new(max, min),
+                BlockVector2::new(max, max),
+                BlockVector2::new(min, max),
+            ],
+            0,
+            10,
+        )
+        .unwrap();
+        let claim = ProtectedRegion::cuboid("claim", cube(max, 5, 0), cube(max, 5, 0)).unwrap();
+        assert!(region.contains(cube(max, 5, 0)));
+        assert!(claim.contains(cube(max, 5, 0)));
+        assert!(region.intersects(&claim));
+    }
+
+    #[test]
     fn comparison_is_priority_descending_then_id() {
         let low = ProtectedRegion::cuboid("aaa", cube(0, 0, 0), cube(1, 1, 1)).unwrap();
         let high = ProtectedRegion::cuboid("zzz", cube(0, 0, 0), cube(1, 1, 1)).unwrap();
         high.set_priority(10);
 
-        let mut regions = vec![low.clone(), high.clone()];
+        let mut regions = [low.clone(), high.clone()];
         regions.sort_by(|a, b| compare_regions(a, b));
         assert_eq!(regions[0].id(), "zzz");
 
         low.set_priority(10);
-        let mut tie = vec![low.clone(), high.clone()];
+        let mut tie = [low.clone(), high.clone()];
         tie.sort_by(|a, b| compare_regions(a, b));
         assert_eq!(tie[0].id(), "aaa");
     }
