@@ -613,7 +613,7 @@ dependencies = [
 
 [[package]]
 name = "wg-pumpkin"
-version = "7.0.20"
+version = "0.1.0"
 dependencies = [
  "pumpkin-plugin-api",
  "uuid",
