@@ -814,12 +814,18 @@ impl RegionQuery {
         world_config: &crate::config::WorldConfiguration,
     ) -> bool {
         let set = self.applicable_regions(location, QueryOption::ComputeParents, world_config);
-        let mut flags = vec![crate::protection::flags::builtin::BUILD.clone()];
-        flags.extend_from_slice(extra);
-        set.test_state(
-            Some(&crate::protection::association::subject(player)),
-            &flags,
-        )
+        let subject = crate::protection::association::subject(player);
+        let build = set.query_state(
+            Some(&subject),
+            std::slice::from_ref(&crate::protection::flags::builtin::BUILD),
+        );
+        if extra.is_empty() {
+            return crate::protection::flags::value::State::test(&[build]);
+        }
+        crate::protection::flags::value::State::test(&[
+            crate::protection::flags::value::State::deny_to_none(build),
+            set.query_state(Some(&subject), extra),
+        ])
     }
 }
 
@@ -2245,6 +2251,59 @@ mod tests {
             .unwrap();
         assert!(manager.is_empty());
         manager.ensure_writable().unwrap();
+    }
+
+    #[test]
+    fn build_action_overrides_follow_java_and_failed_load_still_denies() {
+        let dir = temp_dir("build-action-overrides");
+        let container = Arc::new(RegionContainer::new());
+        let manager = container
+            .load_checked("world", driver(&dir).get("world"), &registry())
+            .unwrap();
+        let region = cube("spawn", BlockVector3::ZERO, BlockVector3::new(10, 10, 10));
+        manager.add(region.clone());
+        let player = TestPlayer::new("Alex");
+        let here = Location::new("world", 1., 1., 1.);
+        let query = container.create_query();
+        let world_config = config();
+        for build in [None, Some(State::Deny), Some(State::Allow)] {
+            region.set_flag(&BUILD, build.map(FlagValue::State));
+            for action in [None, Some(State::Deny), Some(State::Allow)] {
+                region.set_flag(&BLOCK_BREAK, action.map(FlagValue::State));
+                let expected = action == Some(State::Allow)
+                    || (build == Some(State::Allow) && action != Some(State::Deny));
+                assert_eq!(
+                    query.test_build(
+                        &here,
+                        &player,
+                        std::slice::from_ref(&BLOCK_BREAK),
+                        &world_config
+                    ),
+                    expected,
+                    "build={build:?} action={action:?}",
+                );
+            }
+            assert_eq!(
+                query.test_build(&here, &player, &[], &world_config),
+                build == Some(State::Allow)
+            );
+        }
+        region.set_flag(&BUILD, Some(FlagValue::State(State::Deny)));
+        region.set_flag(&BLOCK_BREAK, Some(FlagValue::State(State::Allow)));
+        region.set_flag(&PVP, Some(FlagValue::State(State::Deny)));
+        assert!(!query.test_build(
+            &here,
+            &player,
+            &[BLOCK_BREAK.clone(), PVP.clone()],
+            &world_config
+        ));
+        container.remove("world");
+        assert!(!query.test_build(
+            &here,
+            &player,
+            std::slice::from_ref(&BLOCK_BREAK),
+            &world_config
+        ));
     }
 
     #[test]

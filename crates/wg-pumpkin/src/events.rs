@@ -35,9 +35,8 @@
 use std::sync::Arc;
 
 use pumpkin_plugin_api::events::block::{
-    block_break::BlockBreakEvent, block_can_build::BlockCanBuildEvent,
-    block_explode::BlockExplodeEvent, block_from_to::BlockFromToEvent,
-    block_place::BlockPlaceEvent, sign_change::SignChangeEvent,
+    block_break::BlockBreakEvent, block_explode::BlockExplodeEvent,
+    block_from_to::BlockFromToEvent, block_place::BlockPlaceEvent, sign_change::SignChangeEvent,
 };
 use pumpkin_plugin_api::events::entity::{
     creature_spawn::CreatureSpawnEvent, entity_damage_by_entity::EntityDamageByEntityEvent,
@@ -49,15 +48,16 @@ use pumpkin_plugin_api::events::player::{
 };
 use pumpkin_plugin_api::events::{EventHandler, EventPriority};
 use pumpkin_plugin_api::events_wit::{
-    BlockBreakEventData, BlockCanBuildEventData, BlockExplodeEventData, BlockPlaceEventData,
-    CreatureSpawnEventData, EntityExplodeEventData, EntitySpawnEventData, PlayerChatEventData,
-    PlayerCommandSendEventData, PlayerInteractEventData, SignChangeEventData,
+    BlockBreakEventData, BlockExplodeEventData, BlockPlaceEventData, CreatureSpawnEventData,
+    EntityExplodeEventData, EntitySpawnEventData, PlayerChatEventData, PlayerCommandSendEventData,
+    PlayerInteractEventData, SignChangeEventData,
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::config::ConfigurationManager;
 use wg_core::local_player::{Actor, LocalPlayer};
 use wg_core::platform::WorldGuardPlatform;
-use wg_core::protection::association::subject;
+use wg_core::protection::ApplicableRegionSet;
+use wg_core::protection::association::{RegionAssociable, subject};
 use wg_core::protection::flags::value::FlagValue;
 use wg_core::protection::flags::{Flag, builtin};
 use wg_core::protection::managers::{QueryOption, RegionQuery};
@@ -137,10 +137,7 @@ impl Guard {
         // short-circuits on `Session#hasBypassDisabled` and caches the permission answer
         // for the two seconds `AbstractSessionManager` caches it for. Asking the platform
         // directly would ignore the toggle entirely, making the command inert.
-        let bypass = crate::sessions().has_bypass_for(player.unique_id(), &location.extent, || {
-            self.platform.check_bypass(player, &location.extent)
-        });
-        if bypass {
+        if self.has_bypass(player, &location.extent) {
             return true;
         }
         let world_config = self.config.get(&location.extent);
@@ -223,6 +220,12 @@ impl Guard {
         player.print_raw(&expanded.replace("%what%", what));
     }
 
+    fn has_bypass(&self, player: &PumpkinPlayer, world: &str) -> bool {
+        crate::sessions().has_bypass_for(player.unique_id(), world, || {
+            self.platform.check_bypass(player, world)
+        })
+    }
+
     /// The applicable region set at `location`, with parent chains resolved.
     pub(crate) fn regions(
         &self,
@@ -267,7 +270,8 @@ impl EventHandler<BlockBreakEvent> for OnBlockBreak {
     }
 }
 
-/// Port of `RegionEventsListener#onBlockPlace`.
+/// The host's earlier buildability event has no target position, so region
+/// authorization is deferred to this target-aware placement event.
 struct OnBlockPlace;
 
 impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
@@ -291,35 +295,6 @@ impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
             block_placed_against,
             block_pos,
             can_build,
-            cancelled,
-        }
-    }
-}
-
-/// Port of `BuildPermissionListener#onBlockCanBuild`.
-///
-/// This is the gate a client-side prediction goes through, so it runs before the
-/// place event and covers placements the server never sees a `place` for.
-struct OnBlockCanBuild;
-
-impl EventHandler<BlockCanBuildEvent> for OnBlockCanBuild {
-    fn handle(&self, _server: Server, event: BlockCanBuildEventData) -> BlockCanBuildEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let BlockCanBuildEventData {
-            block_to_build,
-            buildable,
-            player: handle,
-            block,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
-        let cancelled = cancelled || !guard.check(&player.location(), &player, &builtin::BUILD);
-        BlockCanBuildEventData {
-            block_to_build,
-            buildable,
-            player: player.into_handle(),
-            block,
             cancelled,
         }
     }
@@ -413,7 +388,14 @@ impl EventHandler<PlayerChatEvent> for OnPlayerChat {
             cancelled,
         } = event;
         let player = guard.player(handle);
-        let cancelled = cancelled || !guard.check(&player.location(), &player, &builtin::SEND_CHAT);
+        let location = player.location();
+        let regions = guard.regions(&location);
+        let cancelled = if !cancelled && !chat_allowed(regions.as_ref(), Some(&subject(&player))) {
+            guard.deny_with(&location, &player, "chat");
+            true
+        } else {
+            cancelled
+        };
         PlayerChatEventData {
             player: player.into_handle(),
             message,
@@ -422,6 +404,15 @@ impl EventHandler<PlayerChatEvent> for OnPlayerChat {
             cancelled,
         }
     }
+}
+
+fn chat_allowed(regions: &dyn ApplicableRegionSet, player: Option<&dyn RegionAssociable>) -> bool {
+    regions.test_state(player, std::slice::from_ref(&*builtin::SEND_CHAT))
+}
+
+fn command_allowed(filter: &CommandFilter, command: &str, bypass: bool) -> bool {
+    // Client command packets omit the first slash, including for // commands.
+    bypass || filter.test(&format!("/{command}"))
 }
 
 /// Port of `RegionEventsListener#onPlayerCommandPreprocess`.
@@ -455,7 +446,13 @@ impl EventHandler<PlayerCommandSendEvent> for OnPlayerCommandSend {
         );
 
         // `CommandFilter#test` returns true when the command is allowed.
-        if !cancelled && !filter.test(&command) {
+        if !cancelled
+            && !command_allowed(
+                &filter,
+                &command,
+                guard.has_bypass(&player, &location.extent),
+            )
+        {
             guard.deny(&player, &location);
             cancelled = true;
         }
@@ -619,11 +616,6 @@ pub fn register_all(context: &Context) {
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<BlockCanBuildEvent, _>(
-        OnBlockCanBuild,
-        EventPriority::High,
-        true,
-    );
     let _ = context.register_event_handler::<PlayerInteractEvent, _>(
         OnPlayerInteract,
         EventPriority::High,
@@ -758,6 +750,42 @@ pub fn register_all(context: &Context) {
 mod event_tests {
     use super::*;
     use pumpkin_plugin_api::events_wit::InteractAction::*;
+    use wg_core::protection::RegionResultSet;
+    use wg_core::protection::flags::value::State;
+    use wg_core::protection::regions::ProtectedRegion;
+    use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn command_filter_uses_client_payload_with_one_restored_slash() {
+        let blocked = CommandFilter::new(None, Some(vec!["/spawn".into(), "//wand".into()]));
+        assert!(!command_allowed(&blocked, "spawn home", false));
+        assert!(!command_allowed(&blocked, "minecraft:spawn", false));
+        assert!(!command_allowed(&blocked, "/wand", false));
+        assert!(command_allowed(&blocked, "wand", false));
+        assert!(command_allowed(&blocked, "spawn", true));
+
+        let allowed = CommandFilter::new(Some(vec!["/spawn".into()]), None);
+        assert!(command_allowed(&allowed, "minecraft:spawn", false));
+        assert!(!command_allowed(&allowed, "home", false));
+        assert!(command_allowed(&allowed, "home", true));
+    }
+
+    #[test]
+    fn chat_uses_only_send_chat_not_build_or_bypass() {
+        let region = ProtectedRegion::cuboid(
+            "test",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(10, 10, 10),
+        )
+        .unwrap();
+        region.set_flag(&builtin::BUILD, Some(FlagValue::State(State::Deny)));
+        let set = RegionResultSet::new(vec![region.clone()], None);
+        assert!(chat_allowed(&set, None));
+        region.set_flag(&builtin::SEND_CHAT, Some(FlagValue::State(State::Deny)));
+        assert!(!chat_allowed(&set, None));
+        region.set_flag(&builtin::SEND_CHAT, Some(FlagValue::State(State::Allow)));
+        assert!(chat_allowed(&set, None));
+    }
 
     #[test]
     fn block_interactions_only_classify_known_targets() {
