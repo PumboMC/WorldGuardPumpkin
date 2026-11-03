@@ -178,9 +178,27 @@ pub(crate) fn manager_of(sender: &CommandSender) -> Result<Arc<RegionManager>, C
         .world()
         .map(|world| crate::player::world_resource_name(&world))
         .unwrap_or_default();
-    WorldGuardPlatform::region_container(crate::platform().as_ref())
+    let manager = WorldGuardPlatform::region_container(crate::platform().as_ref())
         .get(&world)
-        .ok_or(CommandError::CommandFailed(legacy(reason)))
+        .ok_or(CommandError::CommandFailed(legacy(reason)))?;
+    check_manager_ready(&manager)?;
+    Ok(manager)
+}
+
+/// All command entry points check this before changing any region metadata.
+pub(crate) fn check_manager_ready(manager: &RegionManager) -> Result<(), CommandError> {
+    if let Some(error) = &crate::platform()
+        .configuration()
+        .get(manager.name())
+        .load_error
+    {
+        return Err(CommandError::CommandFailed(legacy(&format!(
+            "World configuration is unavailable: {error}. Repair it and restart."
+        ))));
+    }
+    manager
+        .ensure_writable()
+        .map_err(|error| CommandError::CommandFailed(legacy(&error.to_string())))
 }
 
 /// Port of `RegionCommandsBase#checkRegionId`.
@@ -733,6 +751,7 @@ fn flag_world(
     }
     let manager = platform.region_container().get(&name)
         .ok_or_else(|| CommandError::CommandFailed(legacy("Region data failed to load for this world. Please ask a server administrator to read the logs to identify the reason.")))?;
+    check_manager_ready(&manager)?;
     Ok((name, manager))
 }
 

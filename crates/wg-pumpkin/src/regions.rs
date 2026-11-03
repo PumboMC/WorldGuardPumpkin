@@ -85,10 +85,12 @@ pub(crate) fn manager_of(sender: &CommandSender) -> Result<Arc<RegionManager>, C
         .world()
         .map(|world| crate::player::world_resource_name(&world))
         .unwrap_or_default();
-    crate::platform()
+    let manager = crate::platform()
         .region_container()
         .get(&world)
-        .ok_or(CommandError::CommandFailed(legacy(reason)))
+        .ok_or(CommandError::CommandFailed(legacy(reason)))?;
+    crate::region_ops::check_manager_ready(&manager)?;
+    Ok(manager)
 }
 
 /// Fetch the sender's selection, or explain why there isn't one.

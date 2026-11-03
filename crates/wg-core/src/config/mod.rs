@@ -119,6 +119,8 @@ impl Default for GlobalConfiguration {
 #[derive(Clone, Debug)]
 pub struct WorldConfiguration {
     pub world_name: String,
+    /// A read/parse failure makes protection unavailable, never default-permissive.
+    pub load_error: Option<String>,
     pub blacklist_file: PathBuf,
 
     pub summary_on_start: bool,
@@ -288,6 +290,7 @@ impl WorldConfiguration {
         let world_name = world_name.into();
         Self {
             world_name: world_name.clone(),
+            load_error: None,
             blacklist_file: data_dir
                 .join("worlds")
                 .join(&world_name)
@@ -527,9 +530,11 @@ impl WorldConfiguration {
         let mut child = YamlProcessor::new(config_path.clone(), true, YamlFormat::Extended);
         child.set_header(WORLD_CONFIG_HEADER);
         if let Err(err) = child.load() {
+            config.load_error = Some(format!("{}: {err}", config_path.display()));
             crate::world_guard::log_warning(&format!(
                 "Failed to load the configuration for '{world_name}': {err}"
             ));
+            return config;
         }
 
         macro_rules! boolean {
@@ -841,6 +846,7 @@ impl WorldConfiguration {
 pub struct ConfigurationManager {
     data_dir: PathBuf,
     global: YamlProcessor,
+    global_load_error: Option<String>,
     worlds: RwLock<BTreeMap<String, std::sync::Arc<WorldConfiguration>>>,
 }
 
@@ -854,6 +860,7 @@ impl ConfigurationManager {
         Self {
             data_dir,
             global,
+            global_load_error: None,
             worlds: RwLock::new(BTreeMap::new()),
         }
     }
@@ -876,10 +883,24 @@ impl ConfigurationManager {
     /// Load the global configuration and every world's.
     pub fn load(&mut self, worlds: &[String]) -> Result<(), crate::yaml::LoadError> {
         self.global.set_header(CONFIG_HEADER);
-        self.global.load()?;
+        if let Err(error) = self.global.load() {
+            self.global_load_error = Some(format!("{}: {error}", self.global.path().display()));
+            self.worlds.write().expect("world configs").clear();
+            return Err(error);
+        }
+        self.global_load_error = None;
         self.worlds.write().expect("world configs").clear();
+        let mut errors = Vec::new();
         for world in worlds {
-            self.get(world);
+            if let Some(error) = &self.get(world).load_error {
+                errors.push(error.clone());
+            }
+        }
+        if !errors.is_empty() {
+            return Err(crate::yaml::LoadError::Parse(crate::yaml::ParseError {
+                line: 1,
+                message: errors.join("; "),
+            }));
         }
         Ok(())
     }
@@ -897,11 +918,14 @@ impl ConfigurationManager {
                 return config.clone();
             }
         }
-        let config = std::sync::Arc::new(WorldConfiguration::load(
-            world,
-            &self.global,
-            &self.data_dir,
-        ));
+        let config = if let Some(error) = &self.global_load_error {
+            let mut config = WorldConfiguration::new(world, &self.data_dir);
+            config.load_error = Some(error.clone());
+            config
+        } else {
+            WorldConfiguration::load(world, &self.global, &self.data_dir)
+        };
+        let config = std::sync::Arc::new(config);
         let mut worlds = self.worlds.write().expect("world configs");
         worlds.insert(world.to_string(), config.clone());
         config
@@ -1097,11 +1121,7 @@ mod tests {
     fn legacy_invincible_key_is_used_then_removed() {
         let dir = temp_dir("legacy");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            &dir.join("config.yml"),
-            "auto-invincible-permission: true\n",
-        )
-        .unwrap();
+        std::fs::write(dir.join("config.yml"), "auto-invincible-permission: true\n").unwrap();
         let mut manager = ConfigurationManager::new(&dir);
         manager.load(&[]).unwrap();
         let settings = manager.global_settings();
@@ -1167,5 +1187,59 @@ mod tests {
         let b = manager.get("world");
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert_eq!(manager.world_configs().len(), 1);
+    }
+
+    #[test]
+    fn malformed_world_config_is_unavailable_instead_of_inheriting_defaults() {
+        let dir = temp_dir("bad-world-config");
+        let world_dir = dir.join("worlds").join("world");
+        std::fs::create_dir_all(&world_dir).unwrap();
+        std::fs::write(
+            dir.join("config.yml"),
+            "regions:\n    max-claim-volume: 30000\n",
+        )
+        .unwrap();
+        std::fs::write(world_dir.join("config.yml"), "regions: [broken").unwrap();
+        let mut manager = ConfigurationManager::new(&dir);
+        assert!(manager.load(&["world".into()]).is_err());
+        assert!(manager.get("world").load_error.is_some());
+        assert!(manager.get("other").load_error.is_none());
+        assert_eq!(
+            std::fs::read_to_string(world_dir.join("config.yml")).unwrap(),
+            "regions: [broken"
+        );
+        std::fs::write(
+            world_dir.join("config.yml"),
+            "regions:\n    max-claim-volume: 10\n",
+        )
+        .unwrap();
+        manager.load(&["world".into()]).unwrap();
+        assert!(manager.get("world").load_error.is_none());
+        assert_eq!(manager.get("world").max_claim_volume, 10);
+    }
+
+    #[test]
+    fn unreadable_config_and_global_parse_errors_are_not_silent_fallbacks() {
+        let dir = temp_dir("bad-global-config");
+        std::fs::create_dir_all(dir.join("config.yml")).unwrap();
+        let mut manager = ConfigurationManager::new(&dir);
+        assert!(manager.load(&["world".into()]).is_err());
+        assert!(manager.get("world").load_error.is_some());
+        assert!(manager.get("late-world").load_error.is_some());
+
+        let dir = temp_dir("malformed-global-config");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.yml"), "regions: [broken").unwrap();
+        let mut manager = ConfigurationManager::new(&dir);
+        assert!(manager.load(&[]).is_err());
+        assert!(manager.get("world").load_error.is_some());
+        std::fs::write(
+            dir.join("config.yml"),
+            "regions:\n    location-flags-only-inside-regions: true\n",
+        )
+        .unwrap();
+        manager.load(&["world".into()]).unwrap();
+        assert!(manager.get("world").load_error.is_none());
+        assert!(manager.get("world").bounded_location_flags);
     }
 }

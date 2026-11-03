@@ -153,8 +153,16 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn has_group(&self, group: &str) -> bool {
-        // Pumpkin's permission model is a flat node set with no group concept,
-        // so this reports false rather than pretending otherwise.
+        // The pinned host has no group-membership API. Do not infer membership
+        // from permission wildcards or operator status.
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            wg_core::world_guard::log_warning(
+                "WorldGuard cannot resolve region owner/member permission groups on this host. \
+                 Stored group-domain snapshots are refused at load; \
+                 use explicit player UUIDs until a group provider is integrated.",
+            );
+        }
         let _ = group;
         false
     }
@@ -306,7 +314,7 @@ impl LocalPlayer for PumpkinPlayer {
             }
             return;
         };
-        let _ = self.player.teleport(
+        self.player.teleport(
             (location.x, location.y, location.z),
             Some(location.yaw),
             Some(location.pitch),

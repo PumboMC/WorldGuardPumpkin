@@ -73,11 +73,18 @@ impl YamlProcessor {
     /// Load the document. A missing file yields an empty map, matching
     /// WorldEdit's `YAMLProcessor#load`, which treats a missing file as empty.
     pub fn load(&mut self) -> Result<(), LoadError> {
-        let text = match std::fs::read_to_string(&self.path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => return Err(LoadError::Io(err)),
-        };
+        match self.load_existing() {
+            Err(LoadError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.root.clear();
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// Load an existing document without treating an absent file as empty.
+    pub fn load_existing(&mut self) -> Result<(), LoadError> {
+        let text = std::fs::read_to_string(&self.path).map_err(LoadError::Io)?;
         match parse::parse(&text) {
             Ok(Value::Map(map)) => {
                 self.root = map;

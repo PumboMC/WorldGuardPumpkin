@@ -312,13 +312,8 @@ impl RegionManager {
 
     /// Explicitly discard unsaved changes after a successful read.
     pub fn load_discarding_changes(&self, flags: &dyn FlagRegistry) -> Result<(), StorageError> {
-        let loaded = match self.database.load_all(flags) {
-            Ok(loaded) => loaded,
-            Err(error) => {
-                self.load_failed.store(true, Ordering::Release);
-                return Err(error);
-            }
-        };
+        self.load_failed.store(true, Ordering::Release);
+        let loaded = self.database.load_all(flags)?;
         let mut replacement = BTreeMap::new();
         let mut index = RegionIndex::default();
         for region in loaded {
@@ -342,14 +337,7 @@ impl RegionManager {
 
     /// Persist every non-transient region.
     pub fn save(&self) -> Result<(), StorageError> {
-        if self.load_failed.load(Ordering::Acquire) {
-            return Err(StorageError::Conflict {
-                message: format!(
-                    "Cannot save '{}': region data failed to load; resolve the storage error and reload first",
-                    self.name
-                ),
-            });
-        }
+        self.ensure_writable()?;
         if self.saving.swap(true, Ordering::AcqRel) {
             return Err(StorageError::Conflict {
                 message: format!("Save already in progress for '{}'", self.name),
@@ -377,6 +365,20 @@ impl RegionManager {
     /// Whether the last save failed.
     pub fn save_failed(&self) -> bool {
         self.save_failed.load(Ordering::Acquire)
+    }
+
+    /// Refuse command mutations before changing memory after a failed read.
+    /// The last good snapshot stays active until the repaired file is reloaded.
+    pub fn ensure_writable(&self) -> Result<(), StorageError> {
+        if self.load_failed.load(Ordering::Acquire) {
+            return Err(StorageError::Conflict {
+                message: format!(
+                    "Cannot modify or save '{}': region data failed to load; repair the file and reload first",
+                    self.name
+                ),
+            });
+        }
+        Ok(())
     }
 
     /// Replace geometry with a newly constructed region of the same ID, preserving
@@ -781,6 +783,9 @@ impl RegionQuery {
         option: QueryOption,
         world_config: &crate::config::WorldConfiguration,
     ) -> Box<dyn ApplicableRegionSet> {
+        if world_config.load_error.is_some() {
+            return Box::new(FailedLoadRegionSet::instance());
+        }
         if !world_config.use_regions {
             return Box::new(PermissiveRegionSet::instance());
         }
@@ -1110,7 +1115,7 @@ impl RegionDatabase for YamlRegionDatabase {
         flags: &dyn FlagRegistry,
     ) -> Result<Vec<Arc<ProtectedRegion>>, StorageError> {
         let mut processor = self.processor();
-        if let Err(err) = processor.load() {
+        if let Err(err) = processor.load_existing() {
             // A missing file is not an error: the world simply has no regions.
             if matches!(&err, crate::yaml::LoadError::Io(source) if source.kind() == std::io::ErrorKind::NotFound)
             {
@@ -1130,11 +1135,11 @@ impl RegionDatabase for YamlRegionDatabase {
 
         if processor
             .get_property("regions")
-            .is_some_and(|value| value.as_map().is_none())
+            .is_none_or(|value| value.as_map().is_none())
         {
             return Err(StorageError::Parse {
                 path: self.path.clone(),
-                message: "'regions' must be a mapping".into(),
+                message: "An existing region file must contain a 'regions' mapping".into(),
             });
         }
         let region_data = processor.get_nodes("regions");
@@ -1227,12 +1232,21 @@ impl RegionDatabase for YamlRegionDatabase {
                 region.set_priority(priority as i32);
             }
 
-            if let Some(flag_node) = node.get("flags")
-                && let Some(raw) = flag_node.as_map()
-            {
+            if let Some(flag_node) = node.get("flags") {
+                let raw = flag_node.as_map().ok_or_else(|| StorageError::Parse {
+                    path: self.path.clone(),
+                    message: format!("Flags for region '{id}' must be a mapping"),
+                })?;
                 let raw: BTreeMap<String, Value> =
                     raw.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-                for (flag, value) in flags.unmarshal(&raw, true) {
+                let parsed =
+                    flags
+                        .unmarshal_checked(&raw, true)
+                        .map_err(|message| StorageError::Parse {
+                            path: self.path.clone(),
+                            message: format!("Region '{id}': {message}"),
+                        })?;
+                for (flag, value) in parsed {
                     region.set_flag(&flag, Some(value));
                 }
             }
@@ -1389,10 +1403,10 @@ impl DirectoryYamlDriver {
         let mut worlds = Vec::new();
         for entry in entries.flatten() {
             let candidate = entry.path().join(&self.filename);
-            if candidate.is_file() {
-                if let Some(name) = entry.file_name().to_str() {
-                    worlds.push(name.to_string());
-                }
+            if candidate.is_file()
+                && let Some(name) = entry.file_name().to_str()
+            {
+                worlds.push(name.to_string());
             }
         }
         worlds.sort();
@@ -2158,6 +2172,96 @@ mod tests {
         let manager = RegionManager::new("world", driver(&dir).get("world"));
         assert!(manager.load(&flags).is_ok());
         assert_eq!(manager.size(), 0);
+    }
+
+    #[test]
+    fn malformed_existing_stores_preserve_protection_and_recover_before_mutation() {
+        let dir = temp_dir("malformed-recovery");
+        let flags = Arc::new(registry());
+        let database = DirectoryYamlDriver::new(&dir, "regions.yml", flags.clone()).get("world");
+        std::fs::create_dir_all(database.path().parent().unwrap()).unwrap();
+        let good = "regions:\n    __global__:\n        type: global\n        flags:\n            pvp: deny\n";
+        std::fs::write(database.path(), good).unwrap();
+        let container = Arc::new(RegionContainer::new());
+        let manager = container
+            .load_checked("world", database.clone(), flags.as_ref())
+            .unwrap();
+        let query = container.create_query();
+        let here = Location::new("world", 0., 0., 0.);
+        for bad in [
+            "",
+            "# truncated\n",
+            "region: {}\n",
+            "regions: []\n",
+            "regions:\n    spawn:\n        type: global\n        flags: [pvp, deny]\n",
+            "regions:\n    spawn:\n        type: global\n        flags:\n            pvp: denyy\n",
+            "regions:\n    spawn:\n        type: global\n        flags:\n            pvp: deny\n            pvp-group: invalid\n",
+        ] {
+            std::fs::write(database.path(), bad).unwrap();
+            assert!(manager.load(flags.as_ref()).is_err(), "{bad:?}");
+            assert!(!manager.has_changed());
+            assert!(manager.ensure_writable().is_err());
+            assert!(manager.save().is_err());
+            assert_eq!(std::fs::read_to_string(database.path()).unwrap(), bad);
+            assert_eq!(
+                query
+                    .applicable_regions(&here, QueryOption::ComputeParents, &config())
+                    .query_state(None, std::slice::from_ref(&PVP)),
+                Some(State::Deny),
+            );
+            std::fs::write(database.path(), good).unwrap();
+            manager.load(flags.as_ref()).unwrap();
+            manager.ensure_writable().unwrap();
+        }
+        manager
+            .get("__global__")
+            .unwrap()
+            .set_flag(&PVP, Some(FlagValue::State(State::Allow)));
+        manager.save().unwrap();
+        assert!(!manager.has_changed());
+        assert!(
+            std::fs::read_to_string(database.path())
+                .unwrap()
+                .contains("pvp: allow")
+        );
+    }
+
+    #[test]
+    fn malformed_existing_store_is_not_published_but_explicit_empty_is_valid() {
+        let dir = temp_dir("invalid-startup-empty");
+        let database = driver(&dir).get("world");
+        std::fs::create_dir_all(database.path().parent().unwrap()).unwrap();
+        std::fs::write(database.path(), "# not an empty store\n").unwrap();
+        let container = Arc::new(RegionContainer::new());
+        assert!(
+            container
+                .load_checked("world", database.clone(), &registry())
+                .is_err()
+        );
+        assert!(container.get("world").is_none());
+        std::fs::write(database.path(), "regions: {}\n").unwrap();
+        let manager = container
+            .load_checked("world", database, &registry())
+            .unwrap();
+        assert!(manager.is_empty());
+        manager.ensure_writable().unwrap();
+    }
+
+    #[test]
+    fn unavailable_configuration_denies_even_when_regions_are_disabled() {
+        let container = Arc::new(RegionContainer::new());
+        let mut config = config();
+        config.use_regions = false;
+        config.load_error = Some("unreadable world configuration".into());
+        let set = container.create_query().applicable_regions(
+            &Location::new("world", 0., 0., 0.),
+            QueryOption::None,
+            &config,
+        );
+        assert_eq!(
+            set.query_state(None, std::slice::from_ref(&PVP)),
+            Some(State::Deny)
+        );
     }
 
     #[test]

@@ -13,7 +13,10 @@ use std::sync::Arc;
 use pumpkin_plugin_api::server::Server;
 use wg_core::local_player::{Actor, GameMode, LocalPlayer};
 use wg_core::platform::WorldGuardPlatform;
-use wg_core::protection::managers::{DirectoryYamlDriver, RegionContainer};
+use wg_core::protection::managers::{
+    DirectoryYamlDriver, RegionContainer, RegionDatabase, StorageError,
+};
+use wg_core::protection::regions::ProtectedRegion;
 use wg_core::text::TextComponent;
 
 use crate::player::online_players;
@@ -24,6 +27,49 @@ use crate::text as wg_text;
 /// Used for an unresolved world; maximum Y is not exposed by the live-world API.
 const DEFAULT_MIN_Y: i32 = -64;
 const DEFAULT_MAX_Y: i32 = 319;
+
+/// Group domains require a membership API that the pinned host does not expose.
+/// Refuse the whole snapshot rather than interpreting an unknown group as empty.
+#[derive(Debug)]
+struct SupportedDomainDatabase {
+    inner: Arc<dyn RegionDatabase>,
+}
+
+impl SupportedDomainDatabase {
+    fn validate(&self, regions: &[Arc<ProtectedRegion>]) -> Result<(), StorageError> {
+        for region in regions {
+            if !region.owners().groups().is_empty() || !region.members().groups().is_empty() {
+                return Err(StorageError::Conflict {
+                    message: format!(
+                        "Region '{}' uses permission-group owners or members, which this host cannot resolve. Replace those domains with explicit player UUIDs and reload; the region file has not been changed.",
+                        region.id()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl RegionDatabase for SupportedDomainDatabase {
+    fn name(&self) -> String {
+        self.inner.name()
+    }
+
+    fn load_all(
+        &self,
+        flags: &dyn wg_core::protection::flags::registry::FlagRegistry,
+    ) -> Result<Vec<Arc<ProtectedRegion>>, StorageError> {
+        let regions = self.inner.load_all(flags)?;
+        self.validate(&regions)?;
+        Ok(regions)
+    }
+
+    fn save_all(&self, regions: &[Arc<ProtectedRegion>]) -> Result<(), StorageError> {
+        self.validate(regions)?;
+        self.inner.save_all(regions)
+    }
+}
 
 /// The Pumpkin platform.
 pub struct PumpkinPlatform {
@@ -67,7 +113,16 @@ impl PumpkinPlatform {
             DirectoryYamlDriver::new(config_dir.join("regions"), "regions.yml", flags.clone());
         for world in server.get_all_worlds() {
             let name = crate::player::world_resource_name(&world);
-            match regions.load_checked(&name, driver.get(&name), flags.as_ref()) {
+            if let Some(error) = &config.get(&name).load_error {
+                wg_core::world_guard::log_warning(&format!(
+                    "Protection unavailable for '{name}' because its configuration could not be read: {error}. Repair the configuration and restart; region files will not be saved."
+                ));
+                continue;
+            }
+            let database = Arc::new(SupportedDomainDatabase {
+                inner: driver.get(&name),
+            });
+            match regions.load_checked(&name, database, flags.as_ref()) {
                 Ok(manager) => {
                     for region in manager.all() {
                         for flag in region.flags().keys() {
@@ -135,11 +190,23 @@ impl PumpkinPlatform {
         let mut failures = Vec::new();
         for world in self.server.get_all_worlds() {
             let name = crate::player::world_resource_name(&world);
+            if let Some(error) = &self.config.get(&name).load_error {
+                failures.push(format!(
+                    "{name}: configuration unavailable ({error}); repair it and restart"
+                ));
+                continue;
+            }
             let result = match self.regions.get(&name) {
                 Some(manager) => manager.load(flags.as_ref()),
                 None => self
                     .regions
-                    .load_checked(&name, driver.get(&name), flags.as_ref())
+                    .load_checked(
+                        &name,
+                        Arc::new(SupportedDomainDatabase {
+                            inner: driver.get(&name),
+                        }),
+                        flags.as_ref(),
+                    )
                     .map(|_| ()),
             };
             if let Err(error) = result {
@@ -286,5 +353,67 @@ impl WorldGuardPlatform for PumpkinPlatform {
 
     fn region_container(&self) -> Arc<RegionContainer> {
         self.regions.clone()
+    }
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::*;
+    use wg_core::protection::flags::{builtin, registry::SimpleFlagRegistry, value::State};
+    use wg_core::protection::managers::QueryOption;
+    use wg_core::util::locations::Location;
+
+    #[test]
+    fn unsupported_groups_are_not_published_or_saved_and_reloads_preserve_protection() {
+        let root = std::env::temp_dir().join(format!("wg-group-store-{}", std::process::id()));
+        let path = root.join("world/regions.yml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let flags = Arc::new(SimpleFlagRegistry::new());
+        builtin::register_all(flags.as_ref());
+        let driver = DirectoryYamlDriver::new(&root, "regions.yml", flags.clone());
+        let database = Arc::new(SupportedDomainDatabase {
+            inner: driver.get("world"),
+        });
+        let invalid = "regions:\n    __global__:\n        type: global\n        members:\n            groups: [builders]\n        flags:\n            pvp: deny\n";
+        std::fs::write(&path, invalid).unwrap();
+        let container = Arc::new(RegionContainer::new());
+        let error = container
+            .load_checked("world", database.clone(), flags.as_ref())
+            .unwrap_err();
+        assert!(error.to_string().contains("explicit player UUIDs"));
+        assert!(container.get("world").is_none());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+
+        let good = "regions:\n    __global__:\n        type: global\n        flags:\n            pvp: deny\n";
+        std::fs::write(&path, good).unwrap();
+        let manager = container
+            .load_checked("world", database.clone(), flags.as_ref())
+            .unwrap();
+        std::fs::write(&path, invalid).unwrap();
+        assert!(manager.load(flags.as_ref()).is_err());
+        assert!(manager.ensure_writable().is_err());
+        assert!(manager.save().is_err());
+        let config = wg_core::config::WorldConfiguration::new("world", &root);
+        assert_eq!(
+            container
+                .create_query()
+                .applicable_regions(
+                    &Location::new("world", 0., 0., 0.),
+                    QueryOption::None,
+                    &config,
+                )
+                .query_state(None, std::slice::from_ref(&*builtin::PVP)),
+            Some(State::Deny),
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+
+        let region = ProtectedRegion::global("__global__").unwrap();
+        region.update_owners(|domain| domain.add_group("owners"));
+        assert!(database.save_all(&[region]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+        std::fs::write(&path, good).unwrap();
+        manager.load(flags.as_ref()).unwrap();
+        manager.ensure_writable().unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

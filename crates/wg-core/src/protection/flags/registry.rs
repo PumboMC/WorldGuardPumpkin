@@ -9,6 +9,9 @@ use super::types::UnknownFlag;
 use super::value::FlagValue;
 use crate::yaml::Value;
 
+/// Parsed flag/value pairs in registry order.
+pub type ParsedFlags = Vec<(Arc<dyn Flag>, FlagValue)>;
+
 /// Raised when a flag name is already taken.
 ///
 /// Mirrors `com.sk89q.worldguard.protection.flags.registry.FlagConflictException`.
@@ -55,6 +58,29 @@ pub trait FlagRegistry: Send + Sync {
         raw: &BTreeMap<String, Value>,
         create_unknown: bool,
     ) -> Vec<(Arc<dyn Flag>, FlagValue)>;
+
+    /// Parse a persistent map without silently discarding malformed flags.
+    /// Unknown plugin flags retain the normal lossless placeholder behavior.
+    fn unmarshal_checked(
+        &self,
+        raw: &BTreeMap<String, Value>,
+        create_unknown: bool,
+    ) -> Result<ParsedFlags, String> {
+        let parsed = self.unmarshal(raw, create_unknown);
+        for (name, value) in raw {
+            let flag = if name.ends_with("-group") {
+                self.get(&name.replace("-group", ""))
+                    .and_then(|parent| parent.region_group_flag())
+                    .or_else(|| self.get(name))
+            } else {
+                self.get(name)
+            };
+            if flag.is_none_or(|flag| flag.unmarshal(Some(value)).is_none()) {
+                return Err(format!("Invalid value for flag '{name}': {value}"));
+            }
+        }
+        Ok(parsed)
+    }
 
     /// How many flags are registered.
     fn size(&self) -> usize;
