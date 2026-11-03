@@ -223,7 +223,7 @@ pub fn parse_matcher(input: &str) -> Result<TargetMatcher, String> {
 /// One blacklist rule.
 ///
 /// Port of `BlacklistEntry`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct BlacklistEntry {
     ignore_groups: Vec<String>,
     ignore_permissions: Vec<String>,
@@ -231,18 +231,6 @@ pub struct BlacklistEntry {
     comment: Option<String>,
     /// Action kinds per event.
     actions: BTreeMap<EventType, Vec<ActionType>>,
-}
-
-impl Default for BlacklistEntry {
-    fn default() -> Self {
-        Self {
-            ignore_groups: Vec::new(),
-            ignore_permissions: Vec::new(),
-            message: None,
-            comment: None,
-            actions: BTreeMap::new(),
-        }
-    }
 }
 
 impl BlacklistEntry {
@@ -848,7 +836,7 @@ mod tests {
             ActionType::from_config_name("NOTIFY"),
             Some(ActionType::Notify)
         );
-        assert!(ActionType::Ban.is_repeat_guarded() == false);
+        assert!(!ActionType::Ban.is_repeat_guarded());
         assert!(ActionType::Tell.is_repeat_guarded());
     }
 

@@ -651,7 +651,7 @@ mod tests {
 
     #[test]
     fn flag_value_ordering_is_total_and_type_safe() {
-        let mut values = vec![
+        let mut values = [
             FlagValue::String("b".into()),
             FlagValue::Int(1),
             FlagValue::Bool(true),

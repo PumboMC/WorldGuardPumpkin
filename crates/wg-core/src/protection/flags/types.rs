@@ -480,10 +480,10 @@ impl Flag for SetFlag {
         };
         let mut parsed: Vec<FlagValue> = Vec::new();
         for item in items {
-            if let Some(v) = self.sub.unmarshal(Some(item)) {
-                if !parsed.contains(&v) {
-                    parsed.push(v);
-                }
+            if let Some(v) = self.sub.unmarshal(Some(item))
+                && !parsed.contains(&v)
+            {
+                parsed.push(v);
             }
         }
         parsed.sort();

@@ -274,11 +274,7 @@ fn plain_is_safe(s: &str) -> bool {
     match chars[0] {
         ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%'
         | '@' | '`' => return false,
-        '-' | '?' | ':' => {
-            if chars.len() == 1 || chars[1] == ' ' {
-                return false;
-            }
-        }
+        '-' | '?' | ':' if chars.len() == 1 || chars[1] == ' ' => return false,
         _ => {}
     }
 

@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// A YAML scalar or collection.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Value {
     /// YAML `null` (SnakeYAML dumps it as an empty scalar).
+    #[default]
     Null,
     Bool(bool),
     Int(i64),
@@ -20,12 +21,6 @@ pub enum Value {
     /// Map keys are ordered so that output is deterministic. SnakeYAML uses
     /// `LinkedHashMap` for the same reason.
     Map(BTreeMap<String, Value>),
-}
-
-impl Default for Value {
-    fn default() -> Self {
-        Value::Null
-    }
 }
 
 impl Value {

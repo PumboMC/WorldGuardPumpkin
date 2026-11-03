@@ -40,21 +40,18 @@ mod tests {
 
     #[test]
     fn exact_lookup_is_case_sensitive() {
-        assert_eq!(find_by_value(NAMES, &["OWNERS"]).map(|s| *s), None);
-        assert_eq!(
-            find_by_value(NAMES, &["MEMBERS"]).map(|s| *s),
-            Some("MEMBERS")
-        );
+        assert_eq!(find_by_value(NAMES, &["OWNERS"]).copied(), None);
+        assert_eq!(find_by_value(NAMES, &["MEMBERS"]).copied(), Some("MEMBERS"));
     }
 
     #[test]
     fn fuzzy_lookup_ignores_case_and_underscores() {
         assert_eq!(
-            find_fuzzy_by_value(NAMES, &["non_members"]).map(|s| *s),
+            find_fuzzy_by_value(NAMES, &["non_members"]).copied(),
             Some("NON_MEMBERS")
         );
         assert_eq!(
-            find_fuzzy_by_value(NAMES, &["NONOWNERS"]).map(|s| *s),
+            find_fuzzy_by_value(NAMES, &["NONOWNERS"]).copied(),
             Some("NON_OWNERS")
         );
     }
@@ -62,7 +59,7 @@ mod tests {
     #[test]
     fn first_candidate_wins() {
         assert_eq!(
-            find_by_value(NAMES, &["ALL", "MEMBERS"]).map(|s| *s),
+            find_by_value(NAMES, &["ALL", "MEMBERS"]).copied(),
             Some("ALL")
         );
     }

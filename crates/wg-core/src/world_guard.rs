@@ -18,7 +18,8 @@ use crate::util::format::replace_color_macros;
 ///
 /// The plugin host owns the logging pipeline, so `wg-core` forwards its
 /// warnings here instead of depending on a logging crate.
-static WARNING_SINK: OnceLock<Box<dyn Fn(&str) + Send + Sync>> = OnceLock::new();
+type WarningSink = Box<dyn Fn(&str) + Send + Sync>;
+static WARNING_SINK: OnceLock<WarningSink> = OnceLock::new();
 
 /// Install the sink that receives `wg-core` warnings.
 pub fn set_warning_sink(sink: Box<dyn Fn(&str) + Send + Sync>) {
@@ -161,8 +162,8 @@ impl WorldGuard {
 }
 
 /// Styled notifications raised by `wg-core`.
-static NOTIFICATION_SINK: OnceLock<Box<dyn Fn(&crate::text::TextComponent) + Send + Sync>> =
-    OnceLock::new();
+type NotificationSink = Box<dyn Fn(&crate::text::TextComponent) + Send + Sync>;
+static NOTIFICATION_SINK: OnceLock<NotificationSink> = OnceLock::new();
 
 /// Install the sink that receives styled notifications.
 pub fn set_notification_sink(sink: Box<dyn Fn(&crate::text::TextComponent) + Send + Sync>) {
@@ -198,14 +199,12 @@ thread_local! {
 
 /// The session of `player`, if one exists, so the shared-state helpers can
 /// reach it without threading a manager through every call site.
-static SESSION_LOOKUP: OnceLock<
-    Box<dyn Fn(&Arc<dyn LocalPlayer>) -> Option<Arc<crate::session::Session>> + Send + Sync>,
-> = OnceLock::new();
+type SessionLookup =
+    Box<dyn Fn(&Arc<dyn LocalPlayer>) -> Option<Arc<crate::session::Session>> + Send + Sync>;
+static SESSION_LOOKUP: OnceLock<SessionLookup> = OnceLock::new();
 
 /// Install the hook the session handlers use to check invincibility.
-pub fn set_session_lookup(
-    hook: Box<dyn Fn(&Arc<dyn LocalPlayer>) -> Option<Arc<crate::session::Session>> + Send + Sync>,
-) {
+pub fn set_session_lookup(hook: SessionLookup) {
     let _ = SESSION_LOOKUP.set(hook);
 }
 
@@ -310,7 +309,7 @@ mod tests {
     #[test]
     fn check_player_rejects_non_players() {
         let wg = WorldGuard::new();
-        let console = crate::local_player::ConsoleActor::new("CONSOLE");
+        let console = crate::local_player::ConsoleActor::named_actor("CONSOLE");
         assert!(wg.check_player(&console).is_err());
     }
 }

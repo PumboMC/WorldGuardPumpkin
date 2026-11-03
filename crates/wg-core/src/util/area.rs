@@ -265,16 +265,12 @@ fn clip_convex(subject: &[(f64, f64)], clip: &[(f64, f64)]) -> Vec<(f64, f64)> {
             let prev_in = is_inside_edge(prev, a, b);
 
             if cur_in {
-                if !prev_in {
-                    if let Some(p) = line_intersection(prev, cur, a, b) {
-                        output.push(p);
-                    }
-                }
-                output.push(cur);
-            } else if prev_in {
-                if let Some(p) = line_intersection(prev, cur, a, b) {
+                if !prev_in && let Some(p) = line_intersection(prev, cur, a, b) {
                     output.push(p);
                 }
+                output.push(cur);
+            } else if prev_in && let Some(p) = line_intersection(prev, cur, a, b) {
+                output.push(p);
             }
         }
     }

@@ -223,7 +223,7 @@ pub struct ConsoleActor {
 }
 
 impl ConsoleActor {
-    pub fn new(name: impl Into<String>) -> Arc<dyn Actor> {
+    pub fn named_actor(name: impl Into<String>) -> Arc<dyn Actor> {
         Arc::new(Self { name: name.into() })
     }
 }
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn console_has_full_permission() {
-        let console = ConsoleActor::new("CONSOLE");
+        let console = ConsoleActor::named_actor("CONSOLE");
         assert!(console.has_permission("worldguard.region.define"));
         assert!(!console.is_player());
         assert!(console.is_admin());

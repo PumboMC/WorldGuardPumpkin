@@ -1051,7 +1051,7 @@ mod tests {
 
         // In `getMembership` a passthrough region *is* skipped, so whether
         // the result is NO_REGIONS or FAIL depends only on what is left.
-        let mut member_region = protected.clone();
+        let member_region = protected.clone();
         member_region.update_members(|d| {
             d.add_player_name("steve");
         });
@@ -1273,10 +1273,10 @@ mod tests {
         let region = cube("region");
         region.set_flag(&BLOCK_BREAK, Some(FlagValue::State(State::Deny)));
         let set = RegionResultSet::new(vec![region], None);
-        assert!(!set.test_state(None, &[BLOCK_BREAK.clone()]));
+        assert!(!set.test_state(None, std::slice::from_ref(&*BLOCK_BREAK)));
         assert!(set.test_state(
             None,
-            &[crate::protection::flags::builtin::ITEM_PICKUP.clone()]
+            std::slice::from_ref(&*crate::protection::flags::builtin::ITEM_PICKUP)
         ));
     }
 

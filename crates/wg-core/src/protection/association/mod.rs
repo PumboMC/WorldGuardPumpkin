@@ -431,7 +431,8 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::OnceLock;
 
-    static NAMES: OnceLock<Mutex<Vec<(String, Vec<String>)>>> = OnceLock::new();
+    type NameTable = Vec<(String, Vec<String>)>;
+    static NAMES: OnceLock<Mutex<NameTable>> = OnceLock::new();
 
     struct TestPlayer {
         name: String,
@@ -595,9 +596,12 @@ mod tests {
         let inside = region("inside", &[], &[]);
         let outside = region("outside", &[], &[]);
         let subject = RegionOverlapAssociation::new(vec![inside.clone()], false);
-        assert_eq!(subject.association(&[inside.clone()]), Association::Owner);
         assert_eq!(
-            subject.association(&[outside.clone()]),
+            subject.association(std::slice::from_ref(&inside)),
+            Association::Owner
+        );
+        assert_eq!(
+            subject.association(std::slice::from_ref(&outside)),
             Association::NonMember
         );
     }
@@ -617,9 +621,15 @@ mod tests {
         low.set_priority(1);
 
         let subject = RegionOverlapAssociation::new(vec![high.clone(), low.clone()], true);
-        assert_eq!(subject.association(&[high.clone()]), Association::Owner);
+        assert_eq!(
+            subject.association(std::slice::from_ref(&high)),
+            Association::Owner
+        );
         // The low-priority region is in the source but is not the maximum.
-        assert_eq!(subject.association(&[low.clone()]), Association::NonMember);
+        assert_eq!(
+            subject.association(std::slice::from_ref(&low)),
+            Association::NonMember
+        );
     }
 
     #[test]
@@ -629,7 +639,10 @@ mod tests {
         child.set_parent(Some(&parent)).unwrap();
 
         let subject = RegionOverlapAssociation::new(vec![parent.clone()], false);
-        assert_eq!(subject.association(&[child.clone()]), Association::Owner);
+        assert_eq!(
+            subject.association(std::slice::from_ref(&child)),
+            Association::Owner
+        );
     }
 
     #[test]
@@ -648,12 +661,15 @@ mod tests {
 
         let subject = RegionOverlapAssociation::new(vec![elsewhere.clone()], false)
             .with_domains(vec!["monster".to_string()]);
-        assert_eq!(subject.association(&[guarded.clone()]), Association::Owner);
+        assert_eq!(
+            subject.association(std::slice::from_ref(&guarded)),
+            Association::Owner
+        );
 
         let other = RegionOverlapAssociation::new(vec![elsewhere.clone()], false)
             .with_domains(vec!["animal".to_string()]);
         assert_eq!(
-            other.association(&[guarded.clone()]),
+            other.association(std::slice::from_ref(&guarded)),
             Association::NonMember
         );
 
@@ -667,7 +683,7 @@ mod tests {
     fn name_based_association_matches_the_player_rules() {
         let owned = region("owned", &["steve"], &[]);
         assert_eq!(
-            association_for_player_name("Steve", &[owned.clone()]),
+            association_for_player_name("Steve", std::slice::from_ref(&owned)),
             Association::Owner
         );
         assert_eq!(

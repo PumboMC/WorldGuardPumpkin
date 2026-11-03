@@ -310,8 +310,7 @@ impl Session {
                 &from,
                 to,
                 to_set,
-                &entered,
-                &exited,
+                (&entered, &exited),
                 handler_move,
             ) && move_type.is_cancellable()
             {
@@ -510,11 +509,7 @@ impl SessionManager {
     }
 
     /// Tick every session, as `BukkitSessionManager#run` does.
-    pub fn tick_all(
-        &self,
-        online: &[Arc<dyn LocalPlayer>],
-        sets: &dyn Fn(&Arc<dyn LocalPlayer>) -> Arc<dyn ApplicableRegionSet + Send + Sync>,
-    ) {
+    pub fn tick_all(&self, online: &[Arc<dyn LocalPlayer>], sets: &RegionSetLookup<'_>) {
         for player in online {
             let session = self.get(player);
             let set = sets(player);
@@ -536,6 +531,11 @@ impl HandlerSnapshot<'_> {
         self.handler.invincibility()
     }
 }
+
+type RegionSetLookup<'a> =
+    dyn Fn(&Arc<dyn LocalPlayer>) -> Arc<dyn ApplicableRegionSet + Send + Sync> + 'a;
+/// Regions entered and exited during a boundary crossing.
+pub type BoundaryChanges<'a> = (&'a [Arc<ProtectedRegion>], &'a [Arc<ProtectedRegion>]);
 
 /// A per-player reaction to region entry, exit and movement.
 ///
@@ -576,8 +576,7 @@ pub trait Handler: Send + Sync + std::fmt::Debug {
         _from: &Location,
         _to: &Location,
         _to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         true
@@ -637,11 +636,13 @@ impl Handler for EntryHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         move_type: MoveType,
     ) -> bool {
-        let allowed = to_set.test_state(Some(&subject(player)), &[builtin::ENTRY.clone()]);
+        let allowed = to_set.test_state(
+            Some(&subject(player)),
+            std::slice::from_ref(&*builtin::ENTRY),
+        );
         if !allowed && move_type.is_cancellable() {
             if let Some(text) = to_set
                 .query_value(Some(&subject(player)), &builtin::ENTRY_DENY_MESSAGE)
@@ -687,7 +688,7 @@ impl ExitHandler {
                 .and_then(|v| v.as_str().map(str::to_string));
             self.exit_via_teleport = set.test_state(
                 Some(&subject(player)),
-                &[builtin::EXIT_VIA_TELEPORT.clone()],
+                std::slice::from_ref(&*builtin::EXIT_VIA_TELEPORT),
             );
         }
     }
@@ -729,7 +730,10 @@ impl Handler for ExitHandler {
     ) {
         let value = set.query_value(Some(&subject(player)), &builtin::EXIT);
         self.last_value = value.clone();
-        let allowed = set.test_state(Some(&subject(player)), &[builtin::EXIT.clone()]);
+        let allowed = set.test_state(
+            Some(&subject(player)),
+            std::slice::from_ref(&*builtin::EXIT),
+        );
         self.update(set, player, allowed);
     }
 
@@ -750,12 +754,14 @@ impl Handler for ExitHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         move_type: MoveType,
     ) -> bool {
         let current = to_set.query_value(Some(&subject(player)), &builtin::EXIT);
-        let allowed = to_set.test_state(Some(&subject(player)), &[builtin::EXIT.clone()]);
+        let allowed = to_set.test_state(
+            Some(&subject(player)),
+            std::slice::from_ref(&*builtin::EXIT),
+        );
 
         // Mirrors `FlagValueChangeHandler#onCrossBoundary`: stay in the same
         // extent and the same region set, so nothing changed.
@@ -835,8 +841,7 @@ impl Handler for InvincibilityHandler {
         _from: &Location,
         to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         self.initialize(player, to, to_set);
@@ -974,8 +979,7 @@ impl Handler for GreetingHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         let messages = collect_values(to_set, player, &builtin::GREET_MESSAGE);
@@ -1035,8 +1039,7 @@ impl Handler for FarewellHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         // The farewell sends the first message that has just gone away.
@@ -1107,8 +1110,7 @@ impl Handler for NotifyEntryHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         let current = to_set
@@ -1162,8 +1164,7 @@ impl Handler for NotifyExitHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         let current = to_set
@@ -1210,8 +1211,7 @@ impl Handler for GameModeHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         self.update(player, to_set);
@@ -1232,10 +1232,10 @@ impl GameModeHandler {
         match value {
             None => {
                 // Leaving the region restores whatever the player had.
-                if let Some(original) = self.original.take() {
-                    if player.game_mode() != original {
-                        player.set_game_mode(original);
-                    }
+                if let Some(original) = self.original.take()
+                    && player.game_mode() != original
+                {
+                    player.set_game_mode(original);
                 }
                 self.applied = None;
             }
@@ -1312,8 +1312,7 @@ impl Handler for TimeLockHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         self.update(player, to_set);
@@ -1390,8 +1389,7 @@ impl Handler for WeatherLockHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _entered: &[Arc<ProtectedRegion>],
-        _exited: &[Arc<ProtectedRegion>],
+        _changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
         self.update(player, to_set);
@@ -1447,15 +1445,14 @@ pub enum VitalsHandler {
     Feed,
 }
 
+type VitalsFlags = (
+    Arc<dyn crate::protection::flags::flag::Flag>,
+    Arc<dyn crate::protection::flags::flag::Flag>,
+    Arc<dyn crate::protection::flags::flag::Flag>,
+    Arc<dyn crate::protection::flags::flag::Flag>,
+);
 impl VitalsHandler {
-    fn flags(
-        &self,
-    ) -> (
-        Arc<dyn crate::protection::flags::flag::Flag>,
-        Arc<dyn crate::protection::flags::flag::Flag>,
-        Arc<dyn crate::protection::flags::flag::Flag>,
-        Arc<dyn crate::protection::flags::flag::Flag>,
-    ) {
+    fn flags(&self) -> VitalsFlags {
         match self {
             VitalsHandler::Heal => (
                 builtin::HEAL_AMOUNT.clone(),
@@ -2104,8 +2101,9 @@ mod tests {
 
     #[test]
     fn invincibility_handler_respects_the_override_permission() {
-        let mut handler = InvincibilityHandler::default();
-        handler.invincibility = Some(State::Deny);
+        let handler = InvincibilityHandler {
+            invincibility: Some(State::Deny),
+        };
 
         let plain = player("Steve");
         assert_eq!(handler.effective(plain.as_ref()), Some(State::Deny));
@@ -2124,10 +2122,12 @@ mod tests {
         let session = Session::new();
         assert!(!session.is_invincible());
 
-        let mut allow = InvincibilityHandler::default();
-        allow.invincibility = Some(State::Allow);
-        let mut deny = InvincibilityHandler::default();
-        deny.invincibility = Some(State::Deny);
+        let allow = InvincibilityHandler {
+            invincibility: Some(State::Allow),
+        };
+        let deny = InvincibilityHandler {
+            invincibility: Some(State::Deny),
+        };
         session.register("invincibility", Box::new(allow));
         assert!(session.is_invincible());
         session.register("invincibility", Box::new(deny));
@@ -2242,8 +2242,7 @@ mod tests {
             &handle.location(),
             &handle.location(),
             &outside,
-            &[],
-            &[],
+            (&[], &[]),
             MoveType::Move,
         );
         assert_eq!(player.game_mode(), GameMode::Survival);
@@ -2293,8 +2292,7 @@ mod tests {
                 &handle.location(),
                 &handle.location(),
                 &inside,
-                &[],
-                &[],
+                (&[], &[]),
                 MoveType::Move,
             );
         }
@@ -2310,8 +2308,7 @@ mod tests {
                 &handle.location(),
                 &handle.location(),
                 &outside,
-                &[],
-                &[],
+                (&[], &[]),
                 MoveType::Move,
             );
         }
@@ -2382,8 +2379,7 @@ mod tests {
             &handle.location(),
             &handle.location(),
             &set,
-            &[],
-            &[],
+            (&[], &[]),
             MoveType::Move,
         );
         assert_eq!(player.messages.read().expect("msgs").len(), 1);
@@ -2394,8 +2390,7 @@ mod tests {
             &handle.location(),
             &handle.location(),
             &set,
-            &[],
-            &[],
+            (&[], &[]),
             MoveType::Move,
         );
         assert_eq!(player.messages.read().expect("msgs").len(), 1);
@@ -2420,8 +2415,7 @@ mod tests {
             &handle.location(),
             &handle.location(),
             &outside,
-            &[],
-            &[],
+            (&[], &[]),
             MoveType::Move,
         );
         assert_eq!(player.messages.read().expect("msgs").len(), 1);
@@ -2446,8 +2440,7 @@ mod tests {
             &handle.location(),
             &handle.location(),
             &set,
-            &[],
-            &[],
+            (&[], &[]),
             MoveType::Move,
         );
         let titles = player.titles.read().expect("titles");
@@ -2478,7 +2471,7 @@ mod tests {
 
     #[test]
     fn a_console_actor_needs_no_player() {
-        let console = crate::local_player::ConsoleActor::new("CONSOLE");
+        let console = crate::local_player::ConsoleActor::named_actor("CONSOLE");
         let _actor: Arc<dyn Actor> = console;
     }
 }

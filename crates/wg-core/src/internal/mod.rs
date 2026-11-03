@@ -514,7 +514,8 @@ mod tests {
 
     #[test]
     fn non_player_senders_have_full_power() {
-        let model = RegionPermissionModel::new(crate::local_player::ConsoleActor::new("CONSOLE"));
+        let model =
+            RegionPermissionModel::new(crate::local_player::ConsoleActor::named_actor("CONSOLE"));
         let region = region("spawn", &[], &[]);
         assert!(model.may_lookup(&region));
         assert!(model.may_delete(&region));
