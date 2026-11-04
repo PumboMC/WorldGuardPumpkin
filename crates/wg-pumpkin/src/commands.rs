@@ -154,16 +154,6 @@ impl CommandHandler for ListRegions {
 /// (`WorldGuardCommands.java:90`), which the host has no annotation for, so the check the
 /// annotation would have made is made at the top of the handler instead.
 ///
-/// Two differences are forced by the files this lives in, and neither is silent:
-///
-/// * The configuration cannot be reloaded from here. `ConfigurationManager::load` takes
-///   `&mut self` and the platform only ever hands it out as `Arc`, so a command has no way
-///   to reach it. `platform.rs` would have to grow a reload entry point. Editing `config.yml`
-///   therefore still needs a server restart.
-/// * What it used to call instead, `WorldGuardPlatform::load`, does nothing but
-///   `broadcast_notification_raw("&eWorldGuard has been reloaded.")`. The host's
-///   `broadcast` does not parse the legacy `&` code, so every player on the server saw a
-///   literal `&e`, and the operator who typed `/wg reload` saw nothing at all.
 struct Reload;
 
 impl CommandHandler for Reload {
@@ -190,7 +180,7 @@ impl CommandHandler for Reload {
         let registry = wg_core::world_guard::installed_flag_registry().ok_or_else(|| {
             CommandError::CommandFailed(crate::player::legacy("WorldGuard is not loaded."))
         })?;
-        if let Err(error) = platform.reload_regions(registry) {
+        if let Err(error) = platform.reload(registry) {
             sender.send_error(crate::player::legacy(&error));
             return Ok(1);
         }
@@ -198,7 +188,7 @@ impl CommandHandler for Reload {
         // Java's `sender.print(...)`: the sender, and nobody else.
         say(
             &sender,
-            "Regions reloaded. Configuration changes require a restart.",
+            "World settings and regions reloaded. Some global settings require a restart.",
         );
         Ok(0)
     }
@@ -313,14 +303,15 @@ fn register_regions(context: &Context) {
             .execute(handler)
     }
 
-    /// The rest of the line, which is how Java's `@ArgList` reaches this host.
-    fn name_list<H: CommandHandler + Send + Sync + 'static>(handler: H) -> CommandNode {
-        CommandNode::argument("names", &ArgumentType::String(StringType::Greedy)).execute(handler)
+    /// Parse Java's member switches and positional arguments in the handler.
+    fn member_args<H: CommandHandler + Send + Sync + 'static>(handler: H) -> CommandNode {
+        CommandNode::argument("arguments", &ArgumentType::String(StringType::Greedy))
+            .execute(handler)
     }
 
     /// An owner list, under the argument name `/rg define` reads it by.
     ///
-    /// Same shape as [`name_list`], because Java's `define` takes its owners with
+    /// A greedy argument because Java's `define` takes its owners with
     /// `@ArgList` too — `RegionAdder#addOwnersFromCommand` reads `args.getSlice(2)`.
     fn owner_list<H: CommandHandler + Send + Sync + 'static>(handler: H) -> CommandNode {
         CommandNode::argument("owners", &ArgumentType::String(StringType::Greedy)).execute(handler)
@@ -484,88 +475,67 @@ fn register_regions(context: &Context) {
     .then(CommandNode::literal("reload").execute(crate::region_ops::Load))
     .then(
         CommandNode::literal("addmember")
-            .then(region_id(crate::members::AddMember).then(name_list(crate::members::AddMember)))
+            .then(member_args(crate::members::AddMember))
             .execute(crate::members::AddMember),
     )
     .then(
         CommandNode::literal("addmem")
-            .then(region_id(crate::members::AddMember).then(name_list(crate::members::AddMember)))
+            .then(member_args(crate::members::AddMember))
             .execute(crate::members::AddMember),
     )
     .then(
         CommandNode::literal("am")
-            .then(region_id(crate::members::AddMember).then(name_list(crate::members::AddMember)))
+            .then(member_args(crate::members::AddMember))
             .execute(crate::members::AddMember),
     )
     .then(
         CommandNode::literal("addowner")
-            .then(region_id(crate::members::AddOwner).then(name_list(crate::members::AddOwner)))
+            .then(member_args(crate::members::AddOwner))
             .execute(crate::members::AddOwner),
     )
     .then(
         CommandNode::literal("ao")
-            .then(region_id(crate::members::AddOwner).then(name_list(crate::members::AddOwner)))
+            .then(member_args(crate::members::AddOwner))
             .execute(crate::members::AddOwner),
     )
     .then(
         CommandNode::literal("removemember")
-            .then(
-                region_id(crate::members::RemoveMember)
-                    .then(name_list(crate::members::RemoveMember)),
-            )
+            .then(member_args(crate::members::RemoveMember))
             .execute(crate::members::RemoveMember),
     )
     .then(
         CommandNode::literal("remmember")
-            .then(
-                region_id(crate::members::RemoveMember)
-                    .then(name_list(crate::members::RemoveMember)),
-            )
+            .then(member_args(crate::members::RemoveMember))
             .execute(crate::members::RemoveMember),
     )
     .then(
         CommandNode::literal("removemem")
-            .then(
-                region_id(crate::members::RemoveMember)
-                    .then(name_list(crate::members::RemoveMember)),
-            )
+            .then(member_args(crate::members::RemoveMember))
             .execute(crate::members::RemoveMember),
     )
     .then(
         CommandNode::literal("remmem")
-            .then(
-                region_id(crate::members::RemoveMember)
-                    .then(name_list(crate::members::RemoveMember)),
-            )
+            .then(member_args(crate::members::RemoveMember))
             .execute(crate::members::RemoveMember),
     )
     .then(
         CommandNode::literal("rm")
-            .then(
-                region_id(crate::members::RemoveMember)
-                    .then(name_list(crate::members::RemoveMember)),
-            )
+            .then(member_args(crate::members::RemoveMember))
             .execute(crate::members::RemoveMember),
     )
     .then(
         CommandNode::literal("removeowner")
-            .then(
-                region_id(crate::members::RemoveOwner).then(name_list(crate::members::RemoveOwner)),
-            )
+            .then(member_args(crate::members::RemoveOwner))
             .execute(crate::members::RemoveOwner),
     )
     .then(
         CommandNode::literal("remowner")
-            .then(
-                region_id(crate::members::RemoveOwner).then(name_list(crate::members::RemoveOwner)),
-            )
+            .then(member_args(crate::members::RemoveOwner))
             .execute(crate::members::RemoveOwner),
     )
     .then(
         CommandNode::literal("ro")
-            .then(
-                region_id(crate::members::RemoveOwner).then(name_list(crate::members::RemoveOwner)),
-            )
+            .then(member_args(crate::members::RemoveOwner))
             .execute(crate::members::RemoveOwner),
     )
     // `/rg select [id]`, aliases `sel` and `s`. Java has `min = 0`, so the bare literal runs

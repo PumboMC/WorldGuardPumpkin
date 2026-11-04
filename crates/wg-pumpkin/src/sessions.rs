@@ -4,13 +4,11 @@ use std::sync::{Arc, OnceLock};
 
 use pumpkin_plugin_api::events::player::{
     player_change_world::PlayerChangeWorldEvent, player_leave::PlayerLeaveEvent,
-    player_move::PlayerMoveEvent, player_respawn::PlayerRespawnEvent,
-    player_teleport::PlayerTeleportEvent,
+    player_move::PlayerMoveEvent, player_teleport::PlayerTeleportEvent,
 };
 use pumpkin_plugin_api::events::{EventHandler, EventPriority};
 use pumpkin_plugin_api::events_wit::{
-    PlayerChangeWorldEventData, PlayerLeaveEventData, PlayerMoveEventData, PlayerRespawnEventData,
-    PlayerTeleportEventData,
+    PlayerChangeWorldEventData, PlayerLeaveEventData, PlayerMoveEventData, PlayerTeleportEventData,
 };
 use pumpkin_plugin_api::scheduler::SchedulerExt;
 use pumpkin_plugin_api::{Context, Server};
@@ -42,11 +40,6 @@ pub fn register(context: &Context) -> pumpkin_plugin_api::Result<()> {
     context.register_event_handler::<PlayerChangeWorldEvent, _>(
         OnChangeWorld,
         EventPriority::High,
-        true,
-    )?;
-    context.register_event_handler::<PlayerRespawnEvent, _>(
-        OnRespawn,
-        EventPriority::Normal,
         true,
     )?;
     let _ = TASK.set(context.schedule_repeating_task(1, RUN_DELAY_TICKS, tick));
@@ -109,7 +102,7 @@ fn test_move(
         platform.check_bypass(player.as_ref(), world)
     });
     session
-        .test_move_to_with_bypass(
+        .validate_move_with_bypass(
             &player,
             &destination,
             guard.regions(&destination).as_ref(),
@@ -177,22 +170,6 @@ impl EventHandler<PlayerChangeWorldEvent> for OnChangeWorld {
             );
             event.cancelled = !test_move(&event.player, destination, MoveType::Teleport);
         }
-        event
-    }
-}
-
-struct OnRespawn;
-
-impl EventHandler<PlayerRespawnEvent> for OnRespawn {
-    fn handle(&self, _server: Server, event: PlayerRespawnEventData) -> PlayerRespawnEventData {
-        let (x, y, z) = event.position;
-        let destination = Location::new(
-            crate::player::world_resource_name(&event.respawned_world),
-            x,
-            y,
-            z,
-        );
-        test_move(&event.player, destination, MoveType::Respawn);
         event
     }
 }

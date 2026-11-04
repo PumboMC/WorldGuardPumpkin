@@ -118,15 +118,20 @@ impl FlagHelper<'_> {
         } else {
             Color::Gold
         };
-        let mut name = TextComponent::colored(flag.name(), color);
-        if let Some(limitation) = crate::capabilities::limitation(flag.name()) {
-            name = name.hover_text(format!("§eHost/API limitation:\n§r{limitation}"));
+        let coverage = crate::capabilities::coverage(flag.name());
+        let label = match &coverage {
+            Some(coverage) => format!("{} [{}]", flag.name(), coverage.label()),
+            None => flag.name().to_string(),
+        };
+        let mut name = TextComponent::colored(&label, color);
+        if let Some(coverage) = coverage {
+            name = name.hover_text(format!("§eCoverage limitation:\n§r{}", coverage.message()));
         }
         let mut line = TextComponent::empty().append(name);
         let mut length = if self.mono_space {
-            flag.name().len()
+            label.len()
         } else {
-            flag.name().chars().map(font_width).sum()
+            label.chars().map(font_width).sum()
         };
         for (show, hint) in [
             (
@@ -524,6 +529,22 @@ mod tests {
                 .iter()
                 .find_map(|child| find(child, content))
         }
+    }
+
+    #[test]
+    fn limited_flags_are_labeled_without_hiding_their_saved_values() {
+        let region = ProtectedRegion::global("spawn").unwrap();
+        let registry = registry();
+        let renderer = helper(&region, &registry);
+        region.set_flag(&builtin::WATER_FLOW, Some(FlagValue::State(State::Deny)));
+        let water = renderer.line(builtin::WATER_FLOW.as_ref(), false, 3);
+        assert!(plain(&water).contains("water-flow [not enforced]"));
+        assert_eq!(find(&water, "Deny").unwrap().colour(), Some(Color::White));
+        let fire = renderer.line(builtin::FIRE_SPREAD.as_ref(), false, 3);
+        assert!(plain(&fire).contains("fire-spread [partial]"));
+        let build = renderer.line(builtin::BUILD.as_ref(), false, 1);
+        assert!(!plain(&build).contains("[partial]"));
+        assert!(!plain(&build).contains("[not enforced]"));
     }
 
     #[test]

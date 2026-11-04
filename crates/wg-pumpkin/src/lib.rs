@@ -24,10 +24,8 @@
 //! * **`EventPriority` is recorded but not used for ordering.** Handlers run in
 //!   registration order, so this port registers its listeners in the order the
 //!   Java listeners are declared rather than relying on priorities.
-//! * Several events declared in Pumpkin's WIT are never fired by `pumpkin-core`
-//!   (`sign-change`, `block-physics`, `block-grow`, the `hanging-*` family and
-//!   others). Listeners are still registered for them: they are correct, and
-//!   they start working if the host ever fires them.
+//! * Declared events do not guarantee live coverage. Several are never fired,
+//!   and some lack enough world or cause information for independent flags.
 //! * Only the `data/` WASI preopen is reachable, which is the plugin's config
 //!   directory.
 

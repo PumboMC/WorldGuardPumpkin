@@ -168,13 +168,6 @@ impl Target {
     }
 }
 
-/// A parsed `blacklist.txt` entry.
-#[derive(Clone, Debug)]
-struct MatcherEntry {
-    matcher: TargetMatcher,
-    event: EventType,
-}
-
 /// A block or item selector.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TargetMatcher {
@@ -194,7 +187,10 @@ impl TargetMatcher {
             (TargetMatcher::Block(id), Target::Block { type_id })
             | (TargetMatcher::Item(id), Target::Item { type_id })
             | (TargetMatcher::ItemBlock(id), Target::Block { type_id })
-            | (TargetMatcher::ItemBlock(id), Target::Item { type_id }) => *id == type_id.as_str(),
+            | (TargetMatcher::ItemBlock(id), Target::Item { type_id }) => {
+                let canonical = |s: &str| s.strip_prefix("minecraft:").unwrap_or(s).to_owned();
+                canonical(id) == canonical(type_id)
+            }
             _ => false,
         }
     }
@@ -406,7 +402,7 @@ impl TrackedEvent {
 #[derive(Debug, Default)]
 pub struct Blacklist {
     use_as_whitelist: bool,
-    entries: RwLock<Vec<(MatcherEntry, BlacklistEntry)>>,
+    entries: RwLock<Vec<(TargetMatcher, BlacklistEntry)>>,
     repeating: RwLock<BTreeMap<String, TrackedEvent>>,
     last_event: RwLock<Option<BlacklistEvent>>,
 }
@@ -453,22 +449,13 @@ impl Blacklist {
 
     /// Files a finished `[heading]` and its options into the rule table.
     ///
-    /// One row per (matcher, event) pair, because a heading's options name actions
-    /// per event and the lookup is by both. Kept as its own method so `load` cannot
-    /// store a heading at one point in the file and miss another.
+    /// Store one entry per selector. Matching is by target, even if the entry
+    /// has no actions for the event being checked.
     fn store_heading(&self, heading: (Vec<TargetMatcher>, BlacklistEntry)) {
         let (matchers, entry) = heading;
         let mut entries = self.entries.write().expect("blacklist");
         for matcher in matchers {
-            for event in EventType::values() {
-                entries.push((
-                    MatcherEntry {
-                        matcher: matcher.clone(),
-                        event,
-                    },
-                    entry.clone(),
-                ));
-            }
+            entries.push((matcher, entry.clone()));
         }
     }
 
@@ -560,7 +547,15 @@ impl Blacklist {
                     Some(event) => {
                         for name in value.split(',') {
                             match ActionType::from_config_name(name.trim()) {
-                                Some(action) => entry.add_action(event, action),
+                                Some(action) => {
+                                    if !matches!(action, ActionType::Allow | ActionType::Deny) {
+                                        crate::world_guard::log_warning(&format!(
+                                            "Blacklist action '{}' is not implemented and will have no effect",
+                                            action.config_name()
+                                        ));
+                                    }
+                                    entry.add_action(event, action);
+                                }
                                 None => crate::world_guard::log_warning(&format!(
                                     "Unknown blacklist action: {}",
                                     name.trim()
@@ -591,54 +586,59 @@ impl Blacklist {
     /// Whether the action is allowed.
     ///
     /// Port of `BlacklistEntry#check` combined with `Blacklist#check`: the
-    /// default is allow for a blacklist and deny for a whitelist, then each
-    /// matching action adjusts it.
+    /// Unmatched targets are allowed; each matching entry independently starts
+    /// at allow for a blacklist or deny for a whitelist. All entries must allow.
     pub fn check(&self, event: &BlacklistEvent, force_repeat: bool, silent: bool) -> bool {
+        self.check_for_player(event, None, force_repeat, silent)
+    }
+
+    /// Check with the actual actor so configured group and permission exemptions apply.
+    pub fn check_for_player(
+        &self,
+        event: &BlacklistEvent,
+        player: Option<&dyn LocalPlayer>,
+        force_repeat: bool,
+        silent: bool,
+    ) -> bool {
         let entries = self.entries.read().expect("blacklist");
-        let matching: Vec<&BlacklistEntry> = entries
+        let mut result = true;
+        for (_, entry) in entries
             .iter()
-            .filter(|(candidate, _)| candidate.event == event.event_type())
-            .filter(|(candidate, _)| candidate.matcher.test(event.target()))
-            .map(|(_, entry)| entry)
-            .collect();
-
-        if matching.is_empty() {
-            return !self.use_as_whitelist;
-        }
-
-        // Repeat detection is shared across entries, as in Java.
-        let repeating = {
-            let mut tracked = self.repeating.write().expect("blacklist");
-            let key = event.cause_name();
-            let entry = tracked.entry(key).or_default();
-            if entry.matches(event) {
-                true
-            } else {
-                entry.set_last_event(event);
-                entry.reset_timer();
-                false
-            }
-        };
-
-        let mut result = !self.use_as_whitelist;
-
-        for entry in matching {
-            if entry.should_ignore(None) {
+            .filter(|(matcher, _)| matcher.test(event.target()))
+        {
+            if entry.should_ignore(player) {
                 continue;
             }
+            // Java checks the shared repeat cache independently for each entry.
+            let repeating = {
+                let mut tracked = self.repeating.write().expect("blacklist");
+                let tracked = tracked.entry(event.cause_name()).or_default();
+                if tracked.matches(event) {
+                    true
+                } else {
+                    tracked.set_last_event(event);
+                    tracked.reset_timer();
+                    false
+                }
+            };
+            let mut entry_result = !self.use_as_whitelist;
             for action in entry.actions(event.event_type()) {
                 let outcome = Self::apply(*action, event, silent, repeating, force_repeat);
                 match outcome {
                     ActionResult::Inherit => continue,
-                    ActionResult::Allow => result = true,
-                    ActionResult::Deny => result = false,
-                    ActionResult::AllowOverride => return true,
+                    ActionResult::Allow => entry_result = true,
+                    ActionResult::Deny => entry_result = false,
+                    ActionResult::AllowOverride => {
+                        entry_result = true;
+                        break;
+                    }
                     ActionResult::DenyOverride => {
-                        *self.last_event.write().expect("blacklist") = Some(event.clone());
-                        return false;
+                        entry_result = false;
+                        break;
                     }
                 }
             }
+            result &= entry_result;
         }
 
         if !result {
@@ -678,8 +678,7 @@ impl Blacklist {
                 if silent || (other.is_repeat_guarded() && repeating && !force_repeat) {
                     ActionResult::Inherit
                 } else {
-                    // The messaging actions have already fired by the time a
-                    // decision is returned; the caller reads `last_event`.
+                    // Unsupported side effects are reported when the file is loaded.
                     ActionResult::Inherit
                 }
             }
@@ -691,8 +690,7 @@ impl Blacklist {
         let entries = self.entries.read().expect("blacklist");
         entries
             .iter()
-            .filter(|(candidate, _)| candidate.event == event.event_type())
-            .filter(|(candidate, _)| candidate.matcher.test(event.target()))
+            .filter(|(candidate, _)| candidate.test(event.target()))
             .find_map(|(_, entry)| entry.message().map(str::to_string))
     }
 
@@ -701,8 +699,7 @@ impl Blacklist {
         let entries = self.entries.read().expect("blacklist");
         entries
             .iter()
-            .filter(|(candidate, _)| candidate.event == event.event_type())
-            .filter(|(candidate, _)| candidate.matcher.test(event.target()))
+            .filter(|(candidate, _)| candidate.test(event.target()))
             .find_map(|(_, entry)| entry.comment().map(str::to_string))
     }
 }
@@ -858,13 +855,81 @@ mod tests {
     }
 
     #[test]
-    fn whitelist_inverts_the_default() {
-        let path = write("whitelist", "[stone]\non-break=deny\n");
+    fn whitelist_only_inverts_each_matching_entry() {
         let mut blacklist = Blacklist::new(true);
+        assert!(blacklist.check(&break_event("stone"), false, false));
+        let path = write(
+            "whitelist",
+            "[stone]\non-place=allow\n[dirt]\non-break=allow\n",
+        );
         blacklist.load(&path).unwrap();
+        assert!(blacklist.check(&break_event("sand"), false, false));
+        // The target matches even though the entry has no on-break action.
+        assert!(!blacklist.check(&break_event("stone"), false, false));
+        assert!(blacklist.check(&break_event("dirt"), false, false));
+        assert_eq!(blacklist.item_count(), 2);
+    }
 
-        // Anything not listed is denied; listed blocks are denied by the rule.
-        assert!(!blacklist.check(&break_event("dirt"), false, false));
+    #[test]
+    fn matching_entries_are_independent_and_all_must_allow() {
+        for (name, rules) in [
+            (
+                "deny-allow",
+                "[stone]\non-break=deny\n[stone]\non-break=allow\n",
+            ),
+            (
+                "allow-deny",
+                "[stone]\non-break=allow\n[stone]\non-break=deny\n",
+            ),
+        ] {
+            let mut blacklist = Blacklist::new(false);
+            blacklist.load(&write(name, rules)).unwrap();
+            assert!(!blacklist.check(&break_event("stone"), false, false));
+            assert!(!blacklist.check(&break_event("stone"), false, true));
+        }
+        // Actions within one entry still execute in order.
+        let mut blacklist = Blacklist::new(false);
+        blacklist
+            .load(&write("same-entry", "[stone]\non-break=deny,allow\n"))
+            .unwrap();
+        assert!(blacklist.check(&break_event("stone"), false, false));
+        assert!(!blacklist.check(&break_event("stone"), false, true));
+    }
+
+    #[test]
+    fn whitelist_exemptions_are_per_entry() {
+        let player = TestPlayer {
+            name: "Staff".into(),
+            groups: vec!["staff".into()],
+            permissions: vec!["test.exempt".into()],
+        };
+        let mut blacklist = Blacklist::new(true);
+        blacklist
+            .load(&write(
+                "whitelist-exempt",
+                "[stone]\non-break=deny\nignore-perms=test.exempt\n",
+            ))
+            .unwrap();
+        assert!(blacklist.check_for_player(&break_event("stone"), Some(&player), false, false));
+        assert!(!blacklist.check_for_player(&break_event("stone"), None, false, false));
+        for (name, rules) in [
+            (
+                "exempt-first",
+                "[stone]\non-break=deny\nignore-groups=staff\n[stone]\non-break=deny\n",
+            ),
+            (
+                "exempt-last",
+                "[stone]\non-break=deny\n[stone]\non-break=deny\nignore-groups=staff\n",
+            ),
+        ] {
+            blacklist.load(&write(name, rules)).unwrap();
+            assert!(!blacklist.check_for_player(
+                &break_event("stone"),
+                Some(&player),
+                false,
+                false
+            ));
+        }
     }
 
     #[test]
@@ -962,6 +1027,25 @@ mod tests {
         let entry = blacklist.entries.read().unwrap()[0].1.clone();
         assert!(entry.should_ignore(Some(&staff)));
         assert!(!entry.should_ignore(None));
+        assert!(blacklist.check_for_player(
+            &break_event("minecraft:stone"),
+            Some(&staff),
+            false,
+            false
+        ));
+        assert!(!blacklist.check_for_player(&break_event("minecraft:stone"), None, false, false));
+        let permitted = TestPlayer {
+            name: "Permitted".into(),
+            groups: vec![],
+            permissions: vec!["test.exempt".into()],
+        };
+        let path = write(
+            "ignore-permission",
+            "[minecraft:stone]\non-break=deny\nignore-perms=test.exempt\n",
+        );
+        blacklist.load(&path).unwrap();
+        assert!(blacklist.check_for_player(&break_event("stone"), Some(&permitted), false, false));
+        assert!(!blacklist.check_for_player(&break_event("stone"), None, false, false));
     }
 
     #[test]

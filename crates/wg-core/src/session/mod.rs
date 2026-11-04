@@ -322,6 +322,39 @@ impl Session {
         *self.last_regions.write().expect("session") = destination;
         None
     }
+
+    /// Check a proposed move without committing region-boundary effects.
+    /// Call `test_move_to` with the host's observed position after acceptance.
+    pub fn validate_move_with_bypass(
+        &self,
+        player: &Arc<dyn LocalPlayer>,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        move_type: MoveType,
+        forced: bool,
+        bypass: bool,
+    ) -> Option<Location> {
+        let from = self.last_valid();
+        if !forced && !self.need_refresh.load(Ordering::Acquire) && !is_different_block(&from, to) {
+            return None;
+        }
+        let mut handlers = self.handlers.write().expect("handlers");
+        for (_, handler) in handlers.iter_mut() {
+            if !handler.test_move_to(player, &from, to, to_set, move_type)
+                && move_type.is_cancellable()
+            {
+                return Some(from);
+            }
+        }
+        if !bypass && move_type.is_cancellable() {
+            for (_, handler) in handlers.iter_mut() {
+                if !handler.validate_boundary(player, &from, to, to_set, move_type) {
+                    return Some(from);
+                }
+            }
+        }
+        None
+    }
 }
 
 impl Default for Session {
@@ -569,6 +602,18 @@ pub trait Handler: Send + Sync + std::fmt::Debug {
         true
     }
 
+    /// Check a boundary without applying its effects or advancing handler state.
+    fn validate_boundary(
+        &mut self,
+        _player: &Arc<dyn LocalPlayer>,
+        _from: &Location,
+        _to: &Location,
+        _to_set: &dyn ApplicableRegionSet,
+        _move_type: MoveType,
+    ) -> bool {
+        true
+    }
+
     /// Called once the destination region set is known.
     fn on_cross_boundary(
         &mut self,
@@ -614,6 +659,17 @@ pub struct EntryHandler {
 }
 
 impl Handler for EntryHandler {
+    fn validate_boundary(
+        &mut self,
+        player: &Arc<dyn LocalPlayer>,
+        from: &Location,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        move_type: MoveType,
+    ) -> bool {
+        self.on_cross_boundary(player, from, to, to_set, (&[], &[]), move_type)
+    }
+
     fn initialize(
         &mut self,
         _player: &Arc<dyn LocalPlayer>,
@@ -665,7 +721,7 @@ impl Handler for EntryHandler {
 }
 
 /// `exit` — whether the player may leave the region.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct ExitHandler {
     stored_message: Option<String>,
     exit_via_teleport: bool,
@@ -722,6 +778,20 @@ impl ExitHandler {
 }
 
 impl Handler for ExitHandler {
+    fn validate_boundary(
+        &mut self,
+        player: &Arc<dyn LocalPlayer>,
+        from: &Location,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        move_type: MoveType,
+    ) -> bool {
+        let mut proposed = self.clone();
+        let allowed = proposed.on_cross_boundary(player, from, to, to_set, (&[], &[]), move_type);
+        self.last_message = proposed.last_message;
+        allowed
+    }
+
     fn initialize(
         &mut self,
         player: &Arc<dyn LocalPlayer>,
@@ -1933,6 +2003,69 @@ mod tests {
             None
         );
         assert_eq!(session.last_valid(), destination);
+    }
+
+    #[test]
+    fn proposed_boundary_effects_wait_for_observed_position() {
+        let region = cube("region");
+        region.set_flag(
+            &builtin::GREET_MESSAGE,
+            Some(FlagValue::String("hello".into())),
+        );
+        region.set_flag(&builtin::EXIT, Some(FlagValue::State(State::Deny)));
+        let inside = crate::protection::RegionResultSet::new(vec![region], None);
+        let outside = crate::protection::RegionResultSet::new(vec![], None);
+        let player = player("Alex");
+        let handle = handle(&player);
+        let session = Session::new();
+        session.initialize(&handle, &outside);
+        let from = session.last_valid();
+        let destination = Location::new("world", 5.0, 5.0, 5.0);
+
+        assert!(
+            session
+                .validate_move_with_bypass(
+                    &handle,
+                    &destination,
+                    &inside,
+                    MoveType::Move,
+                    false,
+                    false
+                )
+                .is_none()
+        );
+        assert_eq!(session.last_valid(), from);
+        assert!(player.messages.read().unwrap().is_empty());
+        // Cancellation or redirection leaves the session at the actual origin.
+        session.test_move_to(
+            &handle,
+            &from,
+            &outside,
+            MoveType::OtherNonCancellable,
+            false,
+        );
+        assert!(player.messages.read().unwrap().is_empty());
+
+        session.test_move_to(
+            &handle,
+            &destination,
+            &inside,
+            MoveType::OtherNonCancellable,
+            false,
+        );
+        assert_eq!(session.last_valid(), destination);
+        assert_eq!(player.messages.read().unwrap().as_slice(), &["hello"]);
+        assert!(
+            session
+                .validate_move_with_bypass(&handle, &from, &outside, MoveType::Move, false, false)
+                .is_some()
+        );
+        assert_eq!(session.last_valid(), destination);
+        assert!(
+            session
+                .validate_move_with_bypass(&handle, &from, &outside, MoveType::Move, false, true)
+                .is_none()
+        );
     }
 
     #[test]
