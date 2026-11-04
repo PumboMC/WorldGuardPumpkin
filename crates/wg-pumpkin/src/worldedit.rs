@@ -118,7 +118,7 @@ pub fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 /// WorldEdit's plugin name, which is also the IPC recipient.
-pub const WORLDEDIT: &str = "WorldEditPumpkin";
+pub const WORLDEDIT: &str = "WorldEdit";
 
 /// The protocol version this build speaks. Must match WorldEdit's
 /// `wgipc::PROTOCOL_VERSION`.
@@ -333,8 +333,18 @@ pub fn set_player_selection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pumpkin_plugin_api::Plugin;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn dependency_and_ipc_target_use_the_renamed_plugin() {
+        assert_eq!(WORLDEDIT, "WorldEdit");
+        assert_eq!(
+            crate::WorldGuardPumpkin::new().metadata().dependencies,
+            [WORLDEDIT]
+        );
+    }
 
     #[test]
     fn edit_authorization_rejects_truncated_invalid_and_trailing_payloads() {

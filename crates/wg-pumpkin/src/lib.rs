@@ -120,7 +120,7 @@ impl Plugin for WorldGuardPumpkin {
             // dependency is load-order only -- it does not grant API access --
             // so it guarantees WorldEdit is loaded before this plugin is, which
             // is what the IPC round trip needs.
-            dependencies: vec!["WorldEditPumpkin".to_string()],
+            dependencies: vec![worldedit::WORLDEDIT.to_string()],
             permissions: vec![
                 // The `data/` preopen is the plugin's only filesystem, and it
                 // holds config, `regions.yml` and the blacklists.
