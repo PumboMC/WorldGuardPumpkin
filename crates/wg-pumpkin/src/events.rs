@@ -35,24 +35,25 @@
 use std::sync::Arc;
 
 use pumpkin_plugin_api::events::block::{
-    block_break::BlockBreakEvent, block_explode::BlockExplodeEvent,
-    block_from_to::BlockFromToEvent, block_place::BlockPlaceEvent, sign_change::SignChangeEvent,
+    block_break::BlockBreakEvent, block_burn::BlockBurnEvent, block_place::BlockPlaceEvent,
+    sign_change::SignChangeEvent,
 };
 use pumpkin_plugin_api::events::entity::{
     creature_spawn::CreatureSpawnEvent, entity_damage_by_entity::EntityDamageByEntityEvent,
-    entity_explode::EntityExplodeEvent, entity_spawn::EntitySpawnEvent,
+    entity_spawn::EntitySpawnEvent,
 };
 use pumpkin_plugin_api::events::player::{
     player_chat::PlayerChatEvent, player_command_send::PlayerCommandSendEvent,
-    player_interact::PlayerInteractEvent,
+    player_drop_item::PlayerDropItemEvent, player_interact::PlayerInteractEvent,
 };
 use pumpkin_plugin_api::events::{EventHandler, EventPriority};
 use pumpkin_plugin_api::events_wit::{
-    BlockBreakEventData, BlockExplodeEventData, BlockPlaceEventData, CreatureSpawnEventData,
-    EntityExplodeEventData, EntitySpawnEventData, PlayerChatEventData, PlayerCommandSendEventData,
+    BlockBreakEventData, BlockPlaceEventData, CreatureSpawnEventData, EntitySpawnEventData,
+    PlayerChatEventData, PlayerCommandSendEventData, PlayerDropItemEventData,
     PlayerInteractEventData, SignChangeEventData,
 };
 use pumpkin_plugin_api::{Context, Server};
+use wg_core::blacklist::{BlacklistEvent, EventType as BlacklistEventType, Target};
 use wg_core::config::ConfigurationManager;
 use wg_core::local_player::{Actor, LocalPlayer};
 use wg_core::platform::WorldGuardPlatform;
@@ -70,17 +71,6 @@ use crate::player::{PumpkinActor, PumpkinPlayer};
 /// A `Location` for an integer block position in `world`.
 pub(crate) fn block_location(world: &str, x: i32, y: i32, z: i32) -> Location {
     Location::new(world, x as f64, y as f64, z as f64)
-}
-
-/// The flags an entity explosion is judged against.
-///
-/// The host omits the explosion source. Checking both is conservative and can
-/// block an unrelated explosion; it cannot classify the actual cause.
-fn explosion_flags() -> Vec<Arc<dyn Flag>> {
-    vec![
-        builtin::CREEPER_EXPLOSION.clone(),
-        builtin::OTHER_EXPLOSION.clone(),
-    ]
 }
 
 /// Read a set flag's entries as command strings.
@@ -170,6 +160,37 @@ impl Guard {
         }
         self.deny(player, location);
         false
+    }
+
+    fn check_flags(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        flags: &[Arc<dyn Flag>],
+    ) -> bool {
+        if self.has_bypass(player, &location.extent)
+            || self
+                .query
+                .test_build(location, player, flags, &self.config.get(&location.extent))
+        {
+            return true;
+        }
+        self.deny(player, location);
+        false
+    }
+
+    fn blacklist_allows(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        kind: BlacklistEventType,
+        target: Target,
+    ) -> bool {
+        let event = BlacklistEvent::new(kind, target, location.to_block_point(), Some(player));
+        self.config
+            .get(&location.extent)
+            .blacklist
+            .check_for_player(&event, Some(player), false, false)
     }
 
     /// Whether `flag` is explicitly **denied** at `location`, for `player`.
@@ -262,7 +283,16 @@ impl EventHandler<BlockBreakEvent> for OnBlockBreak {
             event.block_pos.y,
             event.block_pos.z,
         );
-        if !guard.check(&location, &player, &builtin::BLOCK_BREAK) {
+        if !event.cancelled
+            && (!guard.blacklist_allows(
+                &location,
+                &player,
+                BlacklistEventType::Break,
+                Target::Block {
+                    type_id: event.block.clone(),
+                },
+            ) || !guard.check(&location, &player, &builtin::BLOCK_BREAK))
+        {
             event.cancelled = true;
         }
         event.player = Some(player.into_handle());
@@ -288,7 +318,16 @@ impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
         } = event;
         let player = guard.player(handle);
         let location = block_location(&player.world_name(), block_pos.x, block_pos.y, block_pos.z);
-        let cancelled = cancelled || !guard.check(&location, &player, &builtin::BLOCK_PLACE);
+        let cancelled = cancelled
+            || !guard.blacklist_allows(
+                &location,
+                &player,
+                BlacklistEventType::Place,
+                Target::Block {
+                    type_id: block_placed.clone(),
+                },
+            )
+            || !guard.check(&location, &player, &builtin::BLOCK_PLACE);
         BlockPlaceEventData {
             player: player.into_handle(),
             block_placed,
@@ -314,6 +353,30 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
             block,
             cancelled,
         } = event;
+        // Java handles spectators separately before the sneak/held-item branch.
+        let skip_region_use = if !cancelled
+            && matches!(
+                action,
+                pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock
+            )
+            && !matches!(
+                handle.get_gamemode(),
+                pumpkin_plugin_api::common::GameMode::Spectator
+            )
+            && handle.as_entity().is_sneaking()
+        {
+            skip_block_use_for_held_item(
+                true,
+                handle
+                    .get_item_in_hand(pumpkin_plugin_api::common::Hand::Right)
+                    .is_some(),
+                handle
+                    .get_item_in_hand(pumpkin_plugin_api::common::Hand::Left)
+                    .is_some(),
+            )
+        } else {
+            false
+        };
         let player = guard.player(handle);
         // Java uses the block that was clicked when the client sent one, and
         // falls back to the player's own position otherwise (air clicks).
@@ -321,9 +384,23 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
             Some(pos) => block_location(&player.world_name(), pos.x, pos.y, pos.z),
             None => player.location(),
         };
-        let flag = interaction_flag(&action, &block);
-        let cancelled =
-            cancelled || flag.is_some_and(|flag| !guard.check(&location, &player, flag));
+        let cancelled = cancelled
+            || !interaction_allowed(
+                &action,
+                &block,
+                skip_region_use,
+                || {
+                    guard.blacklist_allows(
+                        &location,
+                        &player,
+                        BlacklistEventType::Interact,
+                        Target::Block {
+                            type_id: block.clone(),
+                        },
+                    )
+                },
+                |flags| guard.check_flags(&location, &player, flags),
+            );
         PlayerInteractEventData {
             player: player.into_handle(),
             action,
@@ -334,10 +411,32 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
     }
 }
 
-fn interaction_flag(
+/// Blacklist checks apply to every right-clicked block, independently of the
+/// smaller set of blocks whose region-use semantics we can classify.
+fn interaction_allowed(
     action: &pumpkin_plugin_api::events_wit::InteractAction,
     block: &str,
-) -> Option<&'static Arc<dyn Flag>> {
+    skip_region_use: bool,
+    blacklist_check: impl FnOnce() -> bool,
+    region_check: impl FnOnce(&[Arc<dyn Flag>]) -> bool,
+) -> bool {
+    use pumpkin_plugin_api::events_wit::InteractAction;
+    if !matches!(action, InteractAction::RightClickBlock) {
+        return true;
+    }
+    blacklist_check()
+        && (skip_region_use
+            || interaction_flags(action, block).is_none_or(|flags| region_check(&flags)))
+}
+
+fn skip_block_use_for_held_item(sneaking: bool, main_hand: bool, off_hand: bool) -> bool {
+    sneaking && (main_hand || off_hand)
+}
+
+fn interaction_flags(
+    action: &pumpkin_plugin_api::events_wit::InteractAction,
+    block: &str,
+) -> Option<Vec<Arc<dyn Flag>>> {
     use pumpkin_plugin_api::events_wit::InteractAction;
     if !matches!(action, InteractAction::RightClickBlock) {
         return None;
@@ -358,7 +457,16 @@ fn interaction_flag(
             | "brewing_stand"
     ) || name.ends_with("shulker_box")
     {
-        Some(&builtin::CHEST_ACCESS)
+        Some(vec![builtin::CHEST_ACCESS.clone()])
+    } else if matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil") {
+        Some(vec![builtin::USE_ANVIL.clone()])
+    } else if name == "respawn_anchor" {
+        Some(vec![
+            builtin::INTERACT.clone(),
+            builtin::RESPAWN_ANCHORS.clone(),
+        ])
+    } else if name == "tnt" {
+        Some(vec![builtin::INTERACT.clone(), builtin::TNT.clone()])
     } else if matches!(
         name,
         "lever" | "stone_button" | "polished_blackstone_button" | "note_block" | "bell"
@@ -367,9 +475,41 @@ fn interaction_flag(
         || name.ends_with("_trapdoor")
         || name.ends_with("_fence_gate")
     {
-        Some(&builtin::USE)
+        Some(vec![builtin::INTERACT.clone(), builtin::USE.clone()])
     } else {
         None
+    }
+}
+
+struct OnPlayerDropItem;
+
+impl EventHandler<PlayerDropItemEvent> for OnPlayerDropItem {
+    fn handle(&self, _server: Server, event: PlayerDropItemEventData) -> PlayerDropItemEventData {
+        let guard = Guard::new(&crate::platform());
+        let PlayerDropItemEventData {
+            player: handle,
+            item_name,
+            count,
+            cancelled,
+        } = event;
+        let player = guard.player(handle);
+        let location = player.location();
+        let cancelled = cancelled
+            || !guard.blacklist_allows(
+                &location,
+                &player,
+                BlacklistEventType::Drop,
+                Target::Item {
+                    type_id: item_name.clone(),
+                },
+            )
+            || !guard.check(&location, &player, &builtin::ITEM_DROP);
+        PlayerDropItemEventData {
+            player: player.into_handle(),
+            item_name,
+            count,
+            cancelled,
+        }
     }
 }
 
@@ -464,58 +604,6 @@ impl EventHandler<PlayerCommandSendEvent> for OnPlayerCommandSend {
     }
 }
 
-/// Port of `RegionEventsListener#onEntityExplode`.
-struct OnEntityExplode;
-
-impl EventHandler<EntityExplodeEvent> for OnEntityExplode {
-    fn handle(&self, _server: Server, mut event: EntityExplodeEventData) -> EntityExplodeEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        // An explosion is judged with no actor: it is governed by the explosion
-        // flags alone, exactly as in Java.
-        let (x, y, z) = event.position;
-        let Some(world) = guard.default_world() else {
-            return event;
-        };
-        let location = Location::new(world, x, y, z);
-        if !guard
-            .regions(&location)
-            .test_state(None, &explosion_flags())
-        {
-            event.cancelled = true;
-        }
-        event
-    }
-}
-
-/// Port of `RegionEventsListener#onBlockExplode`.
-struct OnBlockExplode;
-
-impl EventHandler<BlockExplodeEvent> for OnBlockExplode {
-    fn handle(&self, _server: Server, mut event: BlockExplodeEventData) -> BlockExplodeEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let Some(world) = guard.default_world() else {
-            return event;
-        };
-        let location = block_location(
-            &world,
-            event.block_pos.x,
-            event.block_pos.y,
-            event.block_pos.z,
-        );
-        // This event is fired for block destruction by any explosion, not only
-        // explosions originating from blocks. The source is not in the payload.
-        if !guard
-            .regions(&location)
-            .test_state(None, &explosion_flags())
-        {
-            event.cancelled = true;
-        }
-        event
-    }
-}
-
 /// Port of `RegionEventsListener#onSignChange`.
 ///
 /// A sign is governed by `use`, not by a dedicated flag: the player is
@@ -602,6 +690,12 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
 
 /// Register every listener, in the Java declaration order.
 pub fn register_all(context: &Context) {
+    crate::damage::register(context);
+    let _ = context.register_event_handler::<PlayerDropItemEvent, _>(
+        OnPlayerDropItem,
+        EventPriority::High,
+        true,
+    );
     let _ = context.register_event_handler::<
         pumpkin_plugin_api::events::entity::entity_damage::EntityDamageEvent,
         _,
@@ -631,25 +725,13 @@ pub fn register_all(context: &Context) {
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<EntityExplodeEvent, _>(
-        OnEntityExplode,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<BlockExplodeEvent, _>(
-        OnBlockExplode,
+    let _ = context.register_event_handler::<BlockBurnEvent, _>(
+        crate::nature::OnBlockBurn,
         EventPriority::High,
         true,
     );
     let _ = context.register_event_handler::<SignChangeEvent, _>(
         OnSignChange,
-        EventPriority::High,
-        true,
-    );
-
-    // `water-flow` and `lava-flow`, which the stub above could not reach.
-    let _ = context.register_event_handler::<BlockFromToEvent, _>(
-        crate::nature::OnBlockFromToFlow,
         EventPriority::High,
         true,
     );
@@ -693,24 +775,10 @@ pub fn register_all(context: &Context) {
         true,
     );
 
-    // The block-growth and weather flags. See [`crate::nature`].
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::block::block_ignite::BlockIgniteEvent,
-        _,
-    >(
-        crate::nature::OnBlockIgnite,
-        EventPriority::High,
-        true,
-    );
+    // Only register nature paths with usable world and cause information.
     let _ = context
         .register_event_handler::<pumpkin_plugin_api::events::block::block_form::BlockFormEvent, _>(
             crate::nature::OnBlockForm,
-            EventPriority::High,
-            true,
-        );
-    let _ = context
-        .register_event_handler::<pumpkin_plugin_api::events::block::block_fade::BlockFadeEvent, _>(
-            crate::nature::OnBlockFade,
             EventPriority::High,
             true,
         );
@@ -789,21 +857,130 @@ mod event_tests {
 
     #[test]
     fn block_interactions_only_classify_known_targets() {
-        assert!(interaction_flag(&LeftClickBlock, "chest").is_none());
-        assert!(interaction_flag(&RightClickAir, "air").is_none());
-        assert!(interaction_flag(&RightClickBlock, "stone").is_none());
+        assert!(interaction_flags(&LeftClickBlock, "chest").is_none());
+        assert!(interaction_flags(&RightClickAir, "air").is_none());
+        assert!(interaction_flags(&RightClickBlock, "stone").is_none());
         assert_eq!(
-            interaction_flag(&RightClickBlock, "minecraft:chest")
-                .unwrap()
-                .name(),
+            interaction_flags(&RightClickBlock, "minecraft:chest").unwrap()[0].name(),
             "chest-access"
         );
         assert_eq!(
-            interaction_flag(&RightClickBlock, "oak_door")
-                .unwrap()
-                .name(),
+            interaction_flags(&RightClickBlock, "oak_door").unwrap()[1].name(),
             "use"
         );
+    }
+
+    #[test]
+    fn interaction_blacklist_checks_stone_independently_of_region_classifier() {
+        let path =
+            std::env::temp_dir().join(format!("wg-interact-blacklist-{}.txt", std::process::id()));
+        std::fs::write(&path, "[stone]\non-interact=deny\n").unwrap();
+        let mut blacklist = wg_core::blacklist::Blacklist::new(false);
+        blacklist.load(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        let event = BlacklistEvent::new(
+            BlacklistEventType::Interact,
+            Target::Block {
+                type_id: "minecraft:stone".into(),
+            },
+            BlockVector3::new(1, 2, 3),
+            None,
+        );
+        assert!(interaction_flags(&RightClickBlock, "stone").is_none());
+        assert!(!interaction_allowed(
+            &RightClickBlock,
+            "stone",
+            false,
+            || blacklist.check(&event, false, false),
+            |_| panic!("stone has no region classifier")
+        ));
+        assert!(interaction_allowed(
+            &LeftClickBlock,
+            "stone",
+            false,
+            || panic!("not a right click"),
+            |_| panic!("not a right click")
+        ));
+        assert!(interaction_allowed(
+            &RightClickAir,
+            "air",
+            false,
+            || panic!("not a block click"),
+            |_| panic!("not a block click")
+        ));
+        assert!(!interaction_allowed(
+            &RightClickBlock,
+            "chest",
+            false,
+            || true,
+            |_| false
+        ));
+        assert!(interaction_allowed(
+            &RightClickBlock,
+            "chest",
+            false,
+            || true,
+            |_| true
+        ));
+    }
+
+    #[test]
+    fn sneaking_with_either_item_skips_region_use_but_not_blacklist() {
+        for sneaking in [false, true] {
+            for main in [false, true] {
+                for off in [false, true] {
+                    let skip = skip_block_use_for_held_item(sneaking, main, off);
+                    assert_eq!(skip, sneaking && (main || off));
+                    assert_eq!(
+                        interaction_allowed(&RightClickBlock, "chest", skip, || true, |_| false),
+                        skip
+                    );
+                    assert!(!interaction_allowed(
+                        &RightClickBlock,
+                        "chest",
+                        skip,
+                        || false,
+                        |_| panic!("blacklist denial must short circuit")
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn interaction_decisions_combine_specific_and_interact_flags() {
+        let region = ProtectedRegion::cuboid(
+            "test",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(10, 10, 10),
+        )
+        .unwrap();
+        let set = RegionResultSet::new(vec![region.clone()], None);
+        let door = interaction_flags(&RightClickBlock, "oak_door").unwrap();
+        let anchor = interaction_flags(&RightClickBlock, "respawn_anchor").unwrap();
+        let anvil = interaction_flags(&RightClickBlock, "anvil").unwrap();
+        for flag in [
+            &builtin::INTERACT,
+            &builtin::USE,
+            &builtin::RESPAWN_ANCHORS,
+            &builtin::USE_ANVIL,
+        ] {
+            region.set_flag(flag, Some(FlagValue::State(State::Allow)));
+        }
+        assert!(set.test_state(None, &door));
+        region.set_flag(&builtin::INTERACT, Some(FlagValue::State(State::Deny)));
+        assert!(!set.test_state(None, &door));
+        assert!(!set.test_state(None, &anchor));
+        assert!(set.test_state(None, &anvil));
+        region.set_flag(&builtin::INTERACT, Some(FlagValue::State(State::Allow)));
+        region.set_flag(
+            &builtin::RESPAWN_ANCHORS,
+            Some(FlagValue::State(State::Deny)),
+        );
+        assert!(!set.test_state(None, &anchor));
+        assert!(set.test_state(None, &door));
+        region.set_flag(&builtin::USE_ANVIL, Some(FlagValue::State(State::Deny)));
+        assert!(!set.test_state(None, &anvil));
     }
 
     #[test]
