@@ -119,6 +119,7 @@ impl FlagHelper<'_> {
             Color::Gold
         };
         let coverage = crate::capabilities::coverage(flag.name());
+        let unsupported = crate::capabilities::unsupported_reason(flag.name());
         let label = match &coverage {
             Some(coverage) => format!("{} [{}]", flag.name(), coverage.label()),
             None => flag.name().to_string(),
@@ -197,12 +198,18 @@ impl FlagHelper<'_> {
             for choice in choices {
                 let selected = !inherited && current.as_ref() == Some(&choice);
                 let raw = choice.to_string();
-                let allowed = (self.may_set_value)(flag, if selected { None } else { Some(&raw) });
+                let allowed = unsupported.is_none()
+                    && (self.may_set_value)(flag, if selected { None } else { Some(&raw) });
                 let dangerous = matches!(
                     flag.name(),
                     "build" | "passthrough" | "block-place" | "block-break"
                 );
                 let mut hover = Vec::new();
+                if let Some(reason) = unsupported {
+                    hover.push(format!(
+                        "§cCannot change: unsupported by the current Pumpkin API. {reason}"
+                    ));
+                }
                 if allowed {
                     hover.push(if selected { "§6Click to unset".to_string() }
                         else if dangerous && !(self.region.id() == "__global__" && flag.name() == "passthrough") {
@@ -234,7 +241,7 @@ impl FlagHelper<'_> {
                 }
                 line = line.append(value).append(TextComponent::of(" "));
             }
-            if let Some(custom) = custom.filter(|_| (self.may_set)(flag)) {
+            if let Some(custom) = custom.filter(|_| unsupported.is_none() && (self.may_set)(flag)) {
                 line = line.append(
                     TextComponent::colored(custom, Color::DarkGray)
                         .hover_text("§6Click to set custom value")
@@ -259,8 +266,13 @@ impl FlagHelper<'_> {
         } else {
             Color::DarkGray
         };
-        let allowed = !unknown && (self.may_set)(flag);
+        let allowed = !unknown && unsupported.is_none() && (self.may_set)(flag);
         let mut hover = Vec::new();
+        if let Some(reason) = unsupported {
+            hover.push(format!(
+                "§cCannot change: unsupported by the current Pumpkin API. {reason}"
+            ));
+        }
         if allowed {
             hover.push(if explicit {
                 "§6Click to change".to_string()
@@ -540,8 +552,20 @@ mod tests {
         let water = renderer.line(builtin::WATER_FLOW.as_ref(), false, 3);
         assert!(plain(&water).contains("water-flow [not enforced]"));
         assert_eq!(find(&water, "Deny").unwrap().colour(), Some(Color::White));
+        for choice in ["Allow", "Deny"] {
+            let value = find(&water, choice).unwrap();
+            assert!(value.click_event().is_none());
+            assert!(
+                value
+                    .hover_event()
+                    .unwrap()
+                    .value
+                    .contains("unsupported by the current Pumpkin API")
+            );
+        }
         let fire = renderer.line(builtin::FIRE_SPREAD.as_ref(), false, 3);
         assert!(plain(&fire).contains("fire-spread [partial]"));
+        assert!(find(&fire, "Allow").unwrap().click_event().is_some());
         let build = renderer.line(builtin::BUILD.as_ref(), false, 1);
         assert!(!plain(&build).contains("[partial]"));
         assert!(!plain(&build).contains("[not enforced]"));
