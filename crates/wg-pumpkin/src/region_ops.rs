@@ -1113,6 +1113,13 @@ impl CommandHandler for Flag {
                 return fail(crate::region_ops::NO_PERMISSION);
             }
 
+            if let Some(reason) = crate::capabilities::unsupported_reason(flag.name()) {
+                return fail(&format!(
+                    "Flag '{}' cannot be changed: it is not supported by the current Pumpkin API. {reason}",
+                    flag.name()
+                ));
+            }
+
             // Parse the group before the value, and mutate neither if either is invalid.
             if value.is_some()
                 && let Some(limitation) = crate::capabilities::limitation(flag.name())

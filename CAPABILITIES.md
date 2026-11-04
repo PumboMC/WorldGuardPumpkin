@@ -8,6 +8,10 @@ This port is not a complete production protection boundary. A saved flag is not
 proof of enforcement. The helper marks known gaps visibly; its diagnostic source
 is `crates/wg-pumpkin/src/capabilities.rs`.
 
+Fully unsupported flags cannot be changed using `/rg flag` or the interactive
+flag helper. Existing saved values remain visible but are not enforced. Partial
+flags remain configurable and show a warning explaining their limitations.
+
 ## Partial flag coverage
 
 | Flags | Covered paths and remaining gaps |

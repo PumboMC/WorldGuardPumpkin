@@ -112,6 +112,15 @@ pub fn limitation(flag: &str) -> Option<&'static str> {
     coverage(flag).map(|coverage| coverage.message())
 }
 
+/// Unsupported flags and their companion group flags cannot be changed.
+pub fn unsupported_reason(flag: &str) -> Option<&'static str> {
+    let flag = flag.strip_suffix("-group").unwrap_or(flag);
+    match coverage(flag) {
+        Some(Coverage::Unsupported(reason)) => Some(reason),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +139,8 @@ mod tests {
         }
         assert!(limitation("greeting").is_none());
         assert!(limitation("build").is_none());
+        assert!(unsupported_reason("water-flow").is_some());
+        assert!(unsupported_reason("water-flow-group").is_some());
+        assert!(unsupported_reason("fire-spread").is_none());
     }
 }
