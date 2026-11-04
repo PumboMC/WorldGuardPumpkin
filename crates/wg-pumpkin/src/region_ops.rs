@@ -730,7 +730,7 @@ impl CommandHandler for Info {
     }
 }
 
-fn flag_world(
+pub(crate) fn flag_world(
     sender: &CommandSender,
     requested: Option<&str>,
 ) -> Result<(String, Arc<RegionManager>), CommandError> {

@@ -163,11 +163,7 @@ impl PumpkinPlatform {
         self.config.clone()
     }
 
-    /// Reload clean managers and retry worlds that failed their initial read.
-    pub fn reload_regions(
-        &self,
-        flags: Arc<wg_core::protection::flags::registry::SimpleFlagRegistry>,
-    ) -> Result<(), String> {
+    fn ensure_regions_clean(&self) -> Result<(), String> {
         let dirty: Vec<_> = self
             .regions
             .loaded()
@@ -182,6 +178,34 @@ impl PumpkinPlatform {
                 dirty.join(", ")
             ));
         }
+        Ok(())
+    }
+
+    /// Reload configuration and then region data, without discarding dirty edits.
+    pub fn reload(
+        &self,
+        flags: Arc<wg_core::protection::flags::registry::SimpleFlagRegistry>,
+    ) -> Result<(), String> {
+        self.ensure_regions_clean()?;
+        let worlds: Vec<_> = self
+            .server
+            .get_all_worlds()
+            .iter()
+            .map(crate::player::world_resource_name)
+            .collect();
+        self.config.reload(&worlds).map_err(|error| format!(
+            "Configuration reload failed: {error}. Previous configuration and regions remain active."
+        ))?;
+        self.reload_regions(flags)
+            .map_err(|error| format!("Configuration reloaded, but {error}"))
+    }
+
+    /// Reload clean managers and retry worlds that failed their initial read.
+    pub fn reload_regions(
+        &self,
+        flags: Arc<wg_core::protection::flags::registry::SimpleFlagRegistry>,
+    ) -> Result<(), String> {
+        self.ensure_regions_clean()?;
         let driver = DirectoryYamlDriver::new(
             self.config_dir.join("regions"),
             "regions.yml",

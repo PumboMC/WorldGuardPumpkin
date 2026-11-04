@@ -765,6 +765,7 @@ impl WorldConfiguration {
             // people to ignore warnings. A file that exists but cannot be read
             // is a real problem and is reported.
             Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                config.load_error = Some(format!("{}: {err}", config.blacklist_file.display()));
                 crate::world_guard::log_warning(&format!(
                     "Failed to load the blacklist for '{}': {err}",
                     config.world_name
@@ -786,11 +787,9 @@ impl WorldConfiguration {
         let mut processor =
             YamlProcessor::new(world_dir.join("config.yml"), true, YamlFormat::Extended);
         processor.set_header(WORLD_CONFIG_HEADER);
-        // Only keys already present are rewritten; WorldGuard writes back the
-        // whole document, and preserving unknown keys matters for hand-edited
-        // files.
-        let _ = processor.save();
-        Ok(())
+        // Never replace an unreadable document with an empty one.
+        processor.load().map_err(std::io::Error::other)?;
+        processor.save().map(|_| ())
     }
 
     /// The lines printed by the startup summary, matching WorldGuard's.
@@ -848,6 +847,7 @@ pub struct ConfigurationManager {
     global: YamlProcessor,
     global_load_error: Option<String>,
     worlds: RwLock<BTreeMap<String, std::sync::Arc<WorldConfiguration>>>,
+    reloaded: RwLock<Option<std::sync::Arc<ConfigurationManager>>>,
 }
 
 impl ConfigurationManager {
@@ -862,6 +862,7 @@ impl ConfigurationManager {
             global,
             global_load_error: None,
             worlds: RwLock::new(BTreeMap::new()),
+            reloaded: RwLock::new(None),
         }
     }
 
@@ -882,6 +883,7 @@ impl ConfigurationManager {
 
     /// Load the global configuration and every world's.
     pub fn load(&mut self, worlds: &[String]) -> Result<(), crate::yaml::LoadError> {
+        *self.reloaded.write().expect("reloaded configuration") = None;
         self.global.set_header(CONFIG_HEADER);
         if let Err(error) = self.global.load() {
             self.global_load_error = Some(format!("{}: {error}", self.global.path().display()));
@@ -907,11 +909,44 @@ impl ConfigurationManager {
 
     /// Release every world's configuration.
     pub fn unload(&self) {
+        if let Some(current) = self
+            .reloaded
+            .read()
+            .expect("reloaded configuration")
+            .clone()
+        {
+            current.unload();
+            return;
+        }
         self.worlds.write().expect("world configs").clear();
+    }
+
+    /// Publish a fully validated replacement for world configuration readers.
+    /// Existing manager handles continue to observe the new snapshot.
+    pub fn reload(&self, worlds: &[String]) -> Result<(), crate::yaml::LoadError> {
+        let mut candidate = Self::new(&self.data_dir);
+        candidate.load(worlds)?;
+        if candidate.global.read_boolean("regions.sql.use", false) {
+            return Err(crate::yaml::LoadError::Parse(crate::yaml::ParseError {
+                line: 1,
+                message: "SQL region storage is not supported".to_string(),
+            }));
+        }
+        *self.reloaded.write().expect("reloaded configuration") =
+            Some(std::sync::Arc::new(candidate));
+        Ok(())
     }
 
     /// The configuration for a world, loading it on first use.
     pub fn get(&self, world: &str) -> std::sync::Arc<WorldConfiguration> {
+        if let Some(current) = self
+            .reloaded
+            .read()
+            .expect("reloaded configuration")
+            .clone()
+        {
+            return current.get(world);
+        }
         {
             let worlds = self.worlds.read().expect("world configs");
             if let Some(config) = worlds.get(world) {
@@ -933,6 +968,14 @@ impl ConfigurationManager {
 
     /// Every loaded world configuration.
     pub fn world_configs(&self) -> Vec<std::sync::Arc<WorldConfiguration>> {
+        if let Some(current) = self
+            .reloaded
+            .read()
+            .expect("reloaded configuration")
+            .clone()
+        {
+            return current.world_configs();
+        }
         self.worlds
             .read()
             .expect("world configs")
@@ -1187,6 +1230,49 @@ mod tests {
         let b = manager.get("world");
         assert!(std::sync::Arc::ptr_eq(&a, &b));
         assert_eq!(manager.world_configs().len(), 1);
+    }
+
+    #[test]
+    fn reload_publishes_to_existing_handles_and_rejects_bad_snapshots() {
+        let dir = temp_dir("reload-snapshot");
+        std::fs::create_dir_all(dir.join("worlds/world")).unwrap();
+        let global = dir.join("config.yml");
+        let world = dir.join("worlds/world/config.yml");
+        std::fs::write(&global, "regions:\n  max-claim-volume: 30\n").unwrap();
+        let mut manager = ConfigurationManager::new(&dir);
+        manager.load(&["world".into()]).unwrap();
+        let manager = std::sync::Arc::new(manager);
+        let retained = manager.clone();
+        std::fs::write(&global, "regions:\n  max-claim-volume: 20\n").unwrap();
+        manager.reload(&["world".into()]).unwrap();
+        assert_eq!(retained.get("world").max_claim_volume, 20);
+        std::fs::write(&world, "regions: [broken").unwrap();
+        assert!(manager.reload(&["world".into()]).is_err());
+        assert_eq!(retained.get("world").max_claim_volume, 20);
+        std::fs::write(&world, "{}\n").unwrap();
+        std::fs::write(&global, "regions:\n  sql:\n    use: true\n").unwrap();
+        assert!(manager.reload(&["world".into()]).is_err());
+        assert_eq!(retained.get("world").max_claim_volume, 20);
+    }
+
+    #[test]
+    fn saving_world_config_preserves_keys_and_refuses_invalid_input() {
+        let dir = temp_dir("safe-world-save");
+        let world_dir = dir.join("worlds/world");
+        std::fs::create_dir_all(&world_dir).unwrap();
+        let path = world_dir.join("config.yml");
+        std::fs::write(&path, "custom-key: value\n").unwrap();
+        let config = WorldConfiguration::new("world", &dir);
+        config.save().unwrap();
+        let mut read = YamlProcessor::new(&path, false, YamlFormat::Extended);
+        read.load().unwrap();
+        assert_eq!(
+            read.get_property("custom-key").and_then(Value::as_str),
+            Some("value")
+        );
+        std::fs::write(&path, "regions: [broken").unwrap();
+        assert!(config.save().is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "regions: [broken");
     }
 
     #[test]
