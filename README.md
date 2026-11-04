@@ -27,21 +27,27 @@ Dimensions have separate region/config keys: a level named `world` uses `world`,
 - `/rg claim`, `create`, `define`, `select`, `redefine`, `expand`, `shrink`, `info`, `list`, membership and owner commands, priority, parent, flag, save and load commands.
 - `/rg flags [-w world] [-p page] [region]` follows Java WorldGuard 7.0.20's interactive helper: built-in order, 18-row pages (15 with a spawn warning), inherited/default styling, hover text, state/boolean/numeric choices, text/set/registry/location editing and same-page refresh. Text values suggest `/rg flag -w "world" -h page region flag `; type the value and submit it.
 - `/rg flag` and `/rg f` accept Java's `-w`, `-g`, `-e` and `-h` switches. Clicking an explicitly set state/boolean/numeric choice unsets it. Dangerous protection flags must be set manually, as in Java.
-- Protection listeners for block actions, interactions, chat, explosions, PvP and several nature events. Actual coverage depends on Pumpkin firing the events with sufficient information.
+- Protection listeners for block actions, recognized interactions, chat, PvP, direct animal/mob damage and several nature events. Coverage depends on Pumpkin firing the events with sufficient information; see [CAPABILITIES.md](CAPABILITIES.md).
+- Blacklist/whitelist allow and deny rules for ordinary block breaking, placement, recognized block interaction and held-item drops. Notification, punishment and logging actions are not implemented.
+- Owner/member commands support `-w`, `-n` and removal-only `-a`. Resolve offline players with explicit UUIDs or use `-n` for name-based entries.
 
 ## Important gaps
 
-- `deny-spawn` is not enforced; several non-player damage branches are not ported.
-- Some event payloads lack a world; their handlers use the primary world, which is incorrect for other worlds.
+- Water/lava flow and source-specific explosion protection are not enforced. Right-click TNT checks do not protect against its explosion. Some event payloads lack a world or cause; the plugin does not guess them.
+- `deny-spawn` and `mob-spawning` cover classified egg/bucket paths, not generic spawning. Damage and interaction coverage is partial.
 - Player status, kick, time and weather adapters use the host API, and sessions are wired to movement and scheduling. v0.1 cannot express a separate thunder override. Actual player behavior still needs in-game testing.
-- Region commands do not yet read WorldEdit's `//world` override; use `-w` to select another world. Flag-helper numeric comparisons use value equality instead of Java boxed-object identity, and Unicode truncation avoids splitting a character.
+- Region commands do not read WorldEdit's `//world` override. Use `-w` on commands that support it; not every region command implements Java's switches.
 - Matching WorldEdit/WorldGuard builds authorize actual block writes over IPC, including paste/brush/history. Install both together. Once activated, a missing/failed WorldGuard provider refuses edits instead of bypassing protection.
 - YAML compatibility with real Java-produced region files and live persistence need further testing. SQL storage is not supported.
 - Permission-group owner/member domains are not supported by the pinned host. Region files containing them are refused with an actionable error, rather than silently treating every player as a nonmember. Replace those domains with explicit player UUIDs before loading them.
 
 Before deployment, test protection with an owner and non-member, different dimensions, PvP, explosions, fluids, WorldEdit operations, and a server restart. Verify every flag you rely on.
 
-Unsupported/partial flags are diagnosed on setting/startup and in helper tooltips. `/wg reload` reloads clean region data only; configuration changes still require restart. An unreadable or malformed configuration leaves protection unavailable for the affected world instead of silently using defaults. Existing region files must contain a `regions` mapping (`regions: {}` is a valid empty store); malformed known flags fail the load. After a failed region reload, commands cannot change the retained snapshot until the file is repaired and reloaded.
+The flag helper visibly marks known limitations as `[not enforced]` or `[partial]`; hovering shows the details. Unsupported values are still saved for file compatibility, not treated as functioning protection.
+
+`/wg reload` validates and reloads world settings before reloading clean region data. Invalid configuration retains the old settings; dirty or failed-save region state refuses reload. Some startup-only global settings still require restart, and region reload is per world rather than one all-world transaction. An unreadable startup configuration leaves protection unavailable for the affected world instead of silently using defaults. Existing region files must contain a `regions` mapping (`regions: {}` is a valid empty store); malformed known flags fail the load. After a failed region reload, commands cannot change the retained snapshot until the file is repaired and reloaded.
+
+Entry/exit restrictions validate proposed moves, while boundary effects use the next observed host position. Effects may lag until the next movement event or the one-second session tick; this is not an atomic post-movement callback.
 
 See [API-AUDIT.md](API-AUDIT.md) for the 0.2.1 integration findings and verification limits.
 

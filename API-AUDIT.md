@@ -9,14 +9,16 @@ Target: stable `0.2.1+26.3-26.51` (`224f9f814`), WIT **v0.1**. This covers inter
 | Disconnect | Uses Java/Bedrock kick options rather than the former no-op. |
 | Time | Uses personal time APIs. Negative offsets are normalized to the equivalent day offset because WIT takes an unsigned value. Prior time settings are restored when a lock disappears. |
 | Weather | Uses personal weather APIs and preserves the absence of an override. v0.1 has only clear/downfall, so thunder falls back to downfall. Client weather synchronization still needs verification. |
-| Sessions | Movement, teleport, world-change, respawn, leave and 20-tick scheduling now drive the session handlers. Handler order and heal/feed timing were corrected before activation. |
-| Damage | Generic damage checks invincibility and fall/fly-into-wall flags. Other damage branches remain incomplete. |
+| Sessions | Movement, teleport and world-change proposals validate entry/exit without committing boundary effects. Leave and observed-position reconciliation drive effects; scheduled reconciliation may lag up to 20 ticks. There is no atomic post-acceptance or working respawn override hook. |
+| Damage | Generic player damage applies invincibility, fall/fly-into-wall flags and matching global damage switches. Direct recognized animal/mob attacks and enderman block pickup have partial region enforcement. Projectiles, tame state and other branches remain incomplete. |
 | Text | Converts component trees without discarding styles, click actions or hover text. |
 | Permissions | Canonical bypass node is registered. Exact and wildcard attachment denies precede command operator fallback; entry/exit and command restrictions consult bypass. The pinned host cannot resolve group domains; such stored snapshots are refused without modifying their files. Permission-plugin/world-context interoperability remains unverified. |
 | Bounds | Uses the exposed minimum Y and default game mode. Maximum Y and the server's spawn-protection radius remain unavailable. |
 | Spawn | The event exposes type, position and world, contrary to old comments. Full Java spawn handling also needs spawn reason/taming exceptions; the existing spawn listener remains incomplete. |
-| Nature/explosions | Unclassifiable events are left unchecked and diagnosed rather than combining flags or guessing a world. Single-world explosion-center checks do not protect blast boundaries or entity damage; fire's separate burn path remains open. |
-| Persistence | Initial reads publish only on success; failed worlds deny state actions. Reload preserves old data on errors, refuses unsaved edits and does not pre-save over external changes. No database transport is added. |
+| Nature/explosions | Fire spread and block burning use actual event targets/worlds. Fluid and explosion events cannot supply reliable independent flag classification; these protections remain unavailable. Partial natural crop, moisture, leaves and basalt paths are documented separately. |
+| Persistence | Initial reads publish only on success; failed worlds deny state actions. Reload validates world configuration before publication, preserves old settings on errors, refuses unsaved region edits and does not pre-save over external changes. Region reload remains per world. No database transport is added. |
+| Blacklists | Allow/deny rules are connected to block break/place, right-click blocks and held-item drops. Other event paths and notification/logging/punishment actions remain unsupported. |
+| Member commands | Owner/member commands implement world selection, name-only resolution and remove-all switches. Offline profiles require explicit UUIDs or name-only entries. |
 | WorldEdit | Matching builds authorize actual writes via authenticated IPC, including history/paste/brush; an activated but unavailable provider fails closed. |
 
 ## Verification
@@ -46,3 +48,9 @@ Corruption/reload/redefine/membership regressions were exercised in isolated ser
 Region/configuration read failures are explicit unavailable states. A failed region reload preserves the active snapshot and refuses command mutations until recovery. Persistent flag values and existing-file structure are validated without silently dropping denials; unknown plugin flags retain lossless placeholders. Group owner/member domains are refused until a real membership provider can be supported safely.
 
 Polygon claim overlap includes boundary blocks. Action flags follow Java's legacy BUILD override rule; chat is checked independently, and client command filtering restores the protocol's removed slash without changing the dispatched command. Placement authorization uses the actual target event instead of the targetless preflight. Native regressions cover these decisions; they do not establish complete live event coverage.
+
+## Current capability reference
+
+See [CAPABILITIES.md](CAPABILITIES.md) for current partial and unavailable features.
+The dated verification sections above describe earlier builds, not proof of
+complete protection in the current code.
