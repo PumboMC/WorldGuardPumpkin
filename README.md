@@ -15,9 +15,30 @@ Built for Pumpkin **0.2.1+26.3-26.51**. Install `wg_pumpkin.wasm` alongside a co
 
 ## Protection coverage
 
-WorldGuard for Pumpkin does not enforce every Java WorldGuard flag. The flag menu marks known gaps as `[partial]` or `[not enforced]`. Unsupported flags cannot be changed; partial flags remain configurable with a warning.
+**This port is not a complete protection boundary.** Not every Java WorldGuard flag or configuration option is enforced. Test the specific protections you need before using them on a live server.
 
-Water and lava flow and source-specific explosion protection are not enforced. See [CAPABILITIES.md](CAPABILITIES.md) for coverage and other limitations. Test the protections you rely on before using them on a live server.
+### Supported paths
+
+- Region management, including owners, members, priorities and inheritance.
+- Normal block breaking and placement, and WorldEdit edits made through the compatible WorldEdit integration.
+- Blacklist rules for block breaking, placement, recognized right-click block interactions and held-item drops.
+
+### Partially supported
+
+- Interactions and container access cover recognized right-click blocks, not entity interactions or every held-item action.
+- Animal and mob damage cover certain direct attacks, not all projectiles or entity types.
+- TNT protection covers right-click interaction, not redstone ignition or explosions.
+- Fire spread, spawning, crop growth and several other flags cover only specific event paths.
+
+### Not enforced
+
+- Water and lava flow, explosion and blast-boundary protection.
+- Pistons, many block growth and fading events, item pickup and several entity interactions.
+- Permission-group domains and many Java-style global configuration options.
+
+The flag menu marks known gaps as `[partial]` or `[not enforced]`. Unsupported flags cannot be changed; partial flags remain configurable with a warning. Existing saved values for unsupported flags are not enforced.
+
+See [CAPABILITIES.md](CAPABILITIES.md) for the detailed flag-by-flag coverage, global configuration limitations and verification status.
 
 ## Build
 
