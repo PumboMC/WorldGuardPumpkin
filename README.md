@@ -44,8 +44,11 @@ See [CAPABILITIES.md](CAPABILITIES.md) for the detailed flag-by-flag coverage, g
 
 ```sh
 cargo test --workspace
-cargo build --locked --offline --release --target wasm32-wasip2 -p wg-pumpkin
+cargo build --locked --offline --release --target wasm32-wasip3 -p wg-pumpkin
 ```
+
+The Rust 1.100.0 toolchain and WASIp3 target are pinned in `rust-toolchain.toml`.
+The server must support WASIp3 as well as the pinned plugin WIT.
 
 ## Compatibility
 
