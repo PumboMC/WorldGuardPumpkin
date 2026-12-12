@@ -9,9 +9,10 @@ use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
     BlockExpEvent, EntityMountEvent, EntityPickupItemEvent, EventHandler, EventPriority, EventRef,
-    VehicleDamageEvent, VehicleDestroyEvent,
+    PlayerInteractEntityEvent, VehicleDamageEvent, VehicleDestroyEvent,
 };
-use pumpkin_plugin_api::{Context, Server};
+use pumpkin_plugin_api::events_wit::EntityInteractionAction;
+use pumpkin_plugin_api::{Context, EntityType, Server};
 use wg_core::local_player::LocalPlayer;
 use wg_core::protection::association::ConstantAssociable;
 use wg_core::protection::flags::{Flag, builtin};
@@ -213,7 +214,121 @@ impl EventHandler<BlockExpEvent> for OnBlockExp {
     }
 }
 
+/// How `RegionProtectionListener#onUseEntity` treats a right-clicked entity.
+#[derive(Debug, PartialEq, Eq)]
+enum EntityUse {
+    /// Hostile and ambient mobs and players: never refused without extra flags.
+    Free,
+    /// Hanging entities, armor stands and the like: `build`. Java adds
+    /// `item-frame-rotation` for a frame holding an item, but the host does not expose
+    /// a frame's contents.
+    Building,
+    /// Ridden on use; the mount check decides.
+    Ridden,
+    /// Everything else: `interact`.
+    Interact,
+}
+
+fn entity_use(kind: EntityType) -> EntityUse {
+    use EntityType as E;
+    match kind {
+        E::Player | E::Bat => EntityUse::Free,
+        kind if crate::damage::is_hostile(&kind) => EntityUse::Free,
+        E::ItemFrame
+        | E::GlowItemFrame
+        | E::Painting
+        | E::LeashKnot
+        | E::ArmorStand
+        | E::EndCrystal
+        | E::Allay
+        | E::ChestMinecart
+        | E::HopperMinecart => EntityUse::Building,
+        E::Minecart
+        | E::FurnaceMinecart
+        | E::TntMinecart
+        | E::SpawnerMinecart
+        | E::CommandBlockMinecart
+        | E::Horse
+        | E::Donkey
+        | E::Mule
+        | E::SkeletonHorse
+        | E::ZombieHorse
+        | E::Llama
+        | E::TraderLlama
+        | E::Camel
+        | E::CamelHusk => EntityUse::Ridden,
+        kind if is_boat(&kind) => EntityUse::Ridden,
+        _ => EntityUse::Interact,
+    }
+}
+
+fn is_boat(kind: &EntityType) -> bool {
+    use EntityType as E;
+    matches!(
+        kind,
+        E::OakBoat
+            | E::OakChestBoat
+            | E::SpruceBoat
+            | E::SpruceChestBoat
+            | E::BirchBoat
+            | E::BirchChestBoat
+            | E::JungleBoat
+            | E::JungleChestBoat
+            | E::AcaciaBoat
+            | E::AcaciaChestBoat
+            | E::CherryBoat
+            | E::CherryChestBoat
+            | E::DarkOakBoat
+            | E::DarkOakChestBoat
+            | E::PaleOakBoat
+            | E::PaleOakChestBoat
+            | E::MangroveBoat
+            | E::MangroveChestBoat
+            | E::PoplarBoat
+            | E::PoplarChestBoat
+            | E::BambooRaft
+            | E::BambooChestRaft
+    )
+}
+
+/// Port of `RegionProtectionListener#onUseEntity` for a player's right click.
+struct OnPlayerInteractEntity;
+
+impl EventHandler<PlayerInteractEntityEvent> for OnPlayerInteractEntity {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerInteractEntityEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled || matches!(data.action, EntityInteractionAction::Attack) {
+            return;
+        }
+        let Some(entity) = data.player.get_world().get_entity_by_id(data.entity_id) else {
+            return;
+        };
+        let (flags, what) = match entity_use(entity.get_type()) {
+            EntityUse::Free | EntityUse::Ridden => return,
+            EntityUse::Building => (Vec::new(), "change that"),
+            EntityUse::Interact => (vec![builtin::INTERACT.clone()], "use that"),
+        };
+        let (x, y, z) = entity.get_position();
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player).await;
+        let target = Location::new(player.world_name(), x, y, z);
+        let allowed = guard.check_flags(&target, &player, &flags, what);
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
+    }
+}
+
 pub fn register(context: &Context) {
+    context.register_event_handler::<PlayerInteractEntityEvent, _>(
+        OnPlayerInteractEntity,
+        EventPriority::High,
+        true,
+    );
     context.register_event_handler::<BlockExpEvent, _>(OnBlockExp, EventPriority::High, true);
     context.register_event_handler::<VehicleDamageEvent, _>(
         OnVehicleDamage,
@@ -231,4 +346,21 @@ pub fn register(context: &Context) {
         EventPriority::High,
         true,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn right_clicked_entities_follow_javas_entity_classes() {
+        assert_eq!(entity_use(EntityType::Zombie), EntityUse::Free);
+        assert_eq!(entity_use(EntityType::Player), EntityUse::Free);
+        assert_eq!(entity_use(EntityType::ArmorStand), EntityUse::Building);
+        assert_eq!(entity_use(EntityType::HopperMinecart), EntityUse::Building);
+        assert_eq!(entity_use(EntityType::Minecart), EntityUse::Ridden);
+        assert_eq!(entity_use(EntityType::BambooRaft), EntityUse::Ridden);
+        assert_eq!(entity_use(EntityType::Villager), EntityUse::Interact);
+        assert_eq!(entity_use(EntityType::Cow), EntityUse::Interact);
+    }
 }

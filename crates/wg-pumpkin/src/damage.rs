@@ -275,6 +275,54 @@ fn is_non_hostile_animal(kind: &pumpkin_plugin_api::EntityType) -> bool {
     )
 }
 
+/// Bukkit's `Enemy`: the hostile mobs `Entities#isHostile` matches.
+pub(crate) fn is_hostile(kind: &pumpkin_plugin_api::EntityType) -> bool {
+    use pumpkin_plugin_api::EntityType as E;
+    matches!(
+        kind,
+        E::Blaze
+            | E::Bogged
+            | E::Breeze
+            | E::CaveSpider
+            | E::Creaking
+            | E::Creeper
+            | E::Drowned
+            | E::ElderGuardian
+            | E::EnderDragon
+            | E::Enderman
+            | E::Endermite
+            | E::Evoker
+            | E::Ghast
+            | E::Giant
+            | E::Guardian
+            | E::Hoglin
+            | E::Husk
+            | E::Illusioner
+            | E::MagmaCube
+            | E::Phantom
+            | E::Piglin
+            | E::PiglinBrute
+            | E::Pillager
+            | E::Ravager
+            | E::Shulker
+            | E::Silverfish
+            | E::Skeleton
+            | E::Slime
+            | E::Spider
+            | E::Stray
+            | E::Vex
+            | E::Vindicator
+            | E::Warden
+            | E::Witch
+            | E::Wither
+            | E::WitherSkeleton
+            | E::Zoglin
+            | E::Zombie
+            | E::ZombieVillager
+            | E::ZombifiedPiglin
+    )
+}
+
 // A deliberately limited set of known non-tameable living attackers. The WIT
 // entity resource exposes neither a living-entity predicate nor tame state.
 fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {

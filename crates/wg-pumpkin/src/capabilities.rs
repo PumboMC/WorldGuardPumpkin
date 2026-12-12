@@ -24,7 +24,6 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
     use Coverage::{Partial, Unsupported};
     Some(match flag {
         "potion-splash"
-        | "item-frame-rotation"
         | "block-trampling"
         | "firework-damage"
         | "use-dripleaf"
@@ -48,6 +47,9 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         "fire-spread" => Partial(
             "Fire spreading and blocks burning are checked. Java's removal of nearby fire after a refused burn is not reproduced.",
         ),
+        "item-frame-rotation" => Unsupported(
+            "The host does not expose what an item frame holds, so turning its item cannot be told apart from other use; frames follow build.",
+        ),
         "enderdragon-block-damage" | "wither-damage" => Unsupported(
             "The host never reports an explosion or block change caused by this entity, so this flag is not enforced.",
         ),
@@ -55,7 +57,7 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
             "Explosions are attributed to the exploding entity's position: the host does not report who lit TNT or whom a creeper was chasing.",
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
-            "Right-clicked blocks are classified with Java's material lists. Blocks those lists do not mark as changed by a click, and interactions with entities, are not checked.",
+            "Right-clicked blocks are classified with Java's material lists, and right-clicked entities with Java's entity classes. Blocks those lists do not mark as changed by a click are not checked.",
         ),
         "vehicle-place" => Partial(
             "Checked when a player uses a boat or minecart item on a block. Using a boat while aiming at nothing but water or air is not covered.",
