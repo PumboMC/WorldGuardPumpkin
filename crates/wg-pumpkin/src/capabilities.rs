@@ -28,14 +28,12 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         | "block-trampling"
         | "firework-damage"
         | "use-dripleaf"
-        | "exp-drops"
         | "ravager-grief"
         | "entity-painting-destroy"
         | "entity-item-frame-destroy"
         | "frosted-ice-form"
         | "receive-chat"
         | "natural-health-regen"
-        | "natural-hunger-drain"
         | "enderpearl"
         | "chorus-fruit-teleport"
         | "nonplayer-protection-domains" => Unsupported(
@@ -67,6 +65,9 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         ),
         "item-pickup" => Partial(
             "Checked where the collecting player or mob stands, because the host does not say which item entity is collected. Experience orbs, arrows and tridents are picked up before the host asks.",
+        ),
+        "exp-drops" => Partial(
+            "Experience from broken blocks is removed. Mob deaths, fishing and experience bottles are not covered: the host does not let a plugin change their experience.",
         ),
         "item-drop" => Partial(
             "Only held-item drop and drop-stack events are checked; other inventory and container drop paths are not protected.",

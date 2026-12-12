@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
-    EntityMountEvent, EntityPickupItemEvent, EventHandler, EventPriority, EventRef,
+    BlockExpEvent, EntityMountEvent, EntityPickupItemEvent, EventHandler, EventPriority, EventRef,
     VehicleDamageEvent, VehicleDestroyEvent,
 };
 use pumpkin_plugin_api::{Context, Server};
@@ -182,7 +182,39 @@ impl EventHandler<EntityPickupItemEvent> for OnEntityPickupItem {
     }
 }
 
+/// Port of `EventAbstractionListener#onBlockExp`: experience from a broken block is an
+/// orb spawned by the block, so `exp-drops` removes it.
+struct OnBlockExp;
+
+impl EventHandler<BlockExpEvent> for OnBlockExp {
+    async fn handle(&self, _server: Server, event: EventRef<'_, BlockExpEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.exp <= 0 {
+            return;
+        }
+        let pos = data.block_pos;
+        let location = crate::events::block_location(
+            &crate::player::world_resource_name(&data.target_world),
+            pos.x,
+            pos.y,
+            pos.z,
+        );
+        let guard = Guard::new(&crate::platform());
+        if !guard.build_allowed_for(
+            &location,
+            &guard.overlap_at(&location),
+            std::slice::from_ref(&*builtin::EXP_DROPS),
+        ) {
+            data.exp = 0;
+            let _ = event.set(data);
+        }
+    }
+}
+
 pub fn register(context: &Context) {
+    context.register_event_handler::<BlockExpEvent, _>(OnBlockExp, EventPriority::High, true);
     context.register_event_handler::<VehicleDamageEvent, _>(
         OnVehicleDamage,
         EventPriority::High,

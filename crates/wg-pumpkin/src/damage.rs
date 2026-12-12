@@ -29,7 +29,7 @@ use std::sync::Arc;
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::events::{
     EntityChangeBlockEvent, EntityDamageByBlockEvent, EntityDamageByEntityEvent, EntityDamageEvent,
-    EventHandler, EventPriority, EventRef, PlayerBedEnterEvent,
+    EventHandler, EventPriority, EventRef, FoodLevelChangeEvent, PlayerBedEnterEvent,
 };
 use wg_core::local_player::LocalPlayer;
 use wg_core::protection::ApplicableRegionSet;
@@ -46,6 +46,50 @@ pub fn register(context: &pumpkin_plugin_api::Context) {
         EventPriority::High,
         true,
     );
+    context.register_event_handler::<FoodLevelChangeEvent, _>(
+        OnFoodLevelChange,
+        EventPriority::Normal,
+        true,
+    );
+}
+
+/// Port of `WorldGuardEntityListener#onFoodChange`: `natural-hunger-drain` stops a
+/// player's food level from falling.
+///
+/// Java skips changes caused by eating; the host does not say what caused the change,
+/// but eating only ever raises the level, which is never refused.
+struct OnFoodLevelChange;
+
+impl EventHandler<FoodLevelChangeEvent> for OnFoodLevelChange {
+    async fn handle(&self, server: Server, event: EventRef<'_, FoodLevelChangeEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let Some(player) = participant(&server, data.entity_id).await else {
+            return;
+        };
+        if i32::from(data.food_level) >= player.food_level() {
+            return;
+        }
+        let location = player.location();
+        if crate::platform()
+            .configuration()
+            .get(&location.extent)
+            .use_regions
+            && !Guard::new(&crate::platform())
+                .regions(&location)
+                .test_state(
+                    Some(&wg_core::protection::association::subject(player.as_ref())),
+                    std::slice::from_ref(&*builtin::HUNGER_DRAIN),
+                )
+        {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
+    }
 }
 
 pub struct OnEntityChangeBlock;
