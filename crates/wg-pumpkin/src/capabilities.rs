@@ -1,4 +1,7 @@
-//! Known enforcement gaps in the pinned public host. Settable != enforced.
+//! Known enforcement gaps in the pinned host. Settable != enforced.
+//!
+//! Each unsupported flag names what the host is missing, so the reason can be checked
+//! against a newer host before the flag is enabled.
 
 pub enum Coverage {
     Unsupported(&'static str),
@@ -23,25 +26,43 @@ impl Coverage {
 pub fn coverage(flag: &str) -> Option<Coverage> {
     use Coverage::{Partial, Unsupported};
     Some(match flag {
-        "potion-splash"
-        | "block-trampling"
-        | "use-dripleaf"
-        | "ravager-grief"
-        | "entity-painting-destroy"
-        | "entity-item-frame-destroy"
-        | "frosted-ice-form"
-        | "receive-chat"
-        | "natural-health-regen"
-        | "enderpearl"
-        | "chorus-fruit-teleport"
-        | "nonplayer-protection-domains" => Unsupported(
-            "This flag is not enforced in this Pumpkin port. Do not rely on it for protection.",
+        "potion-splash" => Unsupported(
+            "The host's potion splash event does not say who threw the potion, which is the cause Java tests.",
         ),
-        "water-flow" | "lava-flow" | "lava-fire" | "lightning" | "copper-fade" | "snow-melt"
-        | "ice-melt" | "frosted-ice-melt" | "soil-dry" | "coral-fade" | "grass-growth"
-        | "mycelium-spread" | "vine-growth" | "rock-growth" | "mushroom-growth"
+        "block-trampling" | "use-dripleaf" => Unsupported(
+            "The host reports no event for stepping on farmland, turtle eggs or dripleaf.",
+        ),
+        "ravager-grief" => Unsupported("The host reports no event when a ravager breaks blocks."),
+        "entity-painting-destroy" | "entity-item-frame-destroy" => {
+            Unsupported("The host declares hanging-entity break events but never fires them.")
+        }
+        "frosted-ice-form" => Unsupported("The host reports no event when Frost Walker forms ice."),
+        "receive-chat" => Unsupported(
+            "The host fills a chat event's recipient list with nobody and ignores changes to it.",
+        ),
+        "natural-health-regen" => Unsupported(
+            "The host's health regain event does not say why health was regained, so natural regeneration cannot be told apart from potions and healing.",
+        ),
+        "enderpearl" | "chorus-fruit-teleport" => {
+            Unsupported("The host's teleport event does not say what caused the teleport.")
+        }
+        "nonplayer-protection-domains" => {
+            Unsupported("Non-player causes are not given protection domains by this port.")
+        }
+        "water-flow" | "lava-flow" => Unsupported(
+            "The host's liquid flow event reports the same block as source and destination, always names water, and is fired after the destination block was already broken.",
+        ),
+        "lava-fire" => Unsupported(
+            "The host's ignite event carries no world or cause, and lava does not fire it.",
+        ),
+        "lightning" => {
+            Unsupported("The host's lightning strike event does not say which world it is in.")
+        }
+        "copper-fade" | "snow-melt" | "ice-melt" | "frosted-ice-melt" | "soil-dry"
+        | "coral-fade" => Unsupported("The host declares a block fade event but never fires it."),
+        "grass-growth" | "mycelium-spread" | "vine-growth" | "rock-growth" | "mushroom-growth"
         | "sculk-growth" => Unsupported(
-            "The public host lacks a classifiable event/world or does not fire this cause. This flag is not currently enforced.",
+            "The host fires its block spread event only for fire, and its sculk bloom event not at all.",
         ),
         "fire-spread" => Partial(
             "Fire spreading and blocks burning are checked. Java's removal of nearby fire after a refused burn is not reproduced.",
@@ -103,10 +124,12 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         "leaf-decay" => Partial(
             "The host's natural leaf-decay event is checked, not every path that destroys leaves.",
         ),
-        "spawn" => {
-            Partial("Used by /rg spawn; automatic player respawn override is not implemented.")
-        }
-        "weather-lock" => Partial("Thunder is mapped to downfall by the v0.1 host API."),
+        "spawn" => Partial(
+            "Used by /rg teleport -s. The host's respawn event cannot change where a player respawns.",
+        ),
+        "weather-lock" => Partial(
+            "The host's player weather has only clear and downfall, so thunder is shown as downfall.",
+        ),
         _ => return None,
     })
 }
