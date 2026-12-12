@@ -60,12 +60,8 @@ const REGION: &str = "region";
 /// is the form used by the checks that are not about one region — claiming, switching
 /// sessions, editing a blacklist.
 #[must_use]
-pub(crate) fn has_plugin_permission(
-    sender: &CommandSender,
-    server: &Arc<Server>,
-    perm: &str,
-) -> bool {
-    granted(sender, server, &format!("{PREFIX}{perm}"))
+pub(crate) async fn has_plugin_permission(sender: &CommandSender, perm: &str) -> bool {
+    granted(sender, &format!("{PREFIX}{perm}")).await
 }
 
 /// Whether `sender` holds op level 3 or above, which is Bukkit's `isOp()`.
@@ -93,18 +89,21 @@ fn is_op(sender: &CommandSender) -> bool {
 /// An explicit grant still wins, and the owner/member split still applies to it: a
 /// non-operator granted `worldguard:region.flag.regions.member.spawn` passes the member
 /// check and fails the owner check exactly as in Java.
-fn granted(sender: &CommandSender, server: &Arc<Server>, node: &str) -> bool {
+async fn granted(sender: &CommandSender, node: &str) -> bool {
     if let Some(player) = sender.as_player()
         && let Some(value) =
             explicit_permission(node, |candidate| player.has_permission_set(candidate))
     {
         return value;
     }
-    sender.has_permission(server, node) || is_op(sender)
+    sender.has_permission(node.to_string()).await || is_op(sender)
 }
 
-// Match the release host's exact, namespace wildcard, then parent traversal order.
-fn explicit_permission(node: &str, lookup: impl Fn(&str) -> Option<bool>) -> Option<bool> {
+// Match the host's exact, namespace wildcard, then parent traversal order.
+pub(crate) fn explicit_permission(
+    node: &str,
+    lookup: impl Fn(&str) -> Option<bool>,
+) -> Option<bool> {
     if let Some(value) = lookup(node) {
         return Some(value);
     }
@@ -176,14 +175,29 @@ fn sender_role(
 ///
 /// The three arms are Java's (`RegionPermissionModel.java:195-204`) and the order is
 /// observable: an owner is offered the `.own.` node before the `.member.` one.
+#[cfg(test)]
 fn pattern_permission(perm: &str, id: &str, role: Role, held: impl Fn(&str) -> bool) -> bool {
+    pattern_nodes(perm, id, role).iter().any(|node| held(node))
+}
+
+/// The nodes `hasPatternPermission` offers, in the order it offers them.
+fn pattern_nodes(perm: &str, id: &str, role: Role) -> Vec<String> {
     let node = |suffix: &str| format!("{PREFIX}{REGION}.{perm}{suffix}{id}");
-    let nodes: Vec<String> = match role {
+    match role {
         Role::Owner => vec![node(".own."), node(".member.")],
         Role::Member => vec![node(".member.")],
         Role::Stranger => vec![node(".")],
-    };
-    nodes.iter().any(|node| held(node))
+    }
+}
+
+/// Whether `sender` holds any of `nodes`, asked in order.
+async fn any_granted(sender: &CommandSender, nodes: Vec<String>) -> bool {
+    for node in nodes {
+        if granted(sender, &node).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `sender` may do `perm` to `region`, port of
@@ -192,7 +206,7 @@ fn pattern_permission(perm: &str, id: &str, role: Role, held: impl Fn(&str) -> b
 /// `perm` is the bare verb Java passes: `select`, `remove`, `addmember`, `flag.regions`.
 /// See the module docs for why the node is built from the id.
 #[must_use]
-pub(crate) fn has_pattern_permission(
+pub(crate) async fn has_pattern_permission(
     sender: &CommandSender,
     server: &Arc<Server>,
     perm: &str,
@@ -203,9 +217,11 @@ pub(crate) fn has_pattern_permission(
     let Some(role) = sender_role(sender, server, region) else {
         return true;
     };
-    pattern_permission(perm, &region.id().to_lowercase(), role, |node| {
-        granted(sender, server, node)
-    })
+    any_granted(
+        sender,
+        pattern_nodes(perm, &region.id().to_lowercase(), role),
+    )
+    .await
 }
 
 /// `maySetFlag`: `hasPatternPermission` over `flag.regions`.
@@ -216,12 +232,12 @@ pub(crate) fn has_pattern_permission(
 /// `worldguard.region.flag.<flag>.<id>`. Reproduced as-is: an operator's existing
 /// permissions file has to keep working.
 #[must_use]
-pub(crate) fn may_set_flag(
+pub(crate) async fn may_set_flag(
     sender: &CommandSender,
     server: &Arc<Server>,
     region: &Arc<ProtectedRegion>,
 ) -> bool {
-    has_pattern_permission(sender, server, "flag.regions", region)
+    has_pattern_permission(sender, server, "flag.regions", region).await
 }
 
 /// The value-specific `maySetFlag` with the node lookup handed in, i.e. [`pattern_permission`]
@@ -230,6 +246,7 @@ pub(crate) fn may_set_flag(
 /// There is **no** fallback here to the bare flag node or to `flag.regions`: a sender
 /// holding only `flag.regions.<id>` cannot set a flag to a value at all, which is the entire
 /// difference between this overload and [`may_set_flag`].
+#[cfg(test)]
 fn flag_value_permission(
     flag_name: &str,
     value: Option<&str>,
@@ -316,7 +333,7 @@ const UNSET: &str = "unset";
 /// checks the permission at `:572` before `setFlag` has parsed it into a `FlagValue` at
 /// `:600`. `None` is both "remove this flag" and Java's `-e`.
 #[must_use]
-pub(crate) fn may_set_flag_with_value(
+pub(crate) async fn may_set_flag_with_value(
     sender: &CommandSender,
     server: &Arc<Server>,
     region: &Arc<ProtectedRegion>,
@@ -326,13 +343,15 @@ pub(crate) fn may_set_flag_with_value(
     let Some(role) = sender_role(sender, server, region) else {
         return true;
     };
-    flag_value_permission(
-        flag_name,
-        value,
-        &region.id().to_lowercase(),
-        role,
-        |node| granted(sender, server, node),
+    any_granted(
+        sender,
+        pattern_nodes(
+            &flag_value_node(flag_name, value),
+            &region.id().to_lowercase(),
+            role,
+        ),
     )
+    .await
 }
 
 /// `maySetParent`: the permission has to hold for the child *and* for the parent.
@@ -340,14 +359,19 @@ pub(crate) fn may_set_flag_with_value(
 /// Java spells it as two separate checks and lets the parent be absent, which is how
 /// `/rg setparent <id>` with no parent detaches.
 #[must_use]
-pub(crate) fn may_set_parent(
+pub(crate) async fn may_set_parent(
     sender: &CommandSender,
     server: &Arc<Server>,
     child: &Arc<ProtectedRegion>,
     parent: Option<&Arc<ProtectedRegion>>,
 ) -> bool {
-    has_pattern_permission(sender, server, "setparent", child)
-        && parent.is_none_or(|parent| has_pattern_permission(sender, server, "setparent", parent))
+    if !has_pattern_permission(sender, server, "setparent", child).await {
+        return false;
+    }
+    match parent {
+        Some(parent) => has_pattern_permission(sender, server, "setparent", parent).await,
+        None => true,
+    }
 }
 
 #[cfg(test)]

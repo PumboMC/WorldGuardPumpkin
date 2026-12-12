@@ -75,7 +75,7 @@ fn decode_edit(mut input: &[u8]) -> Result<EditRequest, String> {
 }
 
 /// Authenticated WorldEdit-only IPC, checked again for every actual block write.
-pub fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
+pub async fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
     let request = decode_edit(message)?;
     let platform = crate::platform();
     let server = platform.server();
@@ -90,7 +90,7 @@ pub fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
         })
         .ok_or("Unknown edit world")?;
     let world = crate::player::world_resource_name(&world);
-    let player = crate::player::PumpkinPlayer::new(handle, server);
+    let player = crate::player::PumpkinPlayer::resolved(handle, server).await;
     let bypass = crate::sessions().has_bypass_for(player.unique_id(), &world, || {
         platform.check_bypass(&player, &world)
     });
@@ -288,11 +288,12 @@ fn decode_selection(message: &[u8]) -> Result<Option<Selection>, String> {
 /// Returns `Ok(None)` when the player has no selection, and `Err` when the
 /// exchange itself failed — WorldEdit is missing, refuses to answer, or speaks a
 /// different protocol version.
-pub fn player_selection(player: &str) -> Result<Option<Selection>, String> {
+pub async fn player_selection(player: &str) -> Result<Option<Selection>, String> {
     let request = encode_selection_request(player);
     // `Result<Result<..>, ()>`: the outer error is a transport failure (no such
     // plugin), the inner is the recipient's own answer.
-    let answer = ipc::send_ipc_message(WORLDEDIT, &request)
+    let answer = ipc::send_ipc_message(WORLDEDIT.to_string(), request)
+        .await
         .map_err(|_| format!("{WORLDEDIT} is not available"))?
         .map_err(|problem| format!("{WORLDEDIT} refused the request: {problem}"))?;
     decode_selection(&answer)
@@ -304,14 +305,15 @@ pub fn player_selection(player: &str) -> Result<Option<Selection>, String> {
 /// maximum is exclusive and WorldEdit's is inclusive, but `WorldEditRegionConverter`
 /// passes it through untouched, and reproducing that is what keeps
 /// `/rg select spawn && /rg claim` round-tripping to `spawn`.
-pub fn set_player_selection(
+pub async fn set_player_selection(
     player: &str,
     world: &str,
     min: (i32, i32, i32),
     max: (i32, i32, i32),
 ) -> Result<(), String> {
     let request = encode_set_selection_request(player, world, min, max);
-    let answer = ipc::send_ipc_message(WORLDEDIT, &request)
+    let answer = ipc::send_ipc_message(WORLDEDIT.to_string(), request)
+        .await
         .map_err(|_| format!("{WORLDEDIT} is not available"))?
         .map_err(|problem| format!("{WORLDEDIT} refused the request: {problem}"))?;
 

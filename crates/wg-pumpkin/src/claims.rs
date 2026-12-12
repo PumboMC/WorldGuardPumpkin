@@ -41,11 +41,11 @@ fn config_of(sender: &CommandSender) -> Arc<wg_core::config::WorldConfiguration>
 /// Port of `RegionCommandsBase#checkRegionFromSelection`. Both `claim` and `define` want
 /// exactly this, and neither adds a block to either corner: WorldGuard's regions are
 /// inclusive on both ends, the same as a WorldEdit selection.
-fn region_from_selection(
+async fn region_from_selection(
     sender: &CommandSender,
     id: &str,
 ) -> Result<Arc<ProtectedRegion>, CommandError> {
-    let (min, max) = selection_bounds(sender)?;
+    let (min, max) = selection_bounds(sender).await?;
     ProtectedRegion::cuboid(id, min, max)
         .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))
 }
@@ -58,10 +58,10 @@ fn region_from_selection(
 /// accepts a cuboid or a polygon there (`RegionCommandsBase.java:319-329`); a polygonal
 /// selection is reduced to its bounding box, which is the one place this port is looser
 /// than Java and it is left as it was rather than grown here.
-pub(crate) fn selection_bounds(
+pub(crate) async fn selection_bounds(
     sender: &CommandSender,
 ) -> Result<(BlockVector3, BlockVector3), CommandError> {
-    let selection = selection_of(sender)?;
+    let selection = selection_of(sender).await?;
     let ((x0, y0, z0), (x1, y1, z1)) = selection.cuboid_bounds();
     Ok((BlockVector3::new(x0, y0, z0), BlockVector3::new(x1, y1, z1)))
 }
@@ -103,7 +103,7 @@ fn check_region_does_not_exist(
 pub struct Claim;
 
 impl CommandHandler for Claim {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -115,8 +115,7 @@ impl CommandHandler for Claim {
             .ok_or_else(|| CommandError::CommandFailed(legacy("A player is expected.")))?;
 
         // `mayClaim`, a plain plugin node rather than a per-region pattern.
-        let host = crate::platform().server();
-        if !crate::perms::has_plugin_permission(&sender, &host, "region.claim") {
+        if !crate::perms::has_plugin_permission(&sender, "region.claim").await {
             return fail(NO_PERMISSION);
         }
 
@@ -127,11 +126,11 @@ impl CommandHandler for Claim {
 
         let manager = manager_of(&sender)?;
         check_region_does_not_exist(&manager, &id, false)?;
-        let region = region_from_selection(&sender, &id)?;
+        let region = region_from_selection(&sender, &id).await?;
 
         let config = config_of(&sender);
         // `mayClaimRegionsUnbounded`, which skips both the count and the volume.
-        let unbounded = crate::perms::has_plugin_permission(&sender, &host, "region.unlimited");
+        let unbounded = crate::perms::has_plugin_permission(&sender, "region.unlimited").await;
 
         if !unbounded {
             // Pumpkin has no permission groups, so this is always the plain default. It is
@@ -213,7 +212,7 @@ impl CommandHandler for Claim {
 pub struct Define;
 
 impl CommandHandler for Define {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -222,8 +221,7 @@ impl CommandHandler for Define {
         warn_about_save_failures(&sender);
 
         // `mayDefine`, which is a plain plugin permission rather than a per-region pattern.
-        let host = crate::platform().server();
-        if !crate::perms::has_plugin_permission(&sender, &host, "region.define") {
+        if !crate::perms::has_plugin_permission(&sender, "region.define").await {
             return fail(NO_PERMISSION);
         }
 
@@ -237,7 +235,7 @@ impl CommandHandler for Define {
         // refusal: reaching `/rg define` on a name that exists means the shape is what is
         // wrong.
         check_region_does_not_exist(&manager, &id, true)?;
-        let region = region_from_selection(&sender, &id)?;
+        let region = region_from_selection(&sender, &id).await?;
 
         for name in owners_of(&args) {
             region.update_owners(|owners| {

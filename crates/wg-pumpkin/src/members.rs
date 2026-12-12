@@ -198,7 +198,7 @@ fn missing_names_message(owners: bool, add: bool) -> &'static str {
 /// writing them once is what keeps the four permission checks and the four messages from
 /// drifting apart — which is how the remove pair came to be missing a check the add pair
 /// had.
-fn apply(
+async fn apply(
     sender: &CommandSender,
     server: &Arc<Server>,
     args: &ConsumedArgs,
@@ -222,7 +222,7 @@ fn apply(
         (false, true) => "removeowner",
         (false, false) => "removemember",
     };
-    if !crate::perms::has_pattern_permission(sender, server, perm, &region) {
+    if !crate::perms::has_pattern_permission(sender, server, perm, &region).await {
         return fail(crate::region_ops::NO_PERMISSION);
     }
 
@@ -238,13 +238,13 @@ fn apply(
     };
 
     if owners && add {
-        check_owner_limit(sender, server, &manager, &wanted)?;
+        check_owner_limit(sender, server, &manager, &wanted).await?;
         if !has_owner_in_chain(&region)
             && !crate::perms::has_plugin_permission(
                 sender,
-                server,
                 &format!("region.addowner.unclaimed.{}", region.id().to_lowercase()),
             )
+            .await
         {
             return fail(crate::region_ops::NO_PERMISSION);
         }
@@ -291,7 +291,7 @@ fn has_owner_in_chain(region: &Arc<ProtectedRegion>) -> bool {
 /// `worldguard.region.unlimited`, and the world's `max-region-count` is not negative while
 /// the sender already holds at least that many regions. Failing all four is
 /// `You already own the maximum allowed amount of regions.`
-fn check_owner_limit(
+async fn check_owner_limit(
     sender: &CommandSender,
     server: &Arc<Server>,
     manager: &RegionManager,
@@ -307,7 +307,7 @@ fn check_owner_limit(
         return Ok(());
     }
 
-    if crate::perms::has_plugin_permission(sender, server, "region.unlimited") {
+    if crate::perms::has_plugin_permission(sender, "region.unlimited").await {
         return Ok(());
     }
 
@@ -332,14 +332,14 @@ fn check_owner_limit(
 pub struct AddMember;
 
 impl CommandHandler for AddMember {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, false, true)
+        apply(&sender, &server, &args, false, true).await
     }
 }
 
@@ -349,14 +349,14 @@ impl CommandHandler for AddMember {
 pub struct AddOwner;
 
 impl CommandHandler for AddOwner {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, true, true)
+        apply(&sender, &server, &args, true, true).await
     }
 }
 
@@ -366,14 +366,14 @@ impl CommandHandler for AddOwner {
 pub struct RemoveMember;
 
 impl CommandHandler for RemoveMember {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, false, false)
+        apply(&sender, &server, &args, false, false).await
     }
 }
 
@@ -383,14 +383,14 @@ impl CommandHandler for RemoveMember {
 pub struct RemoveOwner;
 
 impl CommandHandler for RemoveOwner {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         server: Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let server = Arc::new(server);
-        apply(&sender, &server, &args, true, false)
+        apply(&sender, &server, &args, true, false).await
     }
 }
 

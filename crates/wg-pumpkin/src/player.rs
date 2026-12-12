@@ -4,9 +4,20 @@
 //! Java version). Pumpkin's `player` resource is a WIT handle, so every method
 //! here is a forwarding call plus whatever conversion the two type systems need.
 //!
-//! Status and entity accessors use the Pumpkin v0.1 plugin API.
+//! Status and entity accessors use the Pumpkin v0.2 plugin API.
+//!
+//! ## Permissions
+//!
+//! `wg-core` asks permission questions synchronously, but the host answers them
+//! asynchronously (it fires `PlayerPermissionCheckEvent` so permission plugins
+//! can override the result). A [`PumpkinPlayer`] therefore carries answers that
+//! were awaited before `wg-core` was entered: [`PumpkinPlayer::resolved`]
+//! awaits [`PREFETCHED`]. A node that was not awaited is answered from the
+//! player's explicit grants and the registered default, which is the host's
+//! own answer before any permission plugin changes it.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use pumpkin_plugin_api::player::Player;
 use pumpkin_plugin_api::server::Server;
@@ -16,15 +27,31 @@ use wg_core::local_player::{Actor, GameMode, LocalPlayer, WeatherType};
 use wg_core::text::TextComponent;
 use wg_core::util::locations::Location;
 
+/// The nodes `wg-core` may ask about while handling an event for a player.
+pub(crate) const PREFETCHED: [&str; 2] = [crate::nodes::BYPASS, "worldguard.god.override-regions"];
+
 pub(crate) fn receives_notifications(player: &Player) -> bool {
     player
-        .has_permission_set("worldguard:notify")
-        .or_else(|| player.has_permission_set("worldguard.notify"))
+        .has_permission_set("worldguard.notify")
+        .or_else(|| explicit_or_default(player, "worldguard:notify"))
         .unwrap_or_else(|| {
-            player.has_permission("worldguard:notify")
-                || player.has_permission("worldguard.notify")
-                || player.get_permission_level()
-                    >= pumpkin_plugin_api::permission::PermissionLevel::Three
+            player.get_permission_level() >= pumpkin_plugin_api::permission::PermissionLevel::Three
+        })
+}
+
+/// The host's permission answer without the permission-check event: explicit
+/// grants with the host's wildcard walk, then the registered default.
+fn explicit_or_default(player: &Player, node: &str) -> Option<bool> {
+    crate::perms::explicit_permission(node, |candidate| player.has_permission_set(candidate))
+        .or_else(|| {
+            crate::nodes::registered_default(node).map(|default| {
+                use pumpkin_plugin_api::permission::PermissionDefault;
+                match default {
+                    PermissionDefault::Allow => true,
+                    PermissionDefault::Deny => false,
+                    PermissionDefault::Op(level) => player.get_permission_level() >= level,
+                }
+            })
         })
 }
 
@@ -93,12 +120,41 @@ pub struct PumpkinPlayer {
     player: Player,
     /// `Server` is a WIT handle and is not `Clone`, so it is shared by `Arc`.
     server: Arc<Server>,
+    /// Permission answers awaited from the host before entering `wg-core`.
+    permissions: Mutex<HashMap<String, bool>>,
 }
 
 impl PumpkinPlayer {
-    /// Wrap a Pumpkin player handle.
+    /// Wrap a Pumpkin player handle without awaiting any permission.
     pub fn new(player: Player, server: Arc<Server>) -> Self {
-        Self { player, server }
+        Self {
+            player,
+            server,
+            permissions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Wrap a handle and await the [`PREFETCHED`] nodes.
+    pub async fn resolved(player: Player, server: Arc<Server>) -> Self {
+        let wrapped = Self::new(player, server);
+        wrapped.resolve(&PREFETCHED).await;
+        wrapped
+    }
+
+    /// Await the host's answer for each of `nodes` and keep it.
+    pub async fn resolve(&self, nodes: &[&str]) {
+        for node in nodes {
+            let granted = self.player.has_permission(node.to_string()).await;
+            self.permissions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(node.to_string(), granted);
+        }
+    }
+
+    /// A second, owned handle to the same player, for a spawned host call.
+    fn owned_handle(&self) -> Option<Player> {
+        self.server.get_player_by_uuid(self.player.get_id())
     }
 
     /// Take the handle back.
@@ -149,7 +205,15 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn has_permission(&self, permission: &str) -> bool {
-        self.player.has_permission(permission)
+        if let Some(granted) = self
+            .permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(permission)
+        {
+            return *granted;
+        }
+        explicit_or_default(&self.player, permission).unwrap_or(false)
     }
 
     fn has_group(&self, group: &str) -> bool {
@@ -172,33 +236,38 @@ impl LocalPlayer for PumpkinPlayer {
             BedrockDisconnectReason, BedrockKickOptions, JavaKickOptions, SocketTeardownPolicy,
         };
         if let Some(java) = self.player.as_java() {
-            java.kick(JavaKickOptions {
+            let options = JavaKickOptions {
                 reason: legacy(message),
                 log_to_console: true,
                 teardown_policy: SocketTeardownPolicy::Graceful,
-            });
+            };
+            crate::spawn(async move { java.kick(options).await });
         } else if let Some(bedrock) = self.player.as_bedrock() {
-            bedrock.kick(&BedrockKickOptions {
+            let options = BedrockKickOptions {
                 reason: BedrockDisconnectReason::Kicked,
                 message: message.to_string(),
                 skip_message: false,
                 filtered_message: String::new(),
                 log_to_console: true,
                 teardown_policy: SocketTeardownPolicy::Graceful,
-            });
+            };
+            crate::spawn(async move { bedrock.kick(options).await });
         }
     }
 
     fn ban(&self, message: &str) {
-        self.player
-            .ban(pumpkin_plugin_api::player::BanPlayerOptions {
-                reason: Some(legacy(message)),
-                source: Some("WorldGuard".to_string()),
-                expires_at_utc: None,
-                duration_seconds: None,
-                kick_if_online: true,
-                log_to_console: true,
-            });
+        let Some(player) = self.owned_handle() else {
+            return;
+        };
+        let options = pumpkin_plugin_api::player::BanPlayerOptions {
+            reason: Some(legacy(message)),
+            source: Some("WorldGuard".to_string()),
+            expires_at_utc: None,
+            duration_seconds: None,
+            kick_if_online: true,
+            log_to_console: true,
+        };
+        crate::spawn(async move { player.ban(options).await });
     }
 
     fn health(&self) -> f64 {
@@ -218,7 +287,11 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn set_food_level(&self, level: i32) {
-        self.player.set_food_level(level.clamp(0, 20) as u8);
+        let Some(player) = self.owned_handle() else {
+            return;
+        };
+        let level = level.clamp(0, 20) as u8;
+        crate::spawn(async move { player.set_food_level(level).await });
     }
 
     fn saturation(&self) -> f64 {
@@ -304,25 +377,36 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn set_game_mode(&self, mode: GameMode) {
-        self.player.set_gamemode(to_pumpkin_gamemode(mode));
+        let Some(player) = self.owned_handle() else {
+            return;
+        };
+        let mode = to_pumpkin_gamemode(mode);
+        crate::spawn(async move {
+            player.set_gamemode(mode).await;
+        });
     }
 
     fn teleport(&self, location: &Location, success: Option<&str>, fail: Option<&str>) {
-        let Some(world) = world_by_name(&self.server, &location.extent) else {
+        let (Some(world), Some(player)) = (
+            world_by_name(&self.server, &location.extent),
+            self.owned_handle(),
+        ) else {
             if let Some(fail) = fail {
                 self.print_raw(fail);
             }
             return;
         };
-        self.player.teleport(
-            (location.x, location.y, location.z),
-            Some(location.yaw),
-            Some(location.pitch),
-            world,
-        );
-        if let Some(success) = success {
-            self.print_raw(success);
-        }
+        let position = (location.x, location.y, location.z);
+        let (yaw, pitch) = (location.yaw, location.pitch);
+        let success = success.map(legacy);
+        crate::spawn(async move {
+            player
+                .teleport(position, Some(yaw), Some(pitch), world)
+                .await;
+            if let Some(success) = success {
+                player.send_system_message(success, false);
+            }
+        });
     }
 
     fn print_raw(&self, message: &str) {

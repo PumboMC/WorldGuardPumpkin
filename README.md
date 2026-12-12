@@ -4,7 +4,7 @@ A Pumpkin port of [WorldGuard](https://github.com/EngineHub/WorldGuard), with re
 
 ## Installation
 
-Built for Pumpkin **0.2.1+26.3-26.51**. Install `wg_pumpkin.wasm` alongside a compatible WorldEdit for Pumpkin build.
+Built for Pumpkin **0.3.0+26.4-26.70** (plugin API v0.2). Install `wg_pumpkin.wasm` alongside a compatible WorldEdit for Pumpkin build.
 
 ## Features
 

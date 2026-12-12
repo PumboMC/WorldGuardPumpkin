@@ -12,16 +12,11 @@ description = "WorldGuard for PumpkinMC: region-based building protection, as a 
 crate-type = ["cdylib"]
 
 [dependencies]
-# Paths are relative to this file (`<repo>/crates/wg-pumpkin`), so they point
-# at a Pumpkin checkout that is a sibling of this repository. Override with
-# `--config 'dependencies...'` or by editing these two paths if yours differs.
-pumpkin-plugin-api = { path = "../../../Pumpkin-release/crates/pumpkin-plugin-api" }
+# Pumpkin 0.3.0+26.4-26.70, plugin API v0.2 (`pumpkin:plugin@0.2.0`).
+pumpkin-plugin-api = { git = "https://github.com/Pumpkin-MC/Pumpkin", rev = "6f6321a824462476d958f854b29c11bf005e6993" }
+# The SDK's own version, with `spawn_local` enabled, so synchronous `wg-core`
+# callbacks can start host calls that the v0.2 API made async.
+wit-bindgen = { version = "0.64.1", default-features = false, features = ["async-spawn"] }
 wg-core = { path = "../wg-core" }
 uuid.workspace = true
 
-[package.metadata.component]
-# Target the public Pumpkin 0.2.1+26.3-26.51 release (24 October 2026).
-# Pumpkin-release must be commit 224f9f8144ca53a8d0800acb87607d714196e2a6,
-# with v0.1 WIT tree 5aeec84177a489e920a22532e5aff2b5f9279c1b.
-# Do not build against upstream HEAD: the SDK and server WIT must match.
-target = { path = "../../../Pumpkin-release/crates/pumpkin-plugin-wit/v0.1" }

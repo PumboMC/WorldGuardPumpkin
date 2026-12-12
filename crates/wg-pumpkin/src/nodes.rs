@@ -212,6 +212,14 @@ fn default_for(node: &str) -> PermissionDefault {
     }
 }
 
+/// The default the host falls back to for `node`, if this plugin registered it.
+#[must_use]
+pub fn registered_default(node: &str) -> Option<PermissionDefault> {
+    ALL.iter()
+        .any(|(registered, _)| *registered == node)
+        .then(|| default_for(node))
+}
+
 /// Register one node, reporting whether it is live.
 ///
 /// Returns `Err("Permission ... is already registered")` when the plugin is

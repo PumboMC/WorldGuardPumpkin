@@ -1,8 +1,7 @@
 # Protection coverage
 
-Target: Pumpkin `0.2.1+26.3-26.51`, commit
-`224f9f8144ca53a8d0800acb87607d714196e2a6`, WIT v0.1 tree
-`5aeec84177a489e920a22532e5aff2b5f9279c1b`.
+Target: Pumpkin `0.3.0+26.4-26.70`, commit
+`6f6321a824462476d958f854b29c11bf005e6993`, plugin WIT `pumpkin:plugin@0.2.0`.
 
 This port is not a complete production protection boundary. A saved flag is not
 proof of enforcement. The helper marks known gaps visibly; its diagnostic source

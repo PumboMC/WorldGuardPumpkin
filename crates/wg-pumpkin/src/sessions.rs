@@ -2,15 +2,10 @@
 
 use std::sync::{Arc, OnceLock};
 
-use pumpkin_plugin_api::events::player::{
-    player_change_world::PlayerChangeWorldEvent, player_leave::PlayerLeaveEvent,
-    player_move::PlayerMoveEvent, player_teleport::PlayerTeleportEvent,
+use pumpkin_plugin_api::events::{
+    EventHandler, EventPriority, EventRef, PlayerChangeWorldEvent, PlayerLeaveEvent,
+    PlayerMoveEvent, PlayerTeleportEvent,
 };
-use pumpkin_plugin_api::events::{EventHandler, EventPriority};
-use pumpkin_plugin_api::events_wit::{
-    PlayerChangeWorldEventData, PlayerLeaveEventData, PlayerMoveEventData, PlayerTeleportEventData,
-};
-use pumpkin_plugin_api::scheduler::SchedulerExt;
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::local_player::LocalPlayer;
 use wg_core::platform::WorldGuardPlatform;
@@ -22,36 +17,36 @@ use crate::player::PumpkinPlayer;
 
 static TASK: OnceLock<u32> = OnceLock::new();
 
-fn wrap(player: &pumpkin_plugin_api::player::Player) -> Option<Arc<dyn LocalPlayer>> {
+/// A second handle to `player`, with the permissions sessions ask about.
+async fn wrap(player: &pumpkin_plugin_api::player::Player) -> Option<Arc<dyn LocalPlayer>> {
     let server = crate::platform().server();
-    server
-        .get_player_by_uuid(player.get_id())
-        .map(|handle| Arc::new(PumpkinPlayer::new(handle, server)) as Arc<dyn LocalPlayer>)
+    let handle = server.get_player_by_uuid(player.get_id())?;
+    Some(Arc::new(PumpkinPlayer::resolved(handle, server).await) as Arc<dyn LocalPlayer>)
 }
 
-pub fn register(context: &Context) -> pumpkin_plugin_api::Result<()> {
-    context.register_event_handler::<PlayerMoveEvent, _>(OnMove, EventPriority::High, true)?;
-    context.register_event_handler::<PlayerLeaveEvent, _>(OnLeave, EventPriority::Normal, true)?;
-    context.register_event_handler::<PlayerTeleportEvent, _>(
-        OnTeleport,
-        EventPriority::High,
-        true,
-    )?;
+pub fn register(context: &Context) {
+    context.register_event_handler::<PlayerMoveEvent, _>(OnMove, EventPriority::High, true);
+    context.register_event_handler::<PlayerLeaveEvent, _>(OnLeave, EventPriority::Normal, true);
+    context.register_event_handler::<PlayerTeleportEvent, _>(OnTeleport, EventPriority::High, true);
     context.register_event_handler::<PlayerChangeWorldEvent, _>(
         OnChangeWorld,
         EventPriority::High,
         true,
-    )?;
-    let _ = TASK.set(context.schedule_repeating_task(1, RUN_DELAY_TICKS, tick));
-    Ok(())
+    );
+    let _ = TASK.set(pumpkin_plugin_api::scheduler::schedule_repeating_task(
+        1,
+        RUN_DELAY_TICKS,
+        tick,
+    ));
 }
 
-fn tick(server: Server) {
+async fn tick(server: Server) {
     let platform = crate::platform();
     let guard = Guard::new(&platform);
     let manager = crate::sessions();
     for handle in server.get_all_players() {
-        let player: Arc<dyn LocalPlayer> = Arc::new(PumpkinPlayer::new(handle, platform.server()));
+        let player: Arc<dyn LocalPlayer> =
+            Arc::new(PumpkinPlayer::resolved(handle, platform.server()).await);
         let session = manager.get(&player);
         let location = player.location();
         let set = guard.regions(&location);
@@ -74,12 +69,12 @@ fn tick(server: Server) {
 
 struct OnMove;
 
-fn test_move(
+async fn test_move(
     handle: &pumpkin_plugin_api::player::Player,
     destination: Location,
     move_type: MoveType,
 ) -> bool {
-    let Some(player) = wrap(handle) else {
+    let Some(player) = wrap(handle).await else {
         return true;
     };
     let guard = Guard::new(&crate::platform());
@@ -114,90 +109,85 @@ fn test_move(
 }
 
 impl EventHandler<PlayerMoveEvent> for OnMove {
-    fn handle(&self, _server: Server, mut event: PlayerMoveEventData) -> PlayerMoveEventData {
-        if event.cancelled {
-            return event;
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerMoveEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
         }
-        let (x, y, z) = event.to_position;
+        let (x, y, z) = data.to_position;
         let destination = Location::new(
-            crate::player::world_resource_name(&event.player.get_world()),
+            crate::player::world_resource_name(&data.player.get_world()),
             x,
             y,
             z,
         );
-        event.cancelled = !test_move(&event.player, destination, MoveType::Move);
-        event
+        if !test_move(&data.player, destination, MoveType::Move).await {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
 struct OnTeleport;
 
 impl EventHandler<PlayerTeleportEvent> for OnTeleport {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: PlayerTeleportEventData,
-    ) -> PlayerTeleportEventData {
-        if !event.cancelled {
-            let (x, y, z) = event.to_position;
-            let destination = Location::new(
-                crate::player::world_resource_name(&event.player.get_world()),
-                x,
-                y,
-                z,
-            );
-            event.cancelled = !test_move(&event.player, destination, MoveType::Teleport);
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerTeleportEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
         }
-        event
+        let (x, y, z) = data.to_position;
+        let destination = Location::new(
+            crate::player::world_resource_name(&data.player.get_world()),
+            x,
+            y,
+            z,
+        );
+        if !test_move(&data.player, destination, MoveType::Teleport).await {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
 struct OnChangeWorld;
 
 impl EventHandler<PlayerChangeWorldEvent> for OnChangeWorld {
-    fn handle(
-        &self,
-        _server: Server,
-        mut event: PlayerChangeWorldEventData,
-    ) -> PlayerChangeWorldEventData {
-        if !event.cancelled {
-            let (x, y, z) = event.position;
-            let destination = Location::new(
-                crate::player::world_resource_name(&event.new_world),
-                x,
-                y,
-                z,
-            );
-            event.cancelled = !test_move(&event.player, destination, MoveType::Teleport);
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerChangeWorldEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
         }
-        event
+        let (x, y, z) = data.position;
+        let destination =
+            Location::new(crate::player::world_resource_name(&data.new_world), x, y, z);
+        if !test_move(&data.player, destination, MoveType::Teleport).await {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
 struct OnLeave;
 
 impl EventHandler<PlayerLeaveEvent> for OnLeave {
-    fn handle(&self, _server: Server, event: PlayerLeaveEventData) -> PlayerLeaveEventData {
-        let PlayerLeaveEventData {
-            player,
-            leave_message,
-            cancelled,
-        } = event;
-        let player = Arc::new(PumpkinPlayer::new(player, crate::platform().server()));
-        let local: Arc<dyn LocalPlayer> = player.clone();
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerLeaveEvent>) {
+        let Ok(data) = event.get() else {
+            return;
+        };
+        let local: Arc<dyn LocalPlayer> =
+            Arc::new(PumpkinPlayer::new(data.player, crate::platform().server()));
         if let Some(session) = crate::sessions().get_if_present(&local)
             && session.is_initialized()
         {
             let guard = Guard::new(&crate::platform());
             session.uninitialize(&local, guard.regions(&local.location()).as_ref());
-        }
-        drop(local);
-        PlayerLeaveEventData {
-            player: Arc::try_unwrap(player)
-                .expect("session cleanup does not retain the player")
-                .into_handle(),
-            leave_message,
-            cancelled,
         }
     }
 }

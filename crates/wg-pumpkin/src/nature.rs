@@ -1,13 +1,13 @@
-//! Nature events supported by the pinned host. Worldless events are only
-//! evaluated when exactly one world is loaded. Unclassifiable events are left
+//! Nature events supported by the pinned host. Unclassifiable events are left
 //! untouched rather than combining unrelated flags.
 
 use std::sync::Arc;
 
 use pumpkin_plugin_api::Server;
-use pumpkin_plugin_api::events::EventHandler;
-use pumpkin_plugin_api::events::block::*;
-use pumpkin_plugin_api::events_wit::*;
+use pumpkin_plugin_api::events::{
+    BlockBurnEvent, BlockFormEvent, BlockGrowEvent, BlockSpreadEvent, EventHandler, EventRef,
+    LeavesDecayEvent, MoistureChangeEvent,
+};
 use wg_core::protection::ApplicableRegionSet;
 use wg_core::protection::flags::Flag;
 use wg_core::protection::flags::builtin;
@@ -27,33 +27,35 @@ fn nature_allowed(regions: &dyn ApplicableRegionSet, flag: &Arc<dyn Flag>) -> bo
 macro_rules! block_guard {
     (
         $(#[$meta:meta])*
-        $name:ident, $event:ty, $data:ty, $at:ident,
+        $name:ident, $event:ty, $at:ident,
         position: $position:expr,
-        world: |$guard:ident| $world:expr,
         flags: [$($flag:expr),+ $(,)?]
     ) => {
         $(#[$meta])*
         pub struct $name;
 
         impl EventHandler<$event> for $name {
-            fn handle(&self, _server: Server, mut event: $data) -> $data {
-                let platform = crate::platform();
-                let $guard = Guard::new(&platform);
-                // Borrowed, not moved: the record is rebuilt by writing cancelled back.
-                let $at = &event;
+            async fn handle(&self, _server: Server, event: EventRef<'_, $event>) {
+                let Ok(mut data) = event.get() else {
+                    return;
+                };
+                if data.cancelled {
+                    return;
+                }
+                let guard = Guard::new(&crate::platform());
+                let $at = &data;
                 let position = $position;
-                let Some(world) = $world else { return event; };
                 let location = crate::events::block_location(
-                    &world,
+                    &crate::player::world_resource_name(&$at.target_world),
                     position.x,
                     position.y,
                     position.z,
                 );
-                let regions = $guard.regions(&location);
+                let regions = guard.regions(&location);
                 if $( !nature_allowed(regions.as_ref(), &$flag) )||+ {
-                    event.cancelled = true;
+                    data.cancelled = true;
+                    let _ = event.set(data);
                 }
-                event
             }
         }
     };
@@ -61,17 +63,15 @@ macro_rules! block_guard {
 
 // At the pinned host revision the sole form call site is basalt from lava.
 block_guard!(
-    OnBlockForm, BlockFormEvent, BlockFormEventData, e,
+    OnBlockForm, BlockFormEvent, e,
     position: e.block_pos,
-    world: |g| g.default_world(),
     flags: [builtin::LAVA_HARDEN]
 );
 
 // The host fires this before replacing a burning block and respects cancellation.
 block_guard!(
-    OnBlockBurn, BlockBurnEvent, BlockBurnEventData, e,
+    OnBlockBurn, BlockBurnEvent, e,
     position: e.block_pos,
-    world: |_g| Some(crate::player::world_resource_name(&e.target_world)),
     flags: [builtin::FIRE_SPREAD]
 );
 
@@ -80,18 +80,15 @@ block_guard!(
     /// growing is not a region flag.
     OnBlockGrow,
     BlockGrowEvent,
-    BlockGrowEventData,
     e,
     position: e.block_pos,
-    world: |_g| Some(crate::player::world_resource_name(&e.target_world)),
     flags: [builtin::CROP_GROWTH]
 );
 
 // At the pinned host revision the sole spread call site spreads fire.
 block_guard!(
-    OnBlockSpread, BlockSpreadEvent, BlockSpreadEventData, e,
+    OnBlockSpread, BlockSpreadEvent, e,
     position: e.target_pos,
-    world: |_g| Some(crate::player::world_resource_name(&e.target_world)),
     flags: [builtin::FIRE_SPREAD]
 );
 
@@ -99,10 +96,8 @@ block_guard!(
     /// Port of `WorldGuardBlockListener#onLeavesDecay`.
     OnLeavesDecay,
     LeavesDecayEvent,
-    LeavesDecayEventData,
     e,
     position: e.block_pos,
-    world: |_g| Some(crate::player::world_resource_name(&e.target_world)),
     flags: [builtin::LEAF_DECAY]
 );
 
@@ -110,10 +105,8 @@ block_guard!(
     /// Port of `WorldGuardBlockListener#onMoistureChange`, which covers farmland drying out.
     OnMoistureChange,
     MoistureChangeEvent,
-    MoistureChangeEventData,
     e,
     position: e.block_pos,
-    world: |_g| Some(crate::player::world_resource_name(&e.target_world)),
     flags: [builtin::MOISTURE_CHANGE]
 );
 

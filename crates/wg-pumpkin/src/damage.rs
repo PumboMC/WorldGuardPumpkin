@@ -27,17 +27,9 @@
 use std::sync::Arc;
 
 use pumpkin_plugin_api::Server;
-use pumpkin_plugin_api::events::EventHandler;
-use pumpkin_plugin_api::events::EventPriority;
-use pumpkin_plugin_api::events::entity::{
-    entity_change_block::EntityChangeBlockEvent, entity_damage::EntityDamageEvent,
-    entity_damage_by_block::EntityDamageByBlockEvent,
-    entity_damage_by_entity::EntityDamageByEntityEvent,
-};
-use pumpkin_plugin_api::events::player::player_bed::PlayerBedEnterEvent;
-use pumpkin_plugin_api::events_wit::{
-    EntityChangeBlockEventData, EntityDamageByBlockEventData, EntityDamageByEntityEventData,
-    EntityDamageEventData, PlayerBedEnterEventData,
+use pumpkin_plugin_api::events::{
+    EntityChangeBlockEvent, EntityDamageByBlockEvent, EntityDamageByEntityEvent, EntityDamageEvent,
+    EventHandler, EventPriority, EventRef, PlayerBedEnterEvent,
 };
 use wg_core::local_player::LocalPlayer;
 use wg_core::protection::ApplicableRegionSet;
@@ -49,7 +41,7 @@ use crate::player::PumpkinPlayer;
 /// Register additional listeners; the existing damage and bed handlers remain
 /// registered by the caller and must not be registered a second time.
 pub fn register(context: &pumpkin_plugin_api::Context) {
-    let _ = context.register_event_handler::<EntityChangeBlockEvent, _>(
+    context.register_event_handler::<EntityChangeBlockEvent, _>(
         OnEntityChangeBlock,
         EventPriority::High,
         true,
@@ -59,23 +51,22 @@ pub fn register(context: &pumpkin_plugin_api::Context) {
 pub struct OnEntityChangeBlock;
 
 impl EventHandler<EntityChangeBlockEvent> for OnEntityChangeBlock {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EntityChangeBlockEventData,
-    ) -> EntityChangeBlockEventData {
-        if event.cancelled {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityChangeBlockEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
         }
         let mut found = None;
         for world in server.get_all_worlds() {
             if let Some(entity) = world
                 .get_entities()
                 .into_iter()
-                .find(|e| i64::from(e.get_id()) == i64::from(event.entity_id))
+                .find(|e| i64::from(e.get_id()) == i64::from(data.entity_id))
             {
                 if found.is_some() {
-                    return event;
+                    return;
                 }
                 found = Some((
                     crate::player::world_resource_name(&world),
@@ -88,14 +79,15 @@ impl EventHandler<EntityChangeBlockEvent> for OnEntityChangeBlock {
             let config = platform.configuration().get(&world);
             let at = crate::events::block_location(
                 &world,
-                event.block_pos.x,
-                event.block_pos.y,
-                event.block_pos.z,
+                data.block_pos.x,
+                data.block_pos.y,
+                data.block_pos.z,
             );
-            event.cancelled =
-                enderman_pickup_denied(&config, || Guard::new(&platform).regions(&at));
+            if enderman_pickup_denied(&config, || Guard::new(&platform).regions(&at)) {
+                data.cancelled = true;
+                let _ = event.set(data);
+            }
         }
-        event
     }
 }
 
@@ -111,9 +103,12 @@ fn enderman_pickup_denied(
 pub struct OnEntityDamage;
 
 impl EventHandler<EntityDamageEvent> for OnEntityDamage {
-    fn handle(&self, server: Server, mut event: EntityDamageEventData) -> EntityDamageEventData {
-        let Some(player) = participant(&server, event.entity_id) else {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        let Some(player) = participant(&server, data.entity_id).await else {
+            return;
         };
         let player: Arc<dyn LocalPlayer> = player;
         let guard = Guard::new(&crate::platform());
@@ -121,21 +116,22 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
         let location = player.location();
         let set = guard.regions(&location);
         let config = crate::platform().configuration().get(&location.extent);
-        if global_damage_disabled(&event.damage_type, &config) {
-            event.cancelled = true;
-            if matches!(event.damage_type, pumpkin_plugin_api::DamageType::Lava) {
+        let mut cancel = false;
+        if global_damage_disabled(&data.damage_type, &config) {
+            cancel = true;
+            if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Lava) {
                 player.set_fire_ticks(0);
             }
-            if matches!(event.damage_type, pumpkin_plugin_api::DamageType::Drown)
+            if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Drown)
                 && let Some(handle) = server.get_all_players().into_iter().find(|candidate| {
-                    i64::from(candidate.as_entity().get_id()) == i64::from(event.entity_id)
+                    i64::from(candidate.as_entity().get_id()) == i64::from(data.entity_id)
                 })
             {
                 let entity = handle.as_entity();
                 entity.set_remaining_air(entity.get_max_air());
             }
         }
-        if matches!(event.damage_type, pumpkin_plugin_api::DamageType::Wither)
+        if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Wither)
             && (config.disable_mob_damage
                 || (config.use_regions
                     && !set.test_state(
@@ -143,23 +139,26 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
                         std::slice::from_ref(&*builtin::MOB_DAMAGE),
                     )))
         {
-            event.cancelled = true;
+            cancel = true;
         }
-        if is_fall_damage(&event.damage_type)
+        if is_fall_damage(&data.damage_type)
             && set.query_state(
                 Some(&wg_core::protection::association::subject(player.as_ref())),
                 std::slice::from_ref(&*builtin::FALL_DAMAGE),
             ) == Some(wg_core::protection::flags::value::State::Deny)
         {
-            event.cancelled = true;
+            cancel = true;
         }
         if !session.is_initialized() {
             session.initialize(&player, set.as_ref());
         }
         if session.is_invincible() {
-            event.cancelled = true;
+            cancel = true;
         }
-        event
+        if cancel && !data.cancelled {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
@@ -285,13 +284,13 @@ fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {
 ///
 /// The numeric id comes from `player.as-entity().get-id()`, which is the only route from a
 /// `player` to the id the events carry: `player.get-id()` is a uuid.
-fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
+async fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
     let shared = crate::platform().server();
     let handle = server
         .get_all_players()
         .into_iter()
         .find(|candidate| i64::from(candidate.as_entity().get_id()) == i64::from(id))?;
-    Some(Arc::new(PumpkinPlayer::new(handle, shared)))
+    Some(Arc::new(PumpkinPlayer::resolved(handle, shared).await))
 }
 
 /// Port of `RegionProtectionListener#onDamageEntity`, the PvP branch.
@@ -316,83 +315,96 @@ fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
 pub struct OnEntityDamageByEntity;
 
 impl EventHandler<EntityDamageByEntityEvent> for OnEntityDamageByEntity {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EntityDamageByEntityEventData,
-    ) -> EntityDamageByEntityEventData {
-        let attacker = participant(&server, event.damager_id);
-        let defender = participant(&server, event.entity_id);
-        if let (None, Some(defender)) = (&attacker, &defender) {
-            let at = defender.location();
-            let platform = crate::platform();
-            let config = platform.configuration().get(&at.extent);
-            if let Some(world) = crate::player::world_by_name(&server, &at.extent)
-                && let Some(source) = world
-                    .get_entities()
-                    .into_iter()
-                    .find(|entity| i64::from(entity.get_id()) == i64::from(event.damager_id))
-                && is_non_tameable_mob(&source.get_type())
-            {
-                let guard = Guard::new(&platform);
-                if config.disable_mob_damage
-                    || (config.use_regions && guard.denied_at(&at, defender, &builtin::MOB_DAMAGE))
-                {
-                    event.cancelled = true;
-                }
-            }
-        }
-        if let (Some(attacker), None) = (&attacker, &defender) {
-            // Only classify entity types known to be non-hostile. Unknown entities and
-            // projectiles are left untouched rather than guessed from numeric IDs.
-            if let Some(world) = crate::player::world_by_name(&server, &attacker.world_name())
-                && let Some(entity) = world
-                    .get_entities()
-                    .into_iter()
-                    .find(|entity| i64::from(entity.get_id()) == i64::from(event.entity_id))
-                && is_non_hostile_animal(&entity.get_type())
-            {
-                let (x, y, z) = entity.get_position();
-                let at = wg_core::util::locations::Location::new(
-                    crate::player::world_resource_name(&world),
-                    x,
-                    y,
-                    z,
-                );
-                let platform = crate::platform();
-                let guard = Guard::new(&platform);
-                if platform.configuration().get(&at.extent).use_regions
-                    && !guard.allows(&at, attacker, &builtin::DAMAGE_ANIMALS)
-                {
-                    guard.deny_with(&at, attacker, "harm that");
-                    event.cancelled = true;
-                }
-            }
-        }
-        let (Some(attacker), Some(defender)) = (attacker, defender) else {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageByEntityEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
         };
-        // `!playerAttacker.equals(event.getEntity())`. A player cannot PvP themselves, which
-        // arrives this way from a scoreboard team or a plugin reporting self-damage.
-        if attacker.unique_id() == defender.unique_id() {
-            return event;
+        if data.cancelled {
+            return;
         }
-
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let attacker_at = attacker.location();
-        let defender_at = defender.location();
-
-        let permitted = guard.allows(&defender_at, &attacker, &builtin::PVP)
-            && !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
-            && !guard.denied_at(&defender_at, &attacker, &builtin::PVP);
-
-        if !permitted {
-            guard.deny_with(&defender_at, &attacker, "PvP");
-            event.cancelled = true;
+        if damage_by_entity_denied(&server, &data).await {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
-        event
     }
+}
+
+async fn damage_by_entity_denied(
+    server: &Server,
+    event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
+) -> bool {
+    let mut denied = false;
+    let attacker = participant(server, event.damager_id).await;
+    let defender = participant(server, event.entity_id).await;
+    if let (None, Some(defender)) = (&attacker, &defender) {
+        let at = defender.location();
+        let platform = crate::platform();
+        let config = platform.configuration().get(&at.extent);
+        if let Some(world) = crate::player::world_by_name(server, &at.extent)
+            && let Some(source) = world
+                .get_entities()
+                .into_iter()
+                .find(|entity| i64::from(entity.get_id()) == i64::from(event.damager_id))
+            && is_non_tameable_mob(&source.get_type())
+        {
+            let guard = Guard::new(&platform);
+            if config.disable_mob_damage
+                || (config.use_regions && guard.denied_at(&at, defender, &builtin::MOB_DAMAGE))
+            {
+                denied = true;
+            }
+        }
+    }
+    if let (Some(attacker), None) = (&attacker, &defender) {
+        // Only classify entity types known to be non-hostile. Unknown entities and
+        // projectiles are left untouched rather than guessed from numeric IDs.
+        if let Some(world) = crate::player::world_by_name(server, &attacker.world_name())
+            && let Some(entity) = world
+                .get_entities()
+                .into_iter()
+                .find(|entity| i64::from(entity.get_id()) == i64::from(event.entity_id))
+            && is_non_hostile_animal(&entity.get_type())
+        {
+            let (x, y, z) = entity.get_position();
+            let at = wg_core::util::locations::Location::new(
+                crate::player::world_resource_name(&world),
+                x,
+                y,
+                z,
+            );
+            let platform = crate::platform();
+            let guard = Guard::new(&platform);
+            if platform.configuration().get(&at.extent).use_regions
+                && !guard.allows(&at, attacker, &builtin::DAMAGE_ANIMALS)
+            {
+                guard.deny_with(&at, attacker, "harm that");
+                denied = true;
+            }
+        }
+    }
+    let (Some(attacker), Some(defender)) = (attacker, defender) else {
+        return denied;
+    };
+    // `!playerAttacker.equals(event.getEntity())`. A player cannot PvP themselves, which
+    // arrives this way from a scoreboard team or a plugin reporting self-damage.
+    if attacker.unique_id() == defender.unique_id() {
+        return denied;
+    }
+
+    let platform = crate::platform();
+    let guard = Guard::new(&platform);
+    let attacker_at = attacker.location();
+    let defender_at = defender.location();
+
+    let permitted = guard.allows(&defender_at, &attacker, &builtin::PVP)
+        && !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
+        && !guard.denied_at(&defender_at, &attacker, &builtin::PVP);
+
+    if !permitted {
+        guard.deny_with(&defender_at, &attacker, "PvP");
+        denied = true;
+    }
+    denied
 }
 
 /// Port of `RegionFlagsListener#onEntityDamage`, the fall-damage branch.
@@ -405,27 +417,26 @@ impl EventHandler<EntityDamageByEntityEvent> for OnEntityDamageByEntity {
 pub struct OnEntityDamageByBlock;
 
 impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EntityDamageByBlockEventData,
-    ) -> EntityDamageByBlockEventData {
-        if !event.cause.eq_ignore_ascii_case("fall") {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageByBlockEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled || !data.cause.eq_ignore_ascii_case("fall") {
+            return;
         }
-        let Some(victim) = participant(&server, event.entity_id) else {
-            return event;
+        let Some(victim) = participant(&server, data.entity_id).await else {
+            return;
         };
 
         let platform = crate::platform();
         let guard = Guard::new(&platform);
         let at = victim.location();
         if !guard.denied_at(&at, &victim, &builtin::FALL_DAMAGE) {
-            return event;
+            return;
         }
         guard.deny_with(&at, &victim, "take that kind of damage");
-        event.cancelled = true;
-        event
+        data.cancelled = true;
+        let _ = event.set(data);
     }
 }
 
@@ -437,27 +448,26 @@ impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
 pub struct OnPlayerBedEnter;
 
 impl EventHandler<PlayerBedEnterEvent> for OnPlayerBedEnter {
-    fn handle(&self, _server: Server, event: PlayerBedEnterEventData) -> PlayerBedEnterEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let PlayerBedEnterEventData {
-            player: handle,
-            bed_pos,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerBedEnterEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player).await;
         let location = wg_core::util::locations::Location::new(
             player.world_name(),
-            f64::from(bed_pos.x),
-            f64::from(bed_pos.y),
-            f64::from(bed_pos.z),
+            f64::from(data.bed_pos.x),
+            f64::from(data.bed_pos.y),
+            f64::from(data.bed_pos.z),
         );
-
-        let cancelled = cancelled || !guard.allows(&location, &player, &builtin::SLEEP);
-        PlayerBedEnterEventData {
-            player: player.into_handle(),
-            bed_pos,
-            cancelled,
+        let allowed = guard.allows(&location, &player, &builtin::SLEEP);
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
