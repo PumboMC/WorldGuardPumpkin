@@ -29,7 +29,6 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         | "firework-damage"
         | "use-dripleaf"
         | "exp-drops"
-        | "snowman-trails"
         | "ravager-grief"
         | "entity-painting-destroy"
         | "entity-item-frame-destroy"
@@ -42,14 +41,14 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         | "nonplayer-protection-domains" => Unsupported(
             "This flag is not enforced in this Pumpkin port. Do not rely on it for protection.",
         ),
-        "water-flow" | "lava-flow" | "lava-fire" | "lightning" | "ice-form" | "snow-fall"
-        | "copper-fade" | "snow-melt" | "ice-melt" | "frosted-ice-melt" | "soil-dry"
-        | "coral-fade" | "grass-growth" | "mycelium-spread" | "vine-growth" | "rock-growth"
-        | "mushroom-growth" | "sculk-growth" => Unsupported(
+        "water-flow" | "lava-flow" | "lava-fire" | "lightning" | "copper-fade" | "snow-melt"
+        | "ice-melt" | "frosted-ice-melt" | "soil-dry" | "coral-fade" | "grass-growth"
+        | "mycelium-spread" | "vine-growth" | "rock-growth" | "mushroom-growth"
+        | "sculk-growth" => Unsupported(
             "The public host lacks a classifiable event/world or does not fire this cause. This flag is not currently enforced.",
         ),
         "fire-spread" => Partial(
-            "Host fire-spread and block-burn events are checked. Other ignition paths and Java's adjacent-fire removal are not covered.",
+            "Fire spreading and blocks burning are checked. Java's removal of nearby fire after a refused burn is not reproduced.",
         ),
         "enderdragon-block-damage" | "wither-damage" => Unsupported(
             "The host never reports an explosion or block change caused by this entity, so this flag is not enforced.",
@@ -81,8 +80,11 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         "enderman-grief" => Partial(
             "Only the host's cancellable enderman block-pickup path is checked. Enderman block placement is not protected.",
         ),
+        "ice-form" => Partial(
+            "Water freezing into ice is checked. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block.",
+        ),
         "lava-harden" => Partial(
-            "Only the pinned host's basalt formation path, on a single-world server, is checked.",
+            "Only basalt formation reaches the host's event; lava turning into obsidian, cobblestone or stone is not covered.",
         ),
         "mob-spawning" | "deny-spawn" => Partial(
             "Only the host's classified creature-spawn events are checked (egg/bucket paths); generic spawning is not covered.",

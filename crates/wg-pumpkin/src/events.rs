@@ -29,9 +29,9 @@
 use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
-    BlockBreakEvent, BlockBurnEvent, BlockPlaceEvent, CreatureSpawnEvent, EntitySpawnEvent,
-    EventHandler, EventPriority, EventRef, PlayerChatEvent, PlayerCommandPreprocessEvent,
-    PlayerDropItemEvent, PlayerInteractEvent, SignChangeEvent,
+    BlockBreakEvent, BlockPlaceEvent, CreatureSpawnEvent, EntitySpawnEvent, EventHandler,
+    EventPriority, EventRef, PlayerChatEvent, PlayerCommandPreprocessEvent, PlayerDropItemEvent,
+    PlayerInteractEvent, SignChangeEvent,
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::blacklist::{BlacklistEvent, EventType as BlacklistEventType, Target};
@@ -892,11 +892,6 @@ pub fn register_all(context: &Context) {
         EventPriority::High,
         true,
     );
-    context.register_event_handler::<BlockBurnEvent, _>(
-        crate::nature::OnBlockBurn,
-        EventPriority::High,
-        true,
-    );
     context.register_event_handler::<SignChangeEvent, _>(OnSignChange, EventPriority::High, true);
 
     // Spawn exceptions still need information absent from this event's payload.
@@ -927,32 +922,7 @@ pub fn register_all(context: &Context) {
         true,
     );
 
-    // Only register nature paths with usable world and cause information.
-    context.register_event_handler::<pumpkin_plugin_api::events::BlockFormEvent, _>(
-        crate::nature::OnBlockForm,
-        EventPriority::High,
-        true,
-    );
-    context.register_event_handler::<pumpkin_plugin_api::events::BlockGrowEvent, _>(
-        crate::nature::OnBlockGrow,
-        EventPriority::High,
-        true,
-    );
-    context.register_event_handler::<pumpkin_plugin_api::events::BlockSpreadEvent, _>(
-        crate::nature::OnBlockSpread,
-        EventPriority::High,
-        true,
-    );
-    context.register_event_handler::<pumpkin_plugin_api::events::LeavesDecayEvent, _>(
-        crate::nature::OnLeavesDecay,
-        EventPriority::High,
-        true,
-    );
-    context.register_event_handler::<pumpkin_plugin_api::events::MoistureChangeEvent, _>(
-        crate::nature::OnMoistureChange,
-        EventPriority::High,
-        true,
-    );
+    crate::nature::register(context);
 }
 
 #[cfg(test)]
