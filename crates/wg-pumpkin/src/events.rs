@@ -66,6 +66,29 @@ fn command_list(value: Option<FlagValue>) -> Option<Vec<String>> {
     })
 }
 
+/// `RegionProtectionListener.LAST_MESSAGE_DELAY`.
+const LAST_MESSAGE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a deny message may be shown to `player` at `now`, recording it if so.
+fn deny_message_due(player: uuid::Uuid, now: std::time::Instant) -> bool {
+    static LAST: std::sync::Mutex<
+        Option<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
+    > = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = last.get_or_insert_with(std::collections::HashMap::new);
+    if last
+        .get(&player)
+        .is_some_and(|shown| now.saturating_duration_since(*shown) < LAST_MESSAGE_DELAY)
+    {
+        return false;
+    }
+    last.retain(|_, shown| now.saturating_duration_since(*shown) < LAST_MESSAGE_DELAY);
+    last.insert(player, now);
+    true
+}
+
 /// Everything a listener needs, resolved once per event.
 ///
 /// Holds `Arc`s rather than borrowing, because the platform and the
@@ -116,31 +139,15 @@ impl Guard {
             .test_build(location, player, std::slice::from_ref(flag), &world_config)
     }
 
-    /// Refuse an action, using the configured `build-deny-message`.
-    pub(crate) fn deny(&self, player: &PumpkinPlayer, location: &Location) {
-        let world_config = self.config.get(&location.extent);
-        // A named actor rather than a borrow of the adapter: `Actor::as_player`
-        // has to return a `'static` handle, and a Pumpkin `player` owns its
-        // target and cannot be cloned out of the adapter. Macro expansion only
-        // needs the name and the world.
-        let actor: Arc<dyn Actor> = Arc::new(PumpkinActor::named(
-            player.name(),
-            Some(location.extent.clone()),
-            false,
-        ));
-        let message = self
-            .platform
-            .replace_macros(&actor, &world_config.build_permission_deny_message);
-        player.print_raw(&message);
-    }
-
-    /// Allow the action, or deny it and report false.
-    fn check(&self, location: &Location, player: &PumpkinPlayer, flag: &Arc<dyn Flag>) -> bool {
-        if self.allows(location, player, flag) {
-            return true;
-        }
-        self.deny(player, location);
-        false
+    /// Allow the action, or tell the player what was refused and report false.
+    fn check(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        flag: &Arc<dyn Flag>,
+        what: &str,
+    ) -> bool {
+        self.check_flags(location, player, std::slice::from_ref(flag), what)
     }
 
     fn check_flags(
@@ -148,6 +155,7 @@ impl Guard {
         location: &Location,
         player: &PumpkinPlayer,
         flags: &[Arc<dyn Flag>],
+        what: &str,
     ) -> bool {
         if self.has_bypass(player, &location.extent)
             || self
@@ -156,7 +164,7 @@ impl Guard {
         {
             return true;
         }
-        self.deny(player, location);
+        self.deny_with(location, player, what);
         false
     }
 
@@ -192,16 +200,27 @@ impl Guard {
             == Some(wg_core::protection::flags::value::State::Deny)
     }
 
-    /// Refuse an action with the `deny-message` flag rather than `build-deny-message`.
+    /// Refuse an action with the `deny-message` flag.
     ///
     /// Port of `RegionProtectionListener#tellErrorMessage`, which reads `Flags.DENY_MESSAGE`
-    /// and substitutes `%what%` — "PvP", "sleep here" — for the thing that was refused. The
-    /// two are separate settings, and a player who sets one does not expect the other's
-    /// wording.
+    /// and substitutes `%what%` ? "PvP", "sleep here" ? for the thing that was refused, at
+    /// most once every 500 milliseconds per player.
+    pub(crate) fn deny_with(&self, location: &Location, player: &PumpkinPlayer, what: &str) {
+        if deny_message_due(player.unique_id(), std::time::Instant::now()) {
+            self.send_deny_message(location, player, what);
+        }
+    }
+
+    /// Port of `RegionProtectionListener#formatAndSendDenyMessage`, without the rate limit.
     ///
     /// An empty `deny-message` prints nothing, as Java does: the flag exists so an operator
     /// can silence a denial entirely.
-    pub(crate) fn deny_with(&self, location: &Location, player: &PumpkinPlayer, what: &str) {
+    pub(crate) fn send_deny_message(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        what: &str,
+    ) {
         let actor: Arc<dyn Actor> = Arc::new(PumpkinActor::named(
             player.name(),
             Some(location.extent.clone()),
@@ -218,7 +237,8 @@ impl Guard {
         if raw.is_empty() {
             return;
         }
-        let expanded = self.platform.replace_macros(&actor, raw);
+        let expanded =
+            wg_core::util::format::replace_color_macros(&self.platform.replace_macros(&actor, raw));
         player.print_raw(&expanded.replace("%what%", what));
     }
 
@@ -303,8 +323,12 @@ impl EventHandler<BlockBreakEvent> for OnBlockBreak {
             Target::Block {
                 type_id: data.block.clone(),
             },
-        ) || !guard.check(&location, &player, &builtin::BLOCK_BREAK)
-        {
+        ) || !guard.check(
+            &location,
+            &player,
+            &builtin::BLOCK_BREAK,
+            "break that block",
+        ) {
             data.player = Some(player.into_handle());
             data.cancelled = true;
             let _ = event.set(data);
@@ -339,7 +363,12 @@ impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
             Target::Block {
                 type_id: data.block_placed.clone(),
             },
-        ) || !guard.check(&location, &player, &builtin::BLOCK_PLACE);
+        ) || !guard.check(
+            &location,
+            &player,
+            &builtin::BLOCK_PLACE,
+            "place that block",
+        );
         data.player = player.into_handle();
         if cancelled {
             data.cancelled = true;
@@ -398,13 +427,23 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
                     },
                 )
             },
-            |flags| guard.check_flags(&location, &player, flags),
+            |flags| guard.check_flags(&location, &player, flags, use_what(flags)),
         );
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;
             let _ = event.set(data);
         }
+    }
+}
+
+/// What `RegionProtectionListener#onUseBlock` says was refused, from the flags it tested.
+fn use_what(flags: &[Arc<dyn Flag>]) -> &'static str {
+    match flags.last().map(|flag| flag.name()) {
+        Some("chest-access") => "open that",
+        Some("respawn-anchors") => "use anchors",
+        Some("tnt") => "use explosives",
+        _ => "use that",
     }
 }
 
@@ -498,7 +537,7 @@ impl EventHandler<PlayerDropItemEvent> for OnPlayerDropItem {
             Target::Item {
                 type_id: data.item_name.clone(),
             },
-        ) || !guard.check(&location, &player, &builtin::ITEM_DROP);
+        ) || !guard.check(&location, &player, &builtin::ITEM_DROP, "drop items");
         data.player = player.into_handle();
         if cancelled {
             data.cancelled = true;
@@ -524,7 +563,7 @@ impl EventHandler<PlayerChatEvent> for OnPlayerChat {
         let regions = guard.regions(&location);
         let allowed = chat_allowed(regions.as_ref(), Some(&subject(&player)));
         if !allowed {
-            guard.deny_with(&location, &player, "chat");
+            guard.send_deny_message(&location, &player, "chat");
         }
         data.player = player.into_handle();
         if !allowed {
@@ -576,7 +615,8 @@ impl EventHandler<PlayerCommandPreprocessEvent> for OnPlayerCommandPreprocess {
             guard.has_bypass(&player, &location.extent),
         );
         if !allowed {
-            guard.deny(&player, &location);
+            // Java's `"use " + event.getMessage()`, whose message keeps the slash.
+            guard.send_deny_message(&location, &player, &format!("use /{}", data.command));
         }
         data.player = player.into_handle();
         if !allowed {
@@ -608,7 +648,7 @@ impl EventHandler<SignChangeEvent> for OnSignChange {
             data.block_pos.y,
             data.block_pos.z,
         );
-        let allowed = guard.check(&location, &player, &builtin::USE);
+        let allowed = guard.check(&location, &player, &builtin::USE, "use that");
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;
@@ -775,6 +815,25 @@ mod event_tests {
     use wg_core::protection::flags::value::State;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn deny_messages_are_rate_limited_per_player() {
+        let start = std::time::Instant::now();
+        let (alice, bob) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert!(deny_message_due(alice, start));
+        assert!(!deny_message_due(alice, start + LAST_MESSAGE_DELAY / 2));
+        assert!(deny_message_due(bob, start + LAST_MESSAGE_DELAY / 2));
+        assert!(deny_message_due(alice, start + LAST_MESSAGE_DELAY));
+    }
+
+    #[test]
+    fn use_denials_name_what_was_refused_as_java_does() {
+        let what = |block| use_what(&interaction_flags(&RightClickBlock, block).unwrap());
+        assert_eq!(what("chest"), "open that");
+        assert_eq!(what("respawn_anchor"), "use anchors");
+        assert_eq!(what("tnt"), "use explosives");
+        assert_eq!(what("oak_door"), "use that");
+    }
 
     #[test]
     fn command_filter_uses_client_payload_with_one_restored_slash() {
