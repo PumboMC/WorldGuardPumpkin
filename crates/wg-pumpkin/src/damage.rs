@@ -293,6 +293,38 @@ async fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
     Some(Arc::new(PumpkinPlayer::resolved(handle, shared).await))
 }
 
+/// Port of `WorldGuardEntityListener#onEntityDamageByProjectile` for a projectile a mob
+/// shot at a player. `denied` answers whether a flag is denied for the player where they
+/// stand.
+fn mob_projectile_denied(
+    config: &wg_core::config::WorldConfiguration,
+    projectile: Option<crate::explosion::Source>,
+    denied: impl Fn(&Arc<dyn wg_core::protection::flags::Flag>) -> bool,
+) -> bool {
+    use crate::explosion::Source;
+    if config.disable_mob_damage || (config.use_regions && denied(&builtin::MOB_DAMAGE)) {
+        return true;
+    }
+    let Some(
+        source @ (Source::Fireball
+        | Source::WitherSkull
+        | Source::WindCharge
+        | Source::BreezeWindCharge),
+    ) = projectile
+    else {
+        return false;
+    };
+    let blocked = match source {
+        Source::WitherSkull => config.block_wither_skull_explosions,
+        Source::WindCharge | Source::BreezeWindCharge => config.block_wind_charge_explosions,
+        _ => config.block_fireball_explosions,
+    };
+    blocked
+        || (config.use_regions
+            && config.explosion_flag_cancellation
+            && denied(source.explosion_flag()))
+}
+
 /// Port of `RegionProtectionListener#onDamageEntity`, the PvP branch.
 ///
 /// Java's rule is three tests, not one, and all three are kept:
@@ -334,9 +366,38 @@ async fn damage_by_entity_denied(
     event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
 ) -> bool {
     let mut denied = false;
-    let attacker = participant(server, event.damager_id).await;
+    // A projectile's shooter is the attacker, as Java's cause chain makes it.
+    let attacker = match participant(server, event.damager_id).await {
+        Some(attacker) => Some(attacker),
+        None => match event.shooter_uuid {
+            Some(shooter) => match server.get_player_by_uuid(shooter) {
+                Some(handle) => Some(Arc::new(
+                    PumpkinPlayer::resolved(handle, crate::platform().server()).await,
+                )),
+                None => None,
+            },
+            None => None,
+        },
+    };
     let defender = participant(server, event.entity_id).await;
-    if let (None, Some(defender)) = (&attacker, &defender) {
+    if let (None, Some(defender), Some(shooter)) = (&attacker, &defender, event.shooter_uuid) {
+        let at = defender.location();
+        let config = crate::platform().configuration().get(&at.extent);
+        let projectile = event
+            .target_world
+            .get_entity_by_id(event.damager_id)
+            .map(|entity| crate::explosion::Source::of(Some(entity.get_type())));
+        if event
+            .target_world
+            .get_entity_by_uuid(shooter)
+            .is_some_and(|entity| entity.is_living())
+            && mob_projectile_denied(&config, projectile, |flag| {
+                Guard::new(&crate::platform()).denied_at(&at, defender, flag)
+            })
+        {
+            denied = true;
+        }
+    } else if let (None, Some(defender)) = (&attacker, &defender) {
         let at = defender.location();
         let platform = crate::platform();
         let config = platform.configuration().get(&at.extent);
@@ -498,6 +559,50 @@ mod tests {
         assert!(!global_damage_disabled(&D::Lava, &config));
         assert!(!global_damage_disabled(&D::Fireball, &config));
         assert!(!global_damage_disabled(&D::PlayerAttack, &config));
+    }
+
+    #[test]
+    fn mob_projectiles_follow_mob_damage_and_the_fireball_switches() {
+        use crate::explosion::Source;
+        let mut config =
+            wg_core::config::WorldConfiguration::new("test", std::path::Path::new("."));
+        config.use_regions = true;
+        config.explosion_flag_cancellation = true;
+        let none = |_: &Arc<dyn wg_core::protection::flags::Flag>| false;
+        let mob_damage =
+            |flag: &Arc<dyn wg_core::protection::flags::Flag>| flag.name() == "mob-damage";
+        let fireball =
+            |flag: &Arc<dyn wg_core::protection::flags::Flag>| flag.name() == "ghast-fireball";
+        assert!(!mob_projectile_denied(&config, Some(Source::Other), none));
+        assert!(mob_projectile_denied(
+            &config,
+            Some(Source::Other),
+            mob_damage
+        ));
+        assert!(!mob_projectile_denied(
+            &config,
+            Some(Source::Other),
+            fireball
+        ));
+        assert!(mob_projectile_denied(
+            &config,
+            Some(Source::Fireball),
+            fireball
+        ));
+        config.explosion_flag_cancellation = false;
+        assert!(!mob_projectile_denied(
+            &config,
+            Some(Source::Fireball),
+            fireball
+        ));
+        config.block_wither_skull_explosions = true;
+        assert!(mob_projectile_denied(
+            &config,
+            Some(Source::WitherSkull),
+            none
+        ));
+        config.use_regions = false;
+        assert!(!mob_projectile_denied(&config, None, mob_damage));
     }
 
     #[test]

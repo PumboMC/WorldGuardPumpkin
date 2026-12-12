@@ -67,7 +67,7 @@ impl Source {
     }
 
     /// `Entities#getExplosionFlag`.
-    fn explosion_flag(self) -> &'static Arc<dyn Flag> {
+    pub(crate) fn explosion_flag(self) -> &'static Arc<dyn Flag> {
         match self {
             Self::BreezeWindCharge => &builtin::BREEZE_WIND_CHARGE,
             Self::WindCharge => &builtin::WIND_CHARGE_BURST,

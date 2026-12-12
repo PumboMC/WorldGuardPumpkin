@@ -69,10 +69,10 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
             "Only held-item drop and drop-stack events are checked; other inventory and container drop paths are not protected.",
         ),
         "damage-animals" => Partial(
-            "Only direct player attacks against recognized non-hostile entities are checked. Projectiles and unclassified entities are not protected.",
+            "Direct and projectile attacks by players are checked against a fixed list of non-hostile entity types; entity types outside that list are not protected.",
         ),
         "mob-damage" => Partial(
-            "Only direct attacks by recognized non-tameable mobs and wither status damage are checked. Projectiles and tameable mobs are not covered.",
+            "Mob projectiles, wither status damage and direct attacks by a fixed list of non-tameable mobs are checked; direct attacks by other mob types are not.",
         ),
         "enderman-grief" => Partial(
             "Only the host's cancellable enderman block-pickup path is checked. Enderman block placement is not protected.",
