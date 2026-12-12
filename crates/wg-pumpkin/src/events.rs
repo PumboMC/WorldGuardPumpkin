@@ -405,6 +405,21 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
                     .get_item_in_hand(pumpkin_plugin_api::common::Hand::Left)
                     .is_some(),
             );
+        let held_item = match data.action {
+            pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock
+                if !matches!(
+                    data.player.get_gamemode(),
+                    pumpkin_plugin_api::common::GameMode::Spectator
+                ) =>
+            {
+                match data.player.get_item_in_hand(data.hand) {
+                    Some(stack) => Some(stack.get_registry_key().await),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        let world = data.player.get_world();
         let guard = Guard::new(&crate::platform());
         let player = guard.player(data.player).await;
         // Java uses the block that was clicked when the client sent one, and
@@ -428,13 +443,142 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
                 )
             },
             |flags| guard.check_flags(&location, &player, flags, use_what(flags)),
-        );
+        ) && match (
+            held_item
+                .as_deref()
+                .and_then(|item| held_item_use(item, &data.block)),
+            data.clicked_pos,
+            data.clicked_face,
+        ) {
+            (Some(usage), Some(clicked), Some(face)) => {
+                let target = match usage.target {
+                    ItemTarget::Clicked => clicked,
+                    ItemTarget::PlacedUnlessWaterloggable if waterloggable(&world, clicked) => {
+                        clicked
+                    }
+                    ItemTarget::Placed | ItemTarget::PlacedUnlessWaterloggable => {
+                        relative(clicked, face)
+                    }
+                };
+                guard.check_flags(
+                    &block_location(&player.world_name(), target.x, target.y, target.z),
+                    &player,
+                    &usage.flags,
+                    usage.what,
+                )
+            }
+            _ => true,
+        };
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;
             let _ = event.set(data);
         }
     }
+}
+
+/// Where an item used on a block takes effect.
+#[derive(Debug, PartialEq, Eq)]
+enum ItemTarget {
+    Clicked,
+    /// The block against the clicked face.
+    Placed,
+    /// The clicked block if it can hold water, as for a bucket.
+    PlacedUnlessWaterloggable,
+}
+
+/// The region check for an item used on a block.
+struct ItemUse {
+    target: ItemTarget,
+    flags: Vec<Arc<dyn Flag>>,
+    what: &'static str,
+}
+
+/// Port of `EventAbstractionListener#handleBlockRightClick`, the bucket handler and the
+/// lighter path of `RegionProtectionListener#onPlaceBlock`, keyed by item.
+///
+/// Minecarts, boats, armor stands, end crystals and spawn eggs spawn an entity
+/// (`vehicle-place` for vehicles, `build` for the rest); filled buckets place their fluid;
+/// flint and steel and fire charges place fire, or light the clicked campfire or candle.
+fn held_item_use(item: &str, clicked: &str) -> Option<ItemUse> {
+    let item = item.strip_prefix("minecraft:").unwrap_or(item);
+    let clicked = clicked.strip_prefix("minecraft:").unwrap_or(clicked);
+    let (target, flags, what) = if item.ends_with("minecart") {
+        (
+            ItemTarget::Clicked,
+            vec![builtin::PLACE_VEHICLE.clone()],
+            "place vehicles",
+        )
+    } else if item.ends_with("_boat") || item.ends_with("_raft") {
+        (
+            ItemTarget::Placed,
+            vec![builtin::PLACE_VEHICLE.clone()],
+            "place vehicles",
+        )
+    } else if matches!(item, "armor_stand" | "end_crystal") || item.ends_with("_spawn_egg") {
+        (ItemTarget::Placed, Vec::new(), "place things")
+    } else if matches!(item, "flint_and_steel" | "fire_charge") {
+        if clicked == "tnt" {
+            return None;
+        }
+        let target = if clicked.contains("campfire") || clicked.contains("candle") {
+            ItemTarget::Clicked
+        } else {
+            ItemTarget::Placed
+        };
+        (
+            target,
+            vec![builtin::BLOCK_PLACE.clone(), builtin::LIGHTER.clone()],
+            "place fire",
+        )
+    } else if item.ends_with("_bucket") && item != "milk_bucket" {
+        (
+            ItemTarget::PlacedUnlessWaterloggable,
+            vec![builtin::BLOCK_PLACE.clone()],
+            "place that block",
+        )
+    } else {
+        return None;
+    };
+    Some(ItemUse {
+        target,
+        flags,
+        what,
+    })
+}
+
+fn relative(
+    pos: pumpkin_plugin_api::common::BlockPos,
+    face: pumpkin_plugin_api::BlockDirection,
+) -> pumpkin_plugin_api::common::BlockPos {
+    use pumpkin_plugin_api::BlockDirection as D;
+    let (x, y, z) = match face {
+        D::Down => (0, -1, 0),
+        D::Up => (0, 1, 0),
+        D::North => (0, 0, -1),
+        D::South => (0, 0, 1),
+        D::West => (-1, 0, 0),
+        D::East => (1, 0, 0),
+    };
+    pumpkin_plugin_api::common::BlockPos {
+        x: pos.x + x,
+        y: pos.y + y,
+        z: pos.z + z,
+    }
+}
+
+/// Whether the block at `pos` has a `waterlogged` property.
+fn waterloggable(
+    world: &pumpkin_plugin_api::World,
+    pos: pumpkin_plugin_api::common::BlockPos,
+) -> bool {
+    pumpkin_plugin_api::world::block_state_to_info(world.get_block_state_id(pos)).is_some_and(
+        |info| {
+            info.properties
+                .iter()
+                .any(|(name, _)| name == "waterlogged")
+        },
+    )
 }
 
 /// What `RegionProtectionListener#onUseBlock` says was refused, from the flags it tested.
@@ -819,6 +963,43 @@ mod event_tests {
     use wg_core::protection::flags::value::State;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn held_items_check_the_block_they_act_on() {
+        let flags = |usage: ItemUse| {
+            usage
+                .flags
+                .iter()
+                .map(|flag| flag.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        let minecart = held_item_use("minecraft:hopper_minecart", "rail").unwrap();
+        assert_eq!(minecart.target, ItemTarget::Clicked);
+        assert_eq!(flags(minecart), ["vehicle-place"]);
+        let boat = held_item_use("minecraft:oak_boat", "stone").unwrap();
+        assert_eq!(boat.target, ItemTarget::Placed);
+        assert_eq!(flags(boat), ["vehicle-place"]);
+        assert!(flags(held_item_use("zombie_spawn_egg", "stone").unwrap()).is_empty());
+        let fire = held_item_use("flint_and_steel", "stone").unwrap();
+        assert_eq!(fire.target, ItemTarget::Placed);
+        assert_eq!(flags(fire), ["block-place", "lighter"]);
+        assert_eq!(
+            held_item_use("fire_charge", "soul_campfire")
+                .unwrap()
+                .target,
+            ItemTarget::Clicked
+        );
+        assert!(held_item_use("flint_and_steel", "tnt").is_none());
+        assert_eq!(
+            held_item_use("minecraft:lava_bucket", "stone")
+                .unwrap()
+                .target,
+            ItemTarget::PlacedUnlessWaterloggable
+        );
+        assert!(held_item_use("milk_bucket", "stone").is_none());
+        assert!(held_item_use("bucket", "water").is_none());
+        assert!(held_item_use("diamond_sword", "stone").is_none());
+    }
 
     #[test]
     fn deny_messages_are_rate_limited_per_player() {

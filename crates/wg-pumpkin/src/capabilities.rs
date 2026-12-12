@@ -23,9 +23,7 @@ impl Coverage {
 pub fn coverage(flag: &str) -> Option<Coverage> {
     use Coverage::{Partial, Unsupported};
     Some(match flag {
-        "vehicle-place"
-        | "lighter"
-        | "potion-splash"
+        "potion-splash"
         | "item-frame-rotation"
         | "block-trampling"
         | "firework-damage"
@@ -61,6 +59,12 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
             "Only known right-click block interactions are checked. Item use, sneak-placement and entity interactions are not fully distinguished.",
+        ),
+        "vehicle-place" => Partial(
+            "Checked when a player uses a boat or minecart item on a block. Using a boat while aiming at nothing but water or air is not covered.",
+        ),
+        "lighter" => Partial(
+            "Checked when a player uses flint and steel or a fire charge on a block. Dispensers and other ignition sources are not covered.",
         ),
         "item-pickup" => Partial(
             "Checked where the collecting player or mob stands, because the host does not say which item entity is collected. Experience orbs, arrows and tridents are picked up before the host asks.",
