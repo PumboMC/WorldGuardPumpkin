@@ -39,7 +39,7 @@ use wg_core::config::ConfigurationManager;
 use wg_core::local_player::{Actor, LocalPlayer};
 use wg_core::platform::WorldGuardPlatform;
 use wg_core::protection::ApplicableRegionSet;
-use wg_core::protection::association::{RegionAssociable, subject};
+use wg_core::protection::association::{RegionAssociable, RegionOverlapAssociation, subject};
 use wg_core::protection::flags::value::FlagValue;
 use wg_core::protection::flags::{Flag, builtin};
 use wg_core::protection::managers::{QueryOption, RegionQuery};
@@ -228,6 +228,40 @@ impl Guard {
         })
     }
 
+    /// The configuration of `world`.
+    pub(crate) fn world_config(&self, world: &str) -> Arc<wg_core::config::WorldConfiguration> {
+        self.config.get(world)
+    }
+
+    /// A non-player cause at `location`, associated with the regions it stands in.
+    ///
+    /// Java's `DelayedRegionOverlapAssociation` for an entity or block cause.
+    pub(crate) fn overlap_at(&self, location: &Location) -> RegionOverlapAssociation {
+        RegionOverlapAssociation::new(
+            self.regions(location).regions(),
+            self.config
+                .get(&location.extent)
+                .use_max_priority_association,
+        )
+    }
+
+    /// `RegionQuery#testBuild` for any cause.
+    pub(crate) fn build_allowed_for(
+        &self,
+        location: &Location,
+        subject: &dyn RegionAssociable,
+        flags: &[Arc<dyn Flag>],
+    ) -> bool {
+        self.query
+            .test_build_with(location, subject, flags, &self.config.get(&location.extent))
+    }
+
+    /// `testState(location, null, flag)`, for autonomous events.
+    pub(crate) fn state_allows(&self, location: &Location, flag: &Arc<dyn Flag>) -> bool {
+        self.regions(location)
+            .test_state(None, std::slice::from_ref(flag))
+    }
+
     /// The applicable region set at `location`, with parent chains resolved.
     pub(crate) fn regions(
         &self,
@@ -396,7 +430,7 @@ fn skip_block_use_for_held_item(sneaking: bool, main_hand: bool, off_hand: bool)
     sneaking && (main_hand || off_hand)
 }
 
-fn interaction_flags(
+pub(crate) fn interaction_flags(
     action: &pumpkin_plugin_api::events_wit::InteractAction,
     block: &str,
 ) -> Option<Vec<Arc<dyn Flag>>> {
@@ -645,6 +679,7 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
 /// Register every listener, in the Java declaration order.
 pub fn register_all(context: &Context) {
     crate::damage::register(context);
+    crate::explosion::register(context);
     context.register_event_handler::<PlayerDropItemEvent, _>(
         OnPlayerDropItem,
         EventPriority::High,

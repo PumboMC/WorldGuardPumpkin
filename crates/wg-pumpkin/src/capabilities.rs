@@ -32,12 +32,8 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         | "block-trampling"
         | "firework-damage"
         | "use-dripleaf"
-        | "wind-charge-burst"
         | "item-pickup"
         | "exp-drops"
-        | "enderdragon-block-damage"
-        | "breeze-charge-explosion"
-        | "wither-damage"
         | "snowman-trails"
         | "ravager-grief"
         | "entity-painting-destroy"
@@ -52,20 +48,20 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         | "nonplayer-protection-domains" => Unsupported(
             "This flag is not enforced in this Pumpkin port. Do not rely on it for protection.",
         ),
-        "water-flow" | "lava-flow" | "ghast-fireball" | "lava-fire" | "lightning" | "ice-form"
-        | "snow-fall" | "copper-fade" | "snow-melt" | "ice-melt" | "frosted-ice-melt"
-        | "soil-dry" | "coral-fade" | "grass-growth" | "mycelium-spread" | "vine-growth"
-        | "rock-growth" | "mushroom-growth" | "sculk-growth" => Unsupported(
+        "water-flow" | "lava-flow" | "lava-fire" | "lightning" | "ice-form" | "snow-fall"
+        | "copper-fade" | "snow-melt" | "ice-melt" | "frosted-ice-melt" | "soil-dry"
+        | "coral-fade" | "grass-growth" | "mycelium-spread" | "vine-growth" | "rock-growth"
+        | "mushroom-growth" | "sculk-growth" => Unsupported(
             "The public host lacks a classifiable event/world or does not fire this cause. This flag is not currently enforced.",
         ),
         "fire-spread" => Partial(
             "Host fire-spread and block-burn events are checked. Other ignition paths and Java's adjacent-fire removal are not covered.",
         ),
-        "creeper-explosion" | "other-explosion" => Unsupported(
-            "The host omits reliable explosion world, source and affected blocks. These explosion flags are not enforced.",
+        "enderdragon-block-damage" | "wither-damage" => Unsupported(
+            "The host never reports an explosion or block change caused by this entity, so this flag is not enforced.",
         ),
-        "tnt" => Partial(
-            "Only right-click interaction with a TNT block is checked. Explosion damage, redstone and other ignition paths are not protected.",
+        "creeper-explosion" | "tnt" => Partial(
+            "Explosions are attributed to the exploding entity's position: the host does not report who lit TNT or whom a creeper was chasing.",
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
             "Only known right-click block interactions are checked. Item use, sneak-placement and entity interactions are not fully distinguished.",
@@ -131,7 +127,7 @@ mod tests {
             "pistons",
             "water-flow",
             "fire-spread",
-            "other-explosion",
+            "creeper-explosion",
             "mob-spawning",
             "spawn",
         ] {
@@ -139,6 +135,8 @@ mod tests {
         }
         assert!(limitation("greeting").is_none());
         assert!(limitation("build").is_none());
+        assert!(limitation("other-explosion").is_none());
+        assert!(limitation("ghast-fireball").is_none());
         assert!(unsupported_reason("water-flow").is_some());
         assert!(unsupported_reason("water-flow-group").is_some());
         assert!(unsupported_reason("fire-spread").is_none());

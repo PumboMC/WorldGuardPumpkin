@@ -34,6 +34,7 @@ mod claims;
 mod commands;
 mod damage;
 mod events;
+mod explosion;
 mod flag_args;
 mod flag_helper;
 /// Selection-driven `/rg` subcommands.

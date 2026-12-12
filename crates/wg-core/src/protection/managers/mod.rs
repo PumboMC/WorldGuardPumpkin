@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::local_player::LocalPlayer;
+use crate::protection::association::RegionAssociable;
 use crate::protection::flags::flag::Flag;
 use crate::protection::flags::registry::FlagRegistry;
 use crate::protection::regions::{GLOBAL_REGION, ProtectedRegion, RegionType};
@@ -813,20 +814,42 @@ impl RegionQuery {
         extra: &[Arc<dyn Flag>],
         world_config: &crate::config::WorldConfiguration,
     ) -> bool {
-        let set = self.applicable_regions(location, QueryOption::ComputeParents, world_config);
         let subject = crate::protection::association::subject(player);
-        let build = set.query_state(
-            Some(&subject),
-            std::slice::from_ref(&crate::protection::flags::builtin::BUILD),
-        );
-        if extra.is_empty() {
-            return crate::protection::flags::value::State::test(&[build]);
-        }
-        crate::protection::flags::value::State::test(&[
-            crate::protection::flags::value::State::deny_to_none(build),
-            set.query_state(Some(&subject), extra),
-        ])
+        self.test_build_with(location, &subject, extra, world_config)
     }
+
+    /// [`Self::test_build`] for any associable, such as a non-player cause.
+    ///
+    /// Java's `testBuild(Location, RegionAssociable, StateFlag...)`.
+    pub fn test_build_with(
+        &self,
+        location: &Location,
+        subject: &dyn RegionAssociable,
+        extra: &[Arc<dyn Flag>],
+        world_config: &crate::config::WorldConfiguration,
+    ) -> bool {
+        let set = self.applicable_regions(location, QueryOption::ComputeParents, world_config);
+        build_allowed(set.as_ref(), subject, extra)
+    }
+}
+
+/// The `testBuild` combination over an already resolved region set.
+pub fn build_allowed(
+    set: &dyn ApplicableRegionSet,
+    subject: &dyn RegionAssociable,
+    extra: &[Arc<dyn Flag>],
+) -> bool {
+    let build = set.query_state(
+        Some(subject),
+        std::slice::from_ref(&crate::protection::flags::builtin::BUILD),
+    );
+    if extra.is_empty() {
+        return crate::protection::flags::value::State::test(&[build]);
+    }
+    crate::protection::flags::value::State::test(&[
+        crate::protection::flags::value::State::deny_to_none(build),
+        set.query_state(Some(subject), extra),
+    ])
 }
 
 impl std::fmt::Debug for QueryCache {
