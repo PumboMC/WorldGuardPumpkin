@@ -585,6 +585,7 @@ fn waterloggable(
 fn use_what(flags: &[Arc<dyn Flag>]) -> &'static str {
     match flags.last().map(|flag| flag.name()) {
         Some("chest-access") => "open that",
+        Some("sleep") => "sleep",
         Some("respawn-anchors") => "use anchors",
         Some("tnt") => "use explosives",
         _ => "use that",
@@ -622,43 +623,177 @@ pub(crate) fn interaction_flags(
         return None;
     }
     let name = block.strip_prefix("minecraft:").unwrap_or(block);
-    if matches!(
+    if !modified_on_right_click(name) {
+        return None;
+    }
+    Some(if considered_building_if_used(name) {
+        Vec::new()
+    } else if inventory_block(name) {
+        vec![builtin::CHEST_ACCESS.clone()]
+    } else if matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil") {
+        vec![builtin::USE_ANVIL.clone()]
+    } else if name.ends_with("_bed") {
+        vec![builtin::INTERACT.clone(), builtin::SLEEP.clone()]
+    } else if name == "respawn_anchor" {
+        vec![builtin::INTERACT.clone(), builtin::RESPAWN_ANCHORS.clone()]
+    } else if name == "tnt" {
+        vec![builtin::INTERACT.clone(), builtin::TNT.clone()]
+    } else if use_flag_applicable(name) {
+        vec![builtin::INTERACT.clone(), builtin::USE.clone()]
+    } else {
+        vec![builtin::INTERACT.clone()]
+    })
+}
+
+/// The blocks Java's `Materials` marks `MODIFIED_ON_RIGHT`, directly or by tag.
+///
+/// Java also treats a block missing from its material table as modified; the table is
+/// not ported, so only these blocks are checked when right-clicked.
+fn modified_on_right_click(name: &str) -> bool {
+    matches!(
+        name,
+        "dispenser"
+            | "note_block"
+            | "tnt"
+            | "bookshelf"
+            | "spawner"
+            | "chest"
+            | "redstone_wire"
+            | "furnace"
+            | "lever"
+            | "jukebox"
+            | "cake"
+            | "repeater"
+            | "enchanting_table"
+            | "brewing_stand"
+            | "dragon_egg"
+            | "command_block"
+            | "beacon"
+            | "anvil"
+            | "chipped_anvil"
+            | "damaged_anvil"
+            | "trapped_chest"
+            | "comparator"
+            | "daylight_detector"
+            | "hopper"
+            | "dropper"
+            | "structure_block"
+            | "repeating_command_block"
+            | "chain_command_block"
+            | "barrel"
+            | "bell"
+            | "blast_furnace"
+            | "campfire"
+            | "composter"
+            | "jigsaw"
+            | "smoker"
+            | "sweet_berry_bush"
+            | "beehive"
+            | "bee_nest"
+            | "respawn_anchor"
+            | "soul_campfire"
+            | "light"
+            | "cave_vines"
+            | "cave_vines_plant"
+            | "chiseled_bookshelf"
+            | "decorated_pot"
+            | "vault"
+            | "test_block"
+            | "test_instance_block"
+            | "flower_pot"
+            | "candle"
+            | "candle_cake"
+            | "cauldron"
+            | "water_cauldron"
+            | "lava_cauldron"
+            | "powder_snow_cauldron"
+    ) || name.ends_with("shulker_box")
+        || name.ends_with("_button")
+        || name.starts_with("potted_")
+        || name.ends_with("_bed")
+        || name.ends_with("_fence_gate")
+        || name.ends_with("_candle")
+        || name.ends_with("_candle_cake")
+        || name.ends_with("copper_chest")
+        || name.ends_with("copper_golem_statue")
+        || wooden_shelf(name)
+        || name.ends_with("_door")
+        || name.ends_with("_trapdoor")
+}
+
+/// `Tag.WOODEN_SHELVES`: the wood-type shelves, not the iron or copper ones.
+fn wooden_shelf(name: &str) -> bool {
+    name.strip_suffix("_shelf").is_some_and(|wood| {
+        matches!(
+            wood,
+            "oak"
+                | "spruce"
+                | "birch"
+                | "jungle"
+                | "acacia"
+                | "dark_oak"
+                | "mangrove"
+                | "cherry"
+                | "pale_oak"
+                | "bamboo"
+                | "crimson"
+                | "warped"
+        )
+    })
+}
+
+/// `Materials#isConsideredBuildingIfUsed`, for the blocks a right click can reach.
+fn considered_building_if_used(name: &str) -> bool {
+    matches!(
+        name,
+        "repeater" | "comparator" | "cake" | "dragon_egg" | "flower_pot" | "candle" | "candle_cake"
+    ) || name.starts_with("potted_")
+        || name.ends_with("_candle")
+        || name.ends_with("_candle_cake")
+}
+
+/// `Materials#isInventoryBlock`.
+fn inventory_block(name: &str) -> bool {
+    matches!(
         name,
         "chest"
-            | "trapped_chest"
-            | "ender_chest"
-            | "barrel"
-            | "hopper"
+            | "jukebox"
             | "dispenser"
-            | "dropper"
             | "furnace"
+            | "brewing_stand"
+            | "trapped_chest"
+            | "hopper"
+            | "dropper"
+            | "barrel"
             | "blast_furnace"
             | "smoker"
-            | "brewing_stand"
-    ) || name.ends_with("shulker_box")
-    {
-        Some(vec![builtin::CHEST_ACCESS.clone()])
-    } else if matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil") {
-        Some(vec![builtin::USE_ANVIL.clone()])
-    } else if name == "respawn_anchor" {
-        Some(vec![
-            builtin::INTERACT.clone(),
-            builtin::RESPAWN_ANCHORS.clone(),
-        ])
-    } else if name == "tnt" {
-        Some(vec![builtin::INTERACT.clone(), builtin::TNT.clone()])
-    } else if matches!(
-        name,
-        "lever" | "stone_button" | "polished_blackstone_button" | "note_block" | "bell"
-    ) || name.ends_with("_button")
+            | "chiseled_bookshelf"
+            | "crafter"
+            | "decorated_pot"
+    ) || wooden_shelf(name)
+        || name.ends_with("copper_chest")
+        || name.ends_with("shulker_box")
+}
+
+/// `Materials#isUseFlagApplicable`.
+fn use_flag_applicable(name: &str) -> bool {
+    name.ends_with("_button")
         || name.ends_with("_door")
         || name.ends_with("_trapdoor")
         || name.ends_with("_fence_gate")
-    {
-        Some(vec![builtin::INTERACT.clone(), builtin::USE.clone()])
-    } else {
-        None
-    }
+        || name.ends_with("_pressure_plate")
+        || matches!(
+            name,
+            "lever"
+                | "lectern"
+                | "enchanting_table"
+                | "bell"
+                | "loom"
+                | "cartography_table"
+                | "stonecutter"
+                | "grindstone"
+                | "vault"
+        )
 }
 
 struct OnPlayerDropItem;
@@ -933,6 +1068,42 @@ mod event_tests {
     use wg_core::protection::flags::value::State;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn right_clicked_blocks_follow_javas_material_classes() {
+        let names = |block| {
+            interaction_flags(&RightClickBlock, block).map(|flags| {
+                flags
+                    .iter()
+                    .map(|flag| flag.name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(names("minecraft:repeater"), Some(vec![]));
+        assert_eq!(names("potted_poppy"), Some(vec![]));
+        assert_eq!(names("oak_shelf"), Some(vec!["chest-access".into()]));
+        assert_eq!(
+            names("waxed_copper_chest"),
+            Some(vec!["chest-access".into()])
+        );
+        assert_eq!(
+            names("red_bed"),
+            Some(vec!["interact".into(), "sleep".into()])
+        );
+        assert_eq!(names("bell"), Some(vec!["interact".into(), "use".into()]));
+        assert_eq!(names("note_block"), Some(vec!["interact".into()]));
+        assert_eq!(names("water_cauldron"), Some(vec!["interact".into()]));
+        // Java's material table marks these as unchanged by a right click.
+        for block in [
+            "ender_chest",
+            "crafting_table",
+            "lectern",
+            "crafter",
+            "stone",
+        ] {
+            assert_eq!(names(block), None, "{block}");
+        }
+    }
 
     #[test]
     fn held_items_check_the_block_they_act_on() {

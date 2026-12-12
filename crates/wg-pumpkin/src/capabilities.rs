@@ -57,7 +57,7 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
             "Explosions are attributed to the exploding entity's position: the host does not report who lit TNT or whom a creeper was chasing.",
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
-            "Only known right-click block interactions are checked. Item use, sneak-placement and entity interactions are not fully distinguished.",
+            "Right-clicked blocks are classified with Java's material lists. Blocks those lists do not mark as changed by a click, and interactions with entities, are not checked.",
         ),
         "vehicle-place" => Partial(
             "Checked when a player uses a boat or minecart item on a block. Using a boat while aiming at nothing but water or air is not covered.",
@@ -90,7 +90,7 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
             "Only the host's classified creature-spawn events are checked (egg/bucket paths); generic spawning is not covered.",
         ),
         "use" | "chest-access" => Partial(
-            "Only known block interactions are classified; held-item context and complete interaction coverage are unavailable.",
+            "Right-clicked blocks are classified with Java's material lists. Blocks those lists do not mark as changed by a click are not checked.",
         ),
         "crop-growth" => Partial(
             "Natural crop-growth events are checked; bonemeal and other uninstrumented growth paths are not protected.",
