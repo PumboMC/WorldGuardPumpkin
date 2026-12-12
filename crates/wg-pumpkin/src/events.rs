@@ -939,6 +939,18 @@ impl EventHandler<SignChangeEvent> for OnSignChange {
     }
 }
 
+/// Whether `entity_type` is in a configured list such as `mobs.block-creature-spawn`.
+fn spawn_denied_by_names(names: &[String], entity_type: &str) -> bool {
+    let entity_type = entity_type
+        .strip_prefix("minecraft:")
+        .unwrap_or(entity_type);
+    names.iter().any(|name| {
+        name.strip_prefix("minecraft:")
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(entity_type)
+    })
+}
+
 fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
     let entity_type = entity_type
         .strip_prefix("minecraft:")
@@ -985,13 +997,27 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
             y,
             z,
         );
-        let regions = guard.regions(&location);
-        if !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
-            || spawn_denied_by_list(
-                regions.query_value(None, &builtin::DENY_SPAWN),
-                &data.entity_type,
-            )
-        {
+        let config = guard.world_config(&location.extent);
+        let platform = crate::platform();
+        let use_spawn_event = platform
+            .configuration()
+            .global()
+            .read_boolean("regions.use-creature-spawn-event", true);
+        // Java's order: armor stands are judged as blocks, then the global block list, then
+        // the regions.
+        if data.entity_type.ends_with("armor_stand") {
+            return;
+        }
+        let denied = spawn_denied_by_names(&config.block_creature_spawn, &data.entity_type)
+            || (config.use_regions && use_spawn_event && {
+                let regions = guard.regions(&location);
+                !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
+                    || spawn_denied_by_list(
+                        regions.query_value(None, &builtin::DENY_SPAWN),
+                        &data.entity_type,
+                    )
+            });
+        if denied {
             data.cancelled = true;
             let _ = event.set(data);
         }
@@ -1319,6 +1345,15 @@ mod event_tests {
         assert!(set.test_state(None, &door));
         region.set_flag(&builtin::USE_ANVIL, Some(FlagValue::State(State::Deny)));
         assert!(!set.test_state(None, &anvil));
+    }
+
+    #[test]
+    fn configured_spawn_blocks_match_with_or_without_a_namespace() {
+        let names = vec!["minecraft:creeper".to_string(), "Zombie".to_string()];
+        assert!(spawn_denied_by_names(&names, "creeper"));
+        assert!(spawn_denied_by_names(&names, "minecraft:zombie"));
+        assert!(!spawn_denied_by_names(&names, "pig"));
+        assert!(!spawn_denied_by_names(&[], "pig"));
     }
 
     #[test]
