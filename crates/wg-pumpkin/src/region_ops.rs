@@ -88,9 +88,16 @@ impl CommandSuggestionHandler for FlagSuggestions {
                         .collect::<Vec<_>>()
                 })
                 .collect(),
+            // Flags this host cannot enforce are refused by `/rg flag`, so they are not offered.
             Completion::Flag => registry
                 .as_ref()
-                .map(|r| r.get_all().iter().map(|f| f.name().to_string()).collect())
+                .map(|r| {
+                    r.get_all()
+                        .iter()
+                        .map(|f| f.name().to_string())
+                        .filter(|name| crate::capabilities::unsupported_reason(name).is_none())
+                        .collect()
+                })
                 .unwrap_or_default(),
             Completion::World => platform
                 .world_names()
