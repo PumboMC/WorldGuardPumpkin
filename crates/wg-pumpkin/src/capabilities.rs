@@ -38,7 +38,6 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         | "ravager-grief"
         | "entity-painting-destroy"
         | "entity-item-frame-destroy"
-        | "pistons"
         | "frosted-ice-form"
         | "receive-chat"
         | "natural-health-regen"
@@ -124,7 +123,6 @@ mod tests {
     fn critical_unsupported_and_partial_flags_have_honest_diagnostics() {
         for name in [
             "chest-access",
-            "pistons",
             "water-flow",
             "fire-spread",
             "creeper-explosion",
@@ -137,6 +135,7 @@ mod tests {
         assert!(limitation("build").is_none());
         assert!(limitation("other-explosion").is_none());
         assert!(limitation("ghast-fireball").is_none());
+        assert!(limitation("pistons").is_none());
         assert!(unsupported_reason("water-flow").is_some());
         assert!(unsupported_reason("water-flow-group").is_some());
         assert!(unsupported_reason("fire-spread").is_none());

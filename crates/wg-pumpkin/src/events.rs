@@ -680,6 +680,7 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
 pub fn register_all(context: &Context) {
     crate::damage::register(context);
     crate::explosion::register(context);
+    crate::pistons::register(context);
     context.register_event_handler::<PlayerDropItemEvent, _>(
         OnPlayerDropItem,
         EventPriority::High,
