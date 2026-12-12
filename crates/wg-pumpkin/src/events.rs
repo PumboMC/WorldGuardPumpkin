@@ -626,10 +626,8 @@ impl EventHandler<PlayerCommandPreprocessEvent> for OnPlayerCommandPreprocess {
     }
 }
 
-/// Port of `RegionEventsListener#onSignChange`.
-///
-/// A sign is governed by `use`, not by a dedicated flag: the player is
-/// interacting with the block.
+/// Port of `EventAbstractionListener#onSignChange`, which Java treats as placing the sign
+/// block again: `block-place`, not `use`.
 struct OnSignChange;
 
 impl EventHandler<SignChangeEvent> for OnSignChange {
@@ -648,7 +646,12 @@ impl EventHandler<SignChangeEvent> for OnSignChange {
             data.block_pos.y,
             data.block_pos.z,
         );
-        let allowed = guard.check(&location, &player, &builtin::USE, "use that");
+        let allowed = guard.check(
+            &location,
+            &player,
+            &builtin::BLOCK_PLACE,
+            "place that block",
+        );
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;
