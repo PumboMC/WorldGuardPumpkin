@@ -73,8 +73,11 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         "enderdragon-block-damage" | "wither-damage" => Unsupported(
             "The host never reports an explosion or block change caused by this entity, so this flag is not enforced.",
         ),
-        "creeper-explosion" | "tnt" => Partial(
-            "Explosions are attributed to the exploding entity's position: the host does not report who lit TNT or whom a creeper was chasing.",
+        "creeper-explosion" => Partial(
+            "Explosions are attributed to the creeper's position: the host does not report whom a creeper was chasing.",
+        ),
+        "tnt" => Partial(
+            "The host removes TNT before reporting its explosion, so only TNT primed from a TNT block or a TNT minecart is recognised; summoned TNT counts as another explosion. Explosions are attributed to the TNT's position because the host does not report who lit it.",
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
             "Right-clicked blocks are classified with Java's material lists, and right-clicked entities with Java's entity classes. Blocks those lists do not mark as changed by a click are not checked.",

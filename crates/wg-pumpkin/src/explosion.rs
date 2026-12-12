@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
     BlockExplodeEvent, EntityExplodeEvent, EventHandler, EventPriority, EventRef,
+    ExplosionPrimeEvent,
 };
 use pumpkin_plugin_api::{Context, EntityType, Server};
 use wg_core::config::WorldConfiguration;
@@ -325,6 +326,51 @@ fn protect(
     (!decision.cancelled).then(|| decision.kept.iter().map(|i| blocks[*i]).collect())
 }
 
+/// TNT entities primed from a TNT block, by entity id.
+///
+/// The host removes a TNT entity before reporting its explosion, so the explosion's
+/// entity id no longer resolves to a type; the priming event is the only place the id is
+/// known to be TNT.
+static PRIMED_TNT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+
+/// How many primed TNT entities are remembered; older ones were unloaded or removed.
+const PRIMED_TNT_LIMIT: usize = 4096;
+
+fn remember_primed_tnt(id: i32) {
+    let mut primed = PRIMED_TNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if primed.len() >= PRIMED_TNT_LIMIT {
+        primed.remove(0);
+    }
+    primed.push(id);
+}
+
+fn take_primed_tnt(id: i32) -> bool {
+    let mut primed = PRIMED_TNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match primed.iter().position(|primed| *primed == id) {
+        Some(index) => {
+            primed.swap_remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
+struct OnExplosionPrime;
+
+impl EventHandler<ExplosionPrimeEvent> for OnExplosionPrime {
+    async fn handle(&self, _server: Server, event: EventRef<'_, ExplosionPrimeEvent>) {
+        if let Ok(data) = event.get()
+            && !data.cancelled
+        {
+            remember_primed_tnt(data.entity_id);
+        }
+    }
+}
+
 struct OnEntityExplode;
 
 impl EventHandler<EntityExplodeEvent> for OnEntityExplode {
@@ -336,7 +382,11 @@ impl EventHandler<EntityExplodeEvent> for OnEntityExplode {
             return;
         }
         let entity = data.target_world.get_entity_by_id(data.entity_id);
-        let source = Source::of(entity.as_ref().map(|entity| entity.get_type()));
+        let source = match &entity {
+            Some(entity) => Source::of(Some(entity.get_type())),
+            None if take_primed_tnt(data.entity_id) => Source::Tnt,
+            None => Source::Other,
+        };
         let (x, y, z) = entity
             .as_ref()
             .map_or(data.position, |entity| entity.get_position());
@@ -386,6 +436,11 @@ impl EventHandler<BlockExplodeEvent> for OnBlockExplode {
 }
 
 pub fn register(context: &Context) {
+    context.register_event_handler::<ExplosionPrimeEvent, _>(
+        OnExplosionPrime,
+        EventPriority::Lowest,
+        true,
+    );
     context.register_event_handler::<EntityExplodeEvent, _>(
         OnEntityExplode,
         EventPriority::High,
@@ -590,6 +645,14 @@ mod tests {
         // Wilderness, with no region at the target, stays breakable.
         let wilderness = RegionResultSet::new(Vec::new(), None);
         assert!(build_allowed(&wilderness, &outside, &flags));
+    }
+
+    #[test]
+    fn primed_tnt_is_recognised_once() {
+        remember_primed_tnt(-42);
+        assert!(take_primed_tnt(-42));
+        assert!(!take_primed_tnt(-42));
+        assert!(!take_primed_tnt(-43));
     }
 
     #[test]
