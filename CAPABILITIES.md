@@ -4,77 +4,129 @@ Target: Pumpkin `0.3.0+26.4-26.70`, commit
 `6f6321a824462476d958f854b29c11bf005e6993`, plugin WIT `pumpkin:plugin@0.2.0`.
 
 This port is not a complete production protection boundary. A saved flag is not
-proof of enforcement. The helper marks known gaps visibly; its diagnostic source
-is `crates/wg-pumpkin/src/capabilities.rs`.
+proof of enforcement. The flag helper (`/rg flags`) marks known gaps visibly; its
+diagnostic source is `crates/wg-pumpkin/src/capabilities.rs`.
 
-Fully unsupported flags cannot be changed using `/rg flag` or the interactive
-flag helper. Existing saved values remain visible but are not enforced. Partial
-flags remain configurable and show a warning explaining their limitations.
+Flags marked as not enforced cannot be changed using `/rg flag` or the flag
+helper, and `/rg flag` does not offer them in tab completion. Existing saved
+values remain visible but are not enforced. Partial flags remain configurable and
+show a warning explaining their limits.
 
-## Partial flag coverage
+## Enforced flags
+
+Flags use WorldGuard's names, value types, defaults, region groups, priorities,
+inheritance and `__global__` behaviour.
+
+| Area | Flags |
+| --- | --- |
+| Building | `passthrough`, `build`, `block-break`, `block-place`, `pistons` |
+| Combat | `pvp`, `firework-damage`, `invincible`, `fall-damage` |
+| Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst` |
+| Entities | `vehicle-destroy`, `ride`, `sleep`, `snowman-trails` |
+| Movement and messages | `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `deny-message` |
+| Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain`, `time-lock` |
+| Chat and commands | `send-chat`, `blocked-cmds`, `allowed-cmds` |
+| Nature | `snow-fall` |
+| Teleports | `teleport`, `teleport-message` (used by `/rg teleport`) |
+
+Explosions follow Java's listener order: blocks the cause may not build on are
+spared, so an explosion outside a region does not damage the region, and the
+explosion flags and global explosion switches apply afterwards.
+Piston pushes and pulls are refused when a moved block or its destination denies
+`pistons` or lies in a region the piston is not in; destroyed blocks are also
+checked one step along the move.
+
+## Partially enforced flags
 
 | Flags | Covered paths and remaining gaps |
 | --- | --- |
-| `interact`, `use`, `chest-access`, `use-anvil`, `respawn-anchors` | Recognized right-click blocks only. The event does not distinguish effective block use from every held-item or sneak-placement action. Entity interactions are not covered. |
-| `tnt` | Right-click TNT interaction only. Redstone ignition, explosion damage and blast boundaries are not protected. |
-| `item-drop` | Held-item drop/drop-stack only; other inventory/container paths may bypass the event. |
-| `damage-animals` | Direct player attacks on recognized non-hostile entities. Projectiles and unclassified types are not covered. |
-| `mob-damage` | Direct attacks by recognized non-tameable mobs and wither status damage. Projectile and tameable-mob cases are not covered. |
-| `enderman-grief` | Block pickup at the target region; placement lacks a corresponding host event. |
-| `fire-spread` | Host fire spread and block burning. Other ignition paths and Java's removal of adjacent fire after a denied burn are not reproduced. |
-| `mob-spawning`, `deny-spawn` | Classified creature events, currently egg/bucket paths, not generic or natural spawning. |
-| `lava-harden` | Basalt formation on a single-world server. Obsidian/cobblestone formation and multiple-world cases are not covered. |
-| `crop-growth` | Event-backed natural crop growth, not bonemeal or every growth path. |
-| `moisture-change` | Moisture updates, not dry farmland converting directly to dirt. |
-| `leaf-decay` | Natural leaf-decay events, not every destruction path. |
-| `spawn` | `/rg spawn`, not automatic respawn override. |
-| `weather-lock` | Clear/downfall only; thunder is mapped to downfall. |
+| `interact`, `use`, `chest-access`, `use-anvil`, `respawn-anchors` | Right-clicked blocks are classified with Java's `Materials` lists, and right-clicked entities with Java's entity classes. Blocks Java's material table does not list as changed by a click are not checked. |
+| `tnt` | Right-clicking TNT, and explosions of TNT primed from a TNT block or a TNT minecart. Summoned TNT counts as another explosion, because the host removes TNT before reporting its explosion. |
+| `creeper-explosion` | Explosions are attributed to the creeper's position; the host does not report whom it was chasing. |
+| `vehicle-place` | A player using a boat or minecart item on a block. A boat used while aiming only at water or air is not covered. |
+| `lighter` | A player using flint and steel or a fire charge on a block. Dispensers and other ignition sources are not covered. |
+| `item-pickup` | Checked where the collecting player or mob stands. Experience orbs, arrows and tridents are collected before the host asks. |
+| `item-drop` | Held-item drop and drop-stack events. |
+| `exp-drops` | Experience from broken blocks. The host does not let a plugin change experience from mob deaths, fishing or experience bottles. |
+| `damage-animals` | Direct and projectile attacks by players against a fixed list of non-hostile entity types. |
+| `mob-damage` | Mob projectiles, wither status damage and direct attacks by a fixed list of non-tameable mobs. |
+| `enderman-grief` | Enderman block pickup; the host reports no event for placement. |
+| `fire-spread` | Fire spreading (tested as fire placed by the source fire) and blocks burning. Java's removal of nearby fire after a refused burn is not reproduced. |
+| `ice-form` | Water freezing into ice. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block. |
+| `lava-harden` | Basalt formation only; lava turning into obsidian, cobblestone or stone fires no event. |
+| `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs and mob buckets. Natural spawning, spawners and `/summon` do not reach the host's creature spawn event. |
+| `crop-growth`, `leaf-decay`, `moisture-change` | The host's natural crop growth, leaf decay and farmland moisture events. |
+| `spawn` | Used by `/rg teleport -s`. The host's respawn event cannot change where a player respawns. |
+| `weather-lock` | Player weather has only clear and downfall, so thunder is shown as downfall. |
 
 ## Flags not enforced
 
-- **Fluids and explosions:** `water-flow`, `lava-flow`, `creeper-explosion`,
-  `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`,
-  `enderdragon-block-damage`, `wither-damage`.
-- **Interaction and damage:** `lighter`, `ride`, `potion-splash`,
-  `item-frame-rotation`, `block-trampling`, `firework-damage`, `use-dripleaf`,
-  `wind-charge-burst`, `vehicle-place`, `vehicle-destroy`,
-  `entity-painting-destroy`, `entity-item-frame-destroy`.
-- **Items and mob behavior:** `item-pickup`, `exp-drops`, `snowman-trails`,
-  `ravager-grief`, `nonplayer-protection-domains`.
-- **Nature:** `pistons`, `lava-fire`, `lightning`, `ice-form`, `snow-fall`,
-  `snow-melt`, `ice-melt`, `frosted-ice-form`, `frosted-ice-melt`, `copper-fade`,
-  `soil-dry`, `coral-fade`, `grass-growth`, `mycelium-spread`, `vine-growth`,
-  `rock-growth`, `mushroom-growth`, `sculk-growth`.
-- **Player behavior:** `receive-chat`, `natural-health-regen`,
-  `natural-hunger-drain`, `enderpearl`, `chorus-fruit-teleport`.
+| Flags | Why |
+| --- | --- |
+| `water-flow`, `lava-flow` | The liquid flow event reports the same block as source and destination, always names water, and fires after the destination block was broken. |
+| `lava-fire` | The ignite event carries no world or cause, and lava does not fire it. |
+| `lightning` | The lightning strike event does not say which world it is in. |
+| `snow-melt`, `ice-melt`, `frosted-ice-melt`, `soil-dry`, `coral-fade`, `copper-fade` | The host declares a block fade event but never fires it. |
+| `grass-growth`, `mycelium-spread`, `vine-growth`, `rock-growth`, `mushroom-growth`, `sculk-growth` | Block spread fires only for fire, and sculk bloom never fires. |
+| `frosted-ice-form` | Frost Walker fires no event. |
+| `enderdragon-block-damage`, `wither-damage` | The host never reports an explosion or block change caused by these entities. |
+| `ravager-grief` | Ravagers breaking blocks fires no event. |
+| `entity-painting-destroy`, `entity-item-frame-destroy` | Hanging-entity break events are declared but never fired. |
+| `item-frame-rotation` | The host does not expose what an item frame holds; frames follow `build`. |
+| `potion-splash` | The splash event does not say who threw the potion. |
+| `block-trampling`, `use-dripleaf` | Stepping on farmland, turtle eggs or dripleaf fires no event. |
+| `receive-chat` | The chat event's recipient list is empty and changes to it are ignored. |
+| `natural-health-regen` | The health regain event does not say why health was regained. |
+| `enderpearl`, `chorus-fruit-teleport` | The teleport event does not say what caused the teleport. |
+| `nonplayer-protection-domains` | Non-player causes are not given protection domains by this port. |
 
-The fluid event lacks world/material information and does not identify a reliable
-source; some block mutations occur before cancellation. Explosion events omit a
-reliable source, world and affected-block list. The plugin no longer combines
-unrelated explosion flags as a substitute for source classification. These need
-better host hooks, not just an additional plugin listener.
+## Not covered by any flag
+
+- Filling a bucket: the host removes the liquid before its event, so refusing it
+  would delete the liquid. Emptying a bucket is checked as `block-place`.
+- Interactions are attributed to the exploding, pushing or spreading block or
+  entity; the host does not report the player behind TNT, projectiles fired by
+  dispensers, or a creeper's target.
 
 ## Global configuration
 
-The generic player-damage handler applies the configured fall, lava, fire,
-lightning, drowning, suffocation, contact, void and explosion damage switches to
-their matching damage types. Direct recognized mob damage and enderman block
-pickup also have global controls. These are separate from region bypass.
+Applied: the explosion switches (`ignition.block-tnt`, `ignition.block-tnt-block-damage`,
+`mobs.block-creeper-*`, `mobs.block-fireball-*`, `mobs.block-wither-skull-*`,
+`mobs.block-windcharge-explosions`, `mobs.block-enderdragon-block-damage`,
+`mobs.block-other-explosions`, `regions.explosion-flags-block-entity-damage`),
+`mobs.block-creature-spawn`, `regions.use-creature-spawn-event`, the fire spread,
+ice, snow, leaf, crop and soil switches, `dynamics.snow-fall-blocks`, the player
+damage switches, direct mob damage and enderman pickup.
 
-Many other Java-style configuration options are parsed for compatibility but
-have no live consumer. Do not assume that a global switch works because a
-similarly named region flag works. Remaining areas include global explosion and
-fire/flow controls, physics, sponge simulation, potion/item restrictions,
-sign-chest protection, trampling, weather, most mob restrictions, automatic rescue
-teleports, hopper and portal handling, and global growth/fade controls.
+Many other Java options are parsed for compatibility but have no live consumer,
+including physics, sponge simulation, potion and item restrictions, sign-chest
+protection, trampling, weather, automatic rescue teleports, hopper and portal
+handling.
 
-## Blacklist and whitelist
+## Permissions
 
-Allow/deny rules run on normal block break/place, recognized right-click block
-interaction and held-item drop paths. Rule-specific permission exemptions use the
-actual actor. Group exemptions require a group provider, which this host adapter
-does not have. Other acquire/equip/dispense/item-use paths and tell/notify/log/
-kick/ban actions are not implemented; unsupported actions produce warnings.
+Pumpkin namespaces permissions with a colon, so Java's `worldguard.region.claim`
+is `worldguard:region.claim`. Registered nodes:
+
+| Node | Default | Grants |
+| --- | --- | --- |
+| `worldguard:use` | everyone | `/rg` and `/wg` themselves |
+| `worldguard:reload` | op level 3 | `/wg reload` |
+| `worldguard:bypass` | op level 3 | bypassing region protection |
+| `worldguard:region.list` | op level 3 | `/rg list` |
+| `worldguard:region.save` | op level 3 | `/rg save` |
+| `worldguard:region.load` | op level 3 | `/rg load` |
+| `worldguard:region.claim` | op level 3 | `/rg claim` |
+| `worldguard:region.define` | op level 3 | `/rg define` |
+
+Per-region nodes follow Java's names (for example
+`worldguard:region.flag.regions.<id>`, `worldguard:region.flag.flags.<flag>.<value>.<id>`,
+and the `.own.` and `.member.` forms) and default to operators.
+
+Permission checks are asynchronous on this host. Commands await them. Listeners
+await `worldguard:bypass` and `worldguard.god.override-regions` before checking an
+event; any other node asked during an event is answered from the player's explicit
+grants and the registered default, without the host's permission-check event.
 
 ## Commands, storage and lifecycle
 
@@ -82,24 +134,23 @@ kick/ban actions are not implemented; unsupported actions produce warnings.
   online profiles can be resolved; offline name entries require `-n`.
 - Permission-group domains and group-specific claim limits are unsupported.
   Stored group domains are refused rather than silently ignored.
-- World-scoped permission lookup, WorldEdit's `//world` override, complete Java
-  command-switch/admin-command parity and offline profile services are missing.
-- World maximum height and vanilla spawn-protection bounds cannot be read through
-  this adapter. Defaults are not proof of the server's actual bounds.
 - World configuration reload retains old settings on invalid input and refuses
   dirty region state. Startup-only global settings still require restart; region
   reload is not atomic across worlds.
 - Region storage is local YAML, not SQL. YAML anchors, aliases and tags are not
-  supported. Save concurrency and real Java-produced files need broader testing.
+  supported.
 - Movement validation is separated from observed boundary effects. Effects can
-  lag up to the session tick, brief unobserved crossings can be missed, and the
-  host has no final-acceptance callback. Bedrock movement requires separate
-  verification.
+  lag up to the session tick, and brief unobserved crossings can be missed.
+
+## Performance
+
+Listening for entity mounting and entity-formed blocks (`ride`, `snowman-trails`)
+makes the host tick entities in order rather than in parallel islands.
 
 ## Verification limits
 
-Native tests exercise region decisions, parsing and lifecycle logic. A successful
-Wasm build verifies compilation, not gameplay cancellation. Runtime checks must
-exercise the particular event path, actors, dimensions and other plugins in use.
-Graphical-client appearance and a complete gameplay protection matrix remain
-unverified.
+Native tests exercise region decisions, parsing, explosion, piston, interaction
+and spawn classification. A console boot test on the target host confirmed that
+the plugin loads, `/rg flag` and `/rg flags` work, and a TNT explosion in a region
+denying `tnt` keeps its blocks. Player-driven paths (building, interaction,
+combat, movement, vehicles, pickup) need in-game testing with a real client.

@@ -10,35 +10,37 @@ Built for Pumpkin **0.3.0+26.4-26.70** (plugin API v0.2). Install `wg_pumpkin.wa
 
 - Create cuboid, polygonal and global regions with owners, members, priorities and inheritance.
 - Manage regions using `/rg`, including `/rg claim`, `/rg define`, `/rg info`, `/rg addmember` and `/rg flag`.
-- Browse region flags with `/rg flags`; hover over a flag for details.
-- Protect supported block actions, interactions, chat, combat and other events. Blacklists support block breaking, placement, recognized interactions and held-item drops.
+- Browse region flags with `/rg flags`; hover over a flag for details. `/rg flag` tab-completes every flag this port enforces.
+- Protect building, block and entity interactions, explosions, pistons, vehicles, item pickup and drops, combat, chat, commands, spawning and natural block changes.
+- Apply entry and exit rules, greetings and farewells (chat and title), game mode, healing, feeding, time and weather locks while players move between regions.
+- Blacklists support block breaking, placement, recognized right-click block interactions and held-item drops.
 
-## Protection coverage
+## Supported flags
 
-**This port is not a complete protection boundary.** Not every Java WorldGuard flag or configuration option is enforced. Test the specific protections you need before using them on a live server.
+**This port is not a complete protection boundary.** Test the protections you need before relying on them on a live server.
 
-### Supported paths
+- **Enforced:** `passthrough`, `build`, `block-break`, `block-place`, `pistons`, `pvp`, `firework-damage`, `invincible`, `fall-damage`, `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst`, `vehicle-destroy`, `ride`, `sleep`, `snowman-trails`, `snow-fall`, `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `game-mode`, `heal-*`, `feed-*`, `natural-hunger-drain`, `time-lock`, `send-chat`, `blocked-cmds`, `allowed-cmds`, `teleport`, `teleport-message`.
+- **Partially enforced:** `interact`, `use`, `chest-access`, `use-anvil`, `respawn-anchors`, `tnt`, `creeper-explosion`, `vehicle-place`, `lighter`, `item-pickup`, `item-drop`, `exp-drops`, `damage-animals`, `mob-damage`, `enderman-grief`, `fire-spread`, `ice-form`, `lava-harden`, `mob-spawning`, `deny-spawn`, `crop-growth`, `leaf-decay`, `moisture-change`, `spawn`, `weather-lock`.
+- **Not enforced:** `water-flow`, `lava-flow`, `lava-fire`, `lightning`, `snow-melt`, `ice-melt`, `frosted-ice-form`, `frosted-ice-melt`, `soil-dry`, `coral-fade`, `copper-fade`, `grass-growth`, `mycelium-spread`, `vine-growth`, `rock-growth`, `mushroom-growth`, `sculk-growth`, `enderdragon-block-damage`, `wither-damage`, `ravager-grief`, `entity-painting-destroy`, `entity-item-frame-destroy`, `item-frame-rotation`, `potion-splash`, `block-trampling`, `use-dripleaf`, `receive-chat`, `natural-health-regen`, `enderpearl`, `chorus-fruit-teleport`, `nonplayer-protection-domains`.
 
-- Region management, including owners, members, priorities and inheritance.
-- Normal block breaking and placement, and WorldEdit edits made through the compatible WorldEdit integration.
-- Blacklist rules for block breaking, placement, recognized right-click block interactions and held-item drops.
+Flags that are not enforced cannot be changed; partial flags remain configurable with a warning. See [CAPABILITIES.md](CAPABILITIES.md) for what each partial flag covers, why each unsupported flag is not enforced, the applied global configuration options and known limitations.
 
-### Partially supported
+## Permissions
 
-- Interactions and container access cover recognized right-click blocks, not entity interactions or every held-item action.
-- Animal and mob damage cover certain direct attacks, not all projectiles or entity types.
-- TNT protection covers right-click interaction, not redstone ignition or explosions.
-- Fire spread, spawning, crop growth and several other flags cover only specific event paths.
+Permissions use Pumpkin's colon namespace, so Java's `worldguard.region.claim` is `worldguard:region.claim`.
 
-### Not enforced
+| Node | Default | Grants |
+| --- | --- | --- |
+| `worldguard:use` | everyone | `/rg` and `/wg` |
+| `worldguard:reload` | operators | `/wg reload` |
+| `worldguard:bypass` | operators | bypassing region protection |
+| `worldguard:region.list` | operators | `/rg list` |
+| `worldguard:region.save` | operators | `/rg save` |
+| `worldguard:region.load` | operators | `/rg load` |
+| `worldguard:region.claim` | operators | `/rg claim` |
+| `worldguard:region.define` | operators | `/rg define` |
 
-- Water and lava flow, explosion and blast-boundary protection.
-- Pistons, many block growth and fading events, item pickup and several entity interactions.
-- Permission-group domains and many Java-style global configuration options.
-
-The flag menu marks known gaps as `[partial]` or `[not enforced]`. Unsupported flags cannot be changed; partial flags remain configurable with a warning. Existing saved values for unsupported flags are not enforced.
-
-See [CAPABILITIES.md](CAPABILITIES.md) for the detailed flag-by-flag coverage, global configuration limitations and verification status.
+Per-region permissions follow WorldGuard's names, such as `worldguard:region.flag.regions.<id>` and `worldguard:region.addmember.own.<id>`, and default to operators (op level 3).
 
 ## Build
 
@@ -48,8 +50,7 @@ cargo build --locked --offline --release --target wasm32-wasip3 -p wg-pumpkin
 ```
 
 The Rust 1.100.0 toolchain and WASIp3 target are pinned in `rust-toolchain.toml`.
-The server must support WASIp3 as well as the pinned plugin WIT.
 
 ## Compatibility
 
-The plugin reports version **0.1.0** and targets Java WorldGuard **7.0.20** behavior. Pumpkin API compatibility details are in [API-AUDIT.md](API-AUDIT.md).
+The plugin reports version **0.1.0** and targets Java WorldGuard **7.0.20** behavior. Pumpkin API compatibility details are in [CAPABILITIES.md](CAPABILITIES.md).
