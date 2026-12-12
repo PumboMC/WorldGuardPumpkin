@@ -22,9 +22,7 @@ use wg_core::text::TextComponent;
 use crate::player::online_players;
 use crate::text as wg_text;
 
-/// Minecraft's overworld build bounds.
-///
-/// Used for an unresolved world; maximum Y is not exposed by the live-world API.
+/// Minecraft's overworld build bounds, used for a world that is not loaded.
 const DEFAULT_MIN_Y: i32 = -64;
 const DEFAULT_MAX_Y: i32 = 319;
 
@@ -327,15 +325,24 @@ impl WorldGuardPlatform for PumpkinPlatform {
             .unwrap_or(DEFAULT_MIN_Y)
     }
 
-    fn world_max_y(&self, _world: &str) -> i32 {
-        DEFAULT_MAX_Y
+    fn world_max_y(&self, world: &str) -> i32 {
+        // The host reports the exclusive build limit; WorldEdit's maximum is inclusive.
+        crate::player::world_by_name(&self.server, world)
+            .map(|world| world.get_max_y() - 1)
+            .unwrap_or(DEFAULT_MAX_Y)
     }
 
-    fn spawn_protection_bounds(&self, _world: &str) -> Option<((i32, i32), (i32, i32))> {
-        // Pumpkin exposes no server-level spawn-protection radius, and the
-        // vanilla `spawn-protection` gamerule is not reachable from a plugin.
-        // Without a radius WorldGuard protects nothing, so this reports none.
-        None
+    fn spawn_protection_bounds(&self, world: &str) -> Option<((i32, i32), (i32, i32))> {
+        // `BukkitWorldGuardPlatform#getSpawnProtection`: only the server's first world has
+        // spawn protection, a square of the configured radius around its spawn.
+        let first = self.server.get_all_worlds().into_iter().next()?;
+        if !crate::player::world_resource_name(&first).eq_ignore_ascii_case(world) {
+            return None;
+        }
+        spawn_square(
+            self.server.get_spawn_protection_radius(),
+            first.get_spawn_location().pos,
+        )
     }
 
     fn check_bypass(&self, player: &dyn LocalPlayer, _world: &str) -> bool {
@@ -377,6 +384,41 @@ impl WorldGuardPlatform for PumpkinPlatform {
 
     fn region_container(&self) -> Arc<RegionContainer> {
         self.regions.clone()
+    }
+}
+
+/// The square `radius` blocks around `spawn`, or none for a radius of zero.
+fn spawn_square(
+    radius: u32,
+    spawn: pumpkin_plugin_api::common::BlockPos,
+) -> Option<((i32, i32), (i32, i32))> {
+    let radius = i32::try_from(radius).ok().filter(|radius| *radius > 0)?;
+    Some((
+        (
+            spawn.x.saturating_sub(radius),
+            spawn.z.saturating_sub(radius),
+        ),
+        (
+            spawn.x.saturating_add(radius),
+            spawn.z.saturating_add(radius),
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::spawn_square;
+    use pumpkin_plugin_api::common::BlockPos;
+
+    #[test]
+    fn spawn_protection_is_a_square_of_the_radius_and_off_at_zero() {
+        let spawn = BlockPos {
+            x: 10,
+            y: 64,
+            z: -5,
+        };
+        assert_eq!(spawn_square(0, spawn), None);
+        assert_eq!(spawn_square(16, spawn), Some(((-6, -21), (26, 11))));
     }
 }
 
