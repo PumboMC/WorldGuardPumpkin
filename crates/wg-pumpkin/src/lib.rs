@@ -33,6 +33,7 @@ mod capabilities;
 mod claims;
 mod commands;
 mod damage;
+mod entities;
 mod events;
 mod explosion;
 mod flag_args;

@@ -284,7 +284,7 @@ fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {
 ///
 /// The numeric id comes from `player.as-entity().get-id()`, which is the only route from a
 /// `player` to the id the events carry: `player.get-id()` is a uuid.
-async fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
+pub(crate) async fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
     let shared = crate::platform().server();
     let handle = server
         .get_all_players()

@@ -24,15 +24,12 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
     use Coverage::{Partial, Unsupported};
     Some(match flag {
         "vehicle-place"
-        | "vehicle-destroy"
         | "lighter"
-        | "ride"
         | "potion-splash"
         | "item-frame-rotation"
         | "block-trampling"
         | "firework-damage"
         | "use-dripleaf"
-        | "item-pickup"
         | "exp-drops"
         | "snowman-trails"
         | "ravager-grief"
@@ -64,6 +61,9 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
             "Only known right-click block interactions are checked. Item use, sneak-placement and entity interactions are not fully distinguished.",
+        ),
+        "item-pickup" => Partial(
+            "Checked where the collecting player or mob stands, because the host does not say which item entity is collected. Experience orbs, arrows and tridents are picked up before the host asks.",
         ),
         "item-drop" => Partial(
             "Only held-item drop and drop-stack events are checked; other inventory and container drop paths are not protected.",

@@ -140,7 +140,7 @@ impl Guard {
     }
 
     /// Allow the action, or tell the player what was refused and report false.
-    fn check(
+    pub(crate) fn check(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
@@ -150,7 +150,7 @@ impl Guard {
         self.check_flags(location, player, std::slice::from_ref(flag), what)
     }
 
-    fn check_flags(
+    pub(crate) fn check_flags(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
@@ -724,6 +724,7 @@ pub fn register_all(context: &Context) {
     crate::damage::register(context);
     crate::explosion::register(context);
     crate::pistons::register(context);
+    crate::entities::register(context);
     context.register_event_handler::<PlayerDropItemEvent, _>(
         OnPlayerDropItem,
         EventPriority::High,
