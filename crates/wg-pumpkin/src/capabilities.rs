@@ -25,7 +25,6 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
     Some(match flag {
         "potion-splash"
         | "block-trampling"
-        | "firework-damage"
         | "use-dripleaf"
         | "ravager-grief"
         | "entity-painting-destroy"

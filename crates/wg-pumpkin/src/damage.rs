@@ -385,6 +385,49 @@ pub(crate) async fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinP
     Some(Arc::new(PumpkinPlayer::resolved(handle, shared).await))
 }
 
+/// Damage from a firework is refused where `firework-damage` is denied for its cause.
+///
+/// Java adds the flag to every damage a firework deals (`EventAbstractionListener#
+/// onEntityDamage`), and every branch of `RegionProtectionListener#onDamageEntity` refuses
+/// once a relevant flag is denied. The cause is the shooting player when there is one,
+/// otherwise the regions the firework is in.
+fn firework_damage_denied(
+    server: &Server,
+    event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
+    shooter: Option<&PumpkinPlayer>,
+) -> bool {
+    let Some(firework) = event
+        .target_world
+        .get_entity_by_id(event.damager_id)
+        .filter(|entity| entity.get_type() == pumpkin_plugin_api::EntityType::FireworkRocket)
+    else {
+        return false;
+    };
+    let Some(target) = crate::entities::entity_location(server, event.entity_id) else {
+        return false;
+    };
+    let guard = Guard::new(&crate::platform());
+    let flags = std::slice::from_ref(&*builtin::FIREWORK_DAMAGE);
+    let regions = guard.regions(&target);
+    let state = match shooter {
+        Some(player) => regions.query_state(
+            Some(&wg_core::protection::association::subject(player)),
+            flags,
+        ),
+        None => {
+            let (x, y, z) = firework.get_position();
+            let cause = guard.overlap_at(&wg_core::util::locations::Location::new(
+                target.extent.clone(),
+                x,
+                y,
+                z,
+            ));
+            regions.query_state(Some(&cause), flags)
+        }
+    };
+    state == Some(wg_core::protection::flags::value::State::Deny)
+}
+
 /// Port of `WorldGuardEntityListener#onEntityDamageByProjectile` for a projectile a mob
 /// shot at a player. `denied` answers whether a flag is denied for the player where they
 /// stand.
@@ -472,6 +515,9 @@ async fn damage_by_entity_denied(
         },
     };
     let defender = participant(server, event.entity_id).await;
+    if firework_damage_denied(server, event, attacker.as_deref()) {
+        return true;
+    }
     if let (None, Some(defender), Some(shooter)) = (&attacker, &defender, event.shooter_uuid) {
         let at = defender.location();
         let config = crate::platform().configuration().get(&at.extent);
