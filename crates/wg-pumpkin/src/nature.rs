@@ -182,9 +182,6 @@ impl EventHandler<EntityBlockFormEvent> for OnEntityBlockForm {
 }
 
 /// Port of `WorldGuardBlockListener#onBlockBurn`.
-///
-/// Java also removes the fire around a block whose burning it refused; that cleanup is
-/// not reproduced.
 struct OnBlockBurn;
 
 impl EventHandler<BlockBurnEvent> for OnBlockBurn {
@@ -198,15 +195,48 @@ impl EventHandler<BlockBurnEvent> for OnBlockBurn {
         let (world, location) = world_and_location(&data.target_world, data.block_pos);
         let guard = Guard::new(&crate::platform());
         let config = guard.world_config(&world);
-        if !autonomous_allowed(
-            &config,
-            config.disable_fire_spread
-                || config.fire_spread_disable_toggle
-                || listed(&config.disable_fire_spread_blocks, &data.block),
-            &builtin::FIRE_SPREAD,
-            |flag| guard.state_allows(&location, flag),
-        ) {
+        if config.disable_fire_spread {
             cancel!(event, data);
+            return;
+        }
+        if config.fire_spread_disable_toggle
+            || listed(&config.disable_fire_spread_blocks, &data.block)
+            || (config.use_regions && !guard.state_allows(&location, &builtin::FIRE_SPREAD))
+        {
+            extinguish_adjacent(&data.target_world, data.block_pos).await;
+            cancel!(event, data);
+        }
+    }
+}
+
+/// Clear fire neighboring a block whose burn was refused.
+async fn extinguish_adjacent(world: &pumpkin_plugin_api::World, pos: BlockPos) {
+    use pumpkin_plugin_api::world::BlockFlags;
+
+    for (x, y, z) in [
+        (0, 0, 1),
+        (0, 0, -1),
+        (0, 1, 0),
+        (0, -1, 0),
+        (1, 0, 0),
+        (-1, 0, 0),
+    ] {
+        let neighbor = BlockPos {
+            x: pos.x + x,
+            y: pos.y + y,
+            z: pos.z + z,
+        };
+        if matches!(
+            unnamespaced(&world.get_block(neighbor).name),
+            "fire" | "soul_fire"
+        ) {
+            world
+                .set_block_state(
+                    neighbor,
+                    0,
+                    BlockFlags::NOTIFY_NEIGHBORS | BlockFlags::NOTIFY_LISTENERS,
+                )
+                .await;
         }
     }
 }
@@ -257,15 +287,16 @@ impl EventHandler<BlockSpreadEvent> for OnBlockSpread {
             config.disable_fire_spread || config.fire_spread_disable_toggle || near_blocked,
             &builtin::FIRE_SPREAD,
             |flag| {
-                guard.build_allowed_for(
-                    &location,
-                    &cause,
-                    &[
-                        builtin::BLOCK_PLACE.clone(),
-                        builtin::LIGHTER.clone(),
-                        flag.clone(),
-                    ],
-                )
+                guard.state_allows(&location, flag)
+                    && guard.build_allowed_for(
+                        &location,
+                        &cause,
+                        &[
+                            builtin::BLOCK_PLACE.clone(),
+                            builtin::LIGHTER.clone(),
+                            flag.clone(),
+                        ],
+                    )
             },
         );
         if !allowed {

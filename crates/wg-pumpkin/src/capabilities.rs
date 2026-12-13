@@ -98,9 +98,6 @@ fn coverage(flag: &str) -> Option<Coverage> {
         | "sculk-growth" => Unsupported(
             "The host fires its block spread event only for fire, and its sculk bloom event not at all.",
         ),
-        "fire-spread" => Partial(
-            "Fire spreading and blocks burning are checked. Java's removal of nearby fire after a refused burn is not reproduced.",
-        ),
         "item-frame-rotation" => Unsupported(
             "The host does not expose what an item frame holds, so turning its item cannot be told apart from other use; frames follow build.",
         ),
@@ -155,12 +152,6 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "crop-growth" => Partial(
             "Natural crop-growth events are checked; bonemeal and other uninstrumented growth paths are not protected.",
         ),
-        "moisture-change" => Partial(
-            "Moisture events are checked; dry farmland converting directly to dirt is not protected.",
-        ),
-        "leaf-decay" => Partial(
-            "The host's natural leaf-decay event is checked, not every path that destroys leaves.",
-        ),
         "spawn" => Partial(
             "Used by /rg teleport -s. The host's respawn event cannot change where a player respawns.",
         ),
@@ -180,7 +171,7 @@ mod tests {
         for name in [
             "chest-access",
             "water-flow",
-            "fire-spread",
+            "ice-form",
             "creeper-explosion",
             "mob-spawning",
             "spawn",

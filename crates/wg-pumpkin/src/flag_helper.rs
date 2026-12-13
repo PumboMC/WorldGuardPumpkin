@@ -565,9 +565,9 @@ mod tests {
                     .contains("unsupported by the current Pumpkin API")
             );
         }
-        let fire = renderer.line(builtin::FIRE_SPREAD.as_ref(), false, 3);
-        assert!(plain(&fire).contains("fire-spread [partial]"));
-        assert!(find(&fire, "Allow").unwrap().click_event().is_some());
+        let ice = renderer.line(builtin::ICE_FORM.as_ref(), false, 3);
+        assert!(plain(&ice).contains("ice-form [partial]"));
+        assert!(find(&ice, "Allow").unwrap().click_event().is_some());
         let build = renderer.line(builtin::BUILD.as_ref(), false, 1);
         assert!(!plain(&build).contains("[partial]"));
         assert!(!plain(&build).contains("[not enforced]"));

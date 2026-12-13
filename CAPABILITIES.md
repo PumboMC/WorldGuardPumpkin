@@ -26,7 +26,7 @@ inheritance and `__global__` behaviour.
 | Movement and messages | `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `deny-message` |
 | Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain`, `time-lock` |
 | Chat and commands | `send-chat`, `blocked-cmds`, `allowed-cmds` |
-| Nature | `snow-fall` |
+| Nature | `snow-fall`, `fire-spread`, `leaf-decay`, `moisture-change` |
 | Teleports | `teleport`, `teleport-message` (used by `/rg teleport`) |
 
 Explosions follow Java's listener order: blocks the cause may not build on are
@@ -51,11 +51,10 @@ checked one step along the move.
 | `damage-animals` | Direct and projectile attacks by players against a fixed list of non-hostile entity types. |
 | `mob-damage` | Mob projectiles, wither status damage and direct attacks by a fixed list of non-tameable mobs. |
 | `enderman-grief` | Enderman block pickup; the host reports no event for placement. |
-| `fire-spread` | Fire spreading (tested as fire placed by the source fire) and blocks burning. Java's removal of nearby fire after a refused burn is not reproduced. |
 | `ice-form` | Water freezing into ice. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block. |
 | `lava-harden` | Basalt formation only; lava turning into obsidian, cobblestone or stone fires no event. |
 | `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs and mob buckets. Natural spawning, spawners and `/summon` do not reach the host's creature spawn event. |
-| `crop-growth`, `leaf-decay`, `moisture-change` | The host's natural crop growth, leaf decay and farmland moisture events. |
+| `crop-growth` | The host reports natural crop growth for some crops. Bonemeal and other growth paths can bypass this event. |
 | `spawn` | Used by `/rg teleport -s`. The host's respawn event cannot change where a player respawns. |
 | `weather-lock` | Player weather has only clear and downfall, so thunder is shown as downfall. |
 
