@@ -323,52 +323,38 @@ pub(crate) fn is_hostile(kind: &pumpkin_plugin_api::EntityType) -> bool {
     )
 }
 
-// A deliberately limited set of known non-tameable living attackers. The WIT
-// entity resource exposes neither a living-entity predicate nor tame state.
-fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {
+// Concrete Bukkit Tameable types for the pinned Minecraft generation.
+fn is_tameable(kind: &pumpkin_plugin_api::EntityType) -> bool {
     use pumpkin_plugin_api::EntityType as E;
     matches!(
         kind,
-        E::Zombie
-            | E::Husk
-            | E::Drowned
-            | E::ZombieVillager
-            | E::Skeleton
-            | E::Stray
-            | E::WitherSkeleton
-            | E::Creeper
-            | E::Spider
-            | E::CaveSpider
-            | E::Enderman
-            | E::Blaze
-            | E::Ghast
-            | E::Slime
-            | E::MagmaCube
-            | E::Witch
-            | E::Pillager
-            | E::Vindicator
-            | E::Evoker
-            | E::Ravager
-            | E::Guardian
-            | E::ElderGuardian
-            | E::Shulker
-            | E::Silverfish
-            | E::Endermite
-            | E::Phantom
-            | E::Piglin
-            | E::PiglinBrute
-            | E::ZombifiedPiglin
-            | E::Hoglin
-            | E::Zoglin
-            | E::Warden
-            | E::Wither
-            | E::EnderDragon
-            | E::Breeze
-            | E::Bogged
-            | E::Vex
-            | E::IronGolem
-            | E::SnowGolem
+        E::Camel
+            | E::CamelHusk
+            | E::Cat
+            | E::Donkey
+            | E::Horse
+            | E::Llama
+            | E::Mule
+            | E::Nautilus
+            | E::Parrot
+            | E::SkeletonHorse
+            | E::TraderLlama
+            | E::Wolf
+            | E::ZombieHorse
+            | E::ZombieNautilus
     )
+}
+
+fn direct_mob_damage_denied(
+    config: &wg_core::config::WorldConfiguration,
+    source: &pumpkin_plugin_api::EntityType,
+    living: bool,
+    region_denies: impl FnOnce() -> bool,
+) -> bool {
+    living
+        && *source != pumpkin_plugin_api::EntityType::Player
+        && (config.disable_mob_damage
+            || (config.use_regions && !is_tameable(source) && region_denies()))
 }
 
 /// A player, found by the numeric entity id a damage event carries.
@@ -533,19 +519,12 @@ async fn damage_by_entity_denied(
         let at = defender.location();
         let platform = crate::platform();
         let config = platform.configuration().get(&at.extent);
-        if let Some(world) = crate::player::world_by_name(server, &at.extent)
-            && let Some(source) = world
-                .get_entities()
-                .into_iter()
-                .find(|entity| i64::from(entity.get_id()) == i64::from(event.damager_id))
-            && is_non_tameable_mob(&source.get_type())
-        {
+        if let Some(source) = event.target_world.get_entity_by_id(event.damager_id) {
             let guard = Guard::new(&platform);
-            if config.disable_mob_damage
-                || (config.use_regions && guard.denied_at(&at, defender, &builtin::MOB_DAMAGE))
-            {
-                denied = true;
-            }
+            denied |=
+                direct_mob_damage_denied(&config, &source.get_type(), source.is_living(), || {
+                    guard.denied_at(&at, defender, &builtin::MOB_DAMAGE)
+                });
         }
     }
     if let (Some(attacker), None) = (&attacker, &defender) {
@@ -756,9 +735,48 @@ mod tests {
         use pumpkin_plugin_api::EntityType as E;
         assert!(is_non_hostile_animal(&E::Cow));
         assert!(!is_non_hostile_animal(&E::Zombie));
-        assert!(is_non_tameable_mob(&E::Zombie));
-        assert!(!is_non_tameable_mob(&E::Wolf));
-        assert!(!is_non_tameable_mob(&E::Arrow));
+        let mut config =
+            wg_core::config::WorldConfiguration::new("world", std::path::Path::new("."));
+        config.use_regions = true;
+        assert!(direct_mob_damage_denied(&config, &E::Zombie, true, || true));
+        assert!(direct_mob_damage_denied(
+            &config,
+            &E::Pufferfish,
+            true,
+            || true
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Wolf,
+            true,
+            || unreachable!()
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Nautilus,
+            true,
+            || unreachable!()
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Arrow,
+            false,
+            || unreachable!()
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Player,
+            true,
+            || unreachable!()
+        ));
+        config.disable_mob_damage = true;
+        assert!(direct_mob_damage_denied(
+            &config,
+            &E::Wolf,
+            true,
+            || unreachable!()
+        ));
+
         assert!(!is_non_hostile_animal(&E::Arrow));
         // Java treats allays as building-like, not damage-animals targets.
         assert!(!is_non_hostile_animal(&E::Allay));

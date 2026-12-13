@@ -135,7 +135,7 @@ fn coverage(flag: &str) -> Option<Coverage> {
             "Direct and projectile attacks by players are checked against a fixed list of non-hostile entity types; entity types outside that list are not protected.",
         ),
         "mob-damage" => Partial(
-            "Mob projectiles, wither status damage and direct attacks by a fixed list of non-tameable mobs are checked; direct attacks by other mob types are not.",
+            "Checks direct living mob attacks and wither status damage. The regional rule exempts tameable direct attackers, and projectile checks require a shooter the host can resolve.",
         ),
         "enderman-grief" => Partial(
             "Only the host's cancellable enderman block-pickup path is checked. Enderman block placement is not protected.",

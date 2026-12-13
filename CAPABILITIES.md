@@ -53,7 +53,7 @@ checked one step along the move.
 | `item-drop` | Held-item drop and drop-stack events. |
 | `exp-drops` | Experience from broken blocks. The host does not let a plugin change experience from mob deaths, fishing or experience bottles. |
 | `damage-animals` | Direct and projectile attacks by players against a fixed list of non-hostile entity types. |
-| `mob-damage` | Mob projectiles, wither status damage and direct attacks by a fixed list of non-tameable mobs. |
+| `mob-damage` | Direct attacks by living non-players, with tameable attackers exempt from the regional rule, and wither status damage. Projectile checks require a shooter the host can resolve. |
 | `enderman-grief` | Enderman block pickup; the host reports no event for placement. |
 | `ice-form` | Water freezing into ice. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block. |
 | `lava-harden` | Basalt formation only; lava turning into obsidian, cobblestone or stone fires no event. |
