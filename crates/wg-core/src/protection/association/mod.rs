@@ -267,8 +267,6 @@ pub struct RegionOverlapAssociation {
     /// set whose regions all have priority `<= 0` still matches at `0`.
     max_priority: i32,
     max_priority_regions: Arc<Vec<Arc<ProtectedRegion>>>,
-    /// The cause's domains, matched against `nonplayer-protection-domains`.
-    domain_store: Option<Arc<Vec<String>>>,
 }
 
 impl RegionOverlapAssociation {
@@ -279,7 +277,6 @@ impl RegionOverlapAssociation {
             use_max_priority,
             max_priority: 0,
             max_priority_regions: Arc::new(Vec::new()),
-            domain_store: None,
         };
         association.calc_max_priority();
         association
@@ -313,42 +310,33 @@ impl RegionOverlapAssociation {
         self.source.iter().any(|r| Arc::ptr_eq(r, region))
     }
 
-    /// Whether any of `region`'s non-player protection domains intersects
-    /// `domains`.
-    ///
-    /// Port of `AbstractRegionOverlapAssociation#checkNonplayerProtectionDomains`.
-    /// Returns `false` for an empty candidate or domain set, matching Java.
-    fn check_nonplayer_protection_domains(
-        source: &[Arc<ProtectedRegion>],
-        regions: &[Arc<ProtectedRegion>],
-        domains: &[String],
-        subject: &dyn RegionAssociable,
-    ) -> bool {
-        if source.is_empty() || domains.is_empty() {
+    /// Whether a source region shares one of the candidate's protection domains.
+    fn shares_protection_domain(&self, candidate: &Arc<ProtectedRegion>) -> bool {
+        use crate::protection::FlagValueCalculator;
+        use crate::protection::flags::builtin::NONPLAYER_PROTECTION_DOMAINS;
+
+        let target =
+            FlagValueCalculator::effective_flag_of(candidate, &NONPLAYER_PROTECTION_DOMAINS, None);
+        let Some(target) = target.as_ref().and_then(|value| value.as_set()) else {
+            return false;
+        };
+        if target.is_empty() {
             return false;
         }
-        for region in regions {
-            let region_domains = crate::protection::FlagValueCalculator::effective_flag_of(
-                region,
-                &crate::protection::flags::builtin::NONPLAYER_PROTECTION_DOMAINS,
-                Some(subject),
-            );
-            let Some(set) = region_domains.as_ref().and_then(|v| v.as_set()) else {
-                continue;
-            };
-            if set.is_empty() {
-                continue;
-            }
-            // `Collections.disjoint(regionDomains, domains) == false`
-            let overlaps = set.iter().any(|item| match item.as_str() {
-                Some(name) => domains.iter().any(|d| d == name),
-                None => false,
-            });
-            if overlaps {
-                return true;
-            }
-        }
-        false
+
+        let source = if self.use_max_priority {
+            &self.max_priority_regions
+        } else {
+            &self.source
+        };
+        source.iter().any(|region| {
+            let domains =
+                FlagValueCalculator::effective_flag_of(region, &NONPLAYER_PROTECTION_DOMAINS, None);
+            domains
+                .as_ref()
+                .and_then(|value| value.as_set())
+                .is_some_and(|domains| domains.iter().any(|domain| target.contains(domain)))
+        })
     }
 }
 
@@ -379,18 +367,7 @@ impl RegionAssociable for RegionOverlapAssociation {
                     }
                 }
 
-                let source: &[Arc<ProtectedRegion>] = if self.use_max_priority {
-                    &self.max_priority_regions
-                } else {
-                    &self.source
-                };
-
-                if Self::check_nonplayer_protection_domains(
-                    source,
-                    std::slice::from_ref(&current),
-                    self.domains(),
-                    self,
-                ) {
+                if self.shares_protection_domain(&current) {
                     return Association::Owner;
                 }
 
@@ -399,27 +376,6 @@ impl RegionAssociable for RegionOverlapAssociation {
         }
 
         Association::NonMember
-    }
-}
-
-impl RegionOverlapAssociation {
-    /// The domains of the cause, used to match
-    /// `nonplayer-protection-domains`.
-    ///
-    /// Java passes the cause's domain collection here (an entity type or block
-    /// type depending on the cause). The Pumpkin platform supplies it through
-    /// [`Self::with_domains`]; an association with no domains matches no flag.
-    fn domains(&self) -> &[String] {
-        match &self.domain_store {
-            Some(store) => store.as_slice(),
-            None => &[],
-        }
-    }
-
-    /// Attach the cause's domains.
-    pub fn with_domains(mut self, domains: Vec<String>) -> Self {
-        self.domain_store = Some(Arc::new(domains));
-        self
     }
 }
 
@@ -655,27 +611,29 @@ mod tests {
             &NONPLAYER_PROTECTION_DOMAINS,
             Some(FlagValue::Set(vec![FlagValue::String("monster".into())])),
         );
-        // The cause overlaps a *different* region, so the only thing that can
-        // grant ownership is the flag on the candidate.
         let elsewhere = region("elsewhere", &[], &[]);
+        let parent = region("parent", &[], &[]);
+        parent.set_flag(
+            &NONPLAYER_PROTECTION_DOMAINS,
+            Some(FlagValue::Set(vec![FlagValue::String("monster".into())])),
+        );
+        elsewhere.set_parent(Some(&parent)).unwrap();
+        let unrelated = region("unrelated", &[], &[]);
+        unrelated.set_priority(10);
 
-        let subject = RegionOverlapAssociation::new(vec![elsewhere.clone()], false)
-            .with_domains(vec!["monster".to_string()]);
+        let subject =
+            RegionOverlapAssociation::new(vec![elsewhere.clone(), unrelated.clone()], false);
         assert_eq!(
             subject.association(std::slice::from_ref(&guarded)),
             Association::Owner
         );
 
-        let other = RegionOverlapAssociation::new(vec![elsewhere.clone()], false)
-            .with_domains(vec!["animal".to_string()]);
+        let priority = RegionOverlapAssociation::new(vec![elsewhere, unrelated], true);
         assert_eq!(
-            other.association(std::slice::from_ref(&guarded)),
+            priority.association(std::slice::from_ref(&guarded)),
             Association::NonMember
         );
-
-        // An empty source short-circuits, matching Java's null check.
-        let empty = RegionOverlapAssociation::new(Vec::new(), false)
-            .with_domains(vec!["monster".to_string()]);
+        let empty = RegionOverlapAssociation::new(Vec::new(), false);
         assert_eq!(empty.association(&[guarded]), Association::NonMember);
     }
 

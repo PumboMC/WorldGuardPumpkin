@@ -251,12 +251,11 @@ impl Guard {
     ///
     /// Java's `DelayedRegionOverlapAssociation` for an entity or block cause.
     pub(crate) fn overlap_at(&self, location: &Location) -> RegionOverlapAssociation {
-        RegionOverlapAssociation::new(
-            self.regions(location).regions(),
-            self.config
-                .get(&location.extent)
-                .use_max_priority_association,
-        )
+        let config = self.config.get(&location.extent);
+        let source = self
+            .query
+            .applicable_regions(location, QueryOption::None, &config);
+        RegionOverlapAssociation::new(source.regions(), config.use_max_priority_association)
     }
 
     /// `RegionQuery#testBuild` for any cause.

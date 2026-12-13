@@ -83,9 +83,6 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "enderpearl" | "chorus-fruit-teleport" => {
             Unsupported("The host's teleport event does not say what caused the teleport.")
         }
-        "nonplayer-protection-domains" => {
-            Unsupported("Non-player causes are not given protection domains by this port.")
-        }
         "water-flow" | "lava-flow" => Unsupported(
             "The host's liquid flow event reports the same block as source and destination, always names water, and is fired after the destination block was already broken.",
         ),

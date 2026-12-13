@@ -19,7 +19,7 @@ inheritance and `__global__` behaviour.
 
 | Area | Flags |
 | --- | --- |
-| Building | `passthrough`, `build`, `block-break`, `block-place`, `pistons` |
+| Building | `passthrough`, `nonplayer-protection-domains`, `build`, `block-break`, `block-place`, `pistons` |
 | Combat | `pvp`, `firework-damage`, `invincible`, `fall-damage` |
 | Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst` |
 | Entities | `vehicle-destroy`, `sleep` |
@@ -78,7 +78,6 @@ checked one step along the move.
 | `receive-chat` | The chat event's recipient list is empty and changes to it are ignored. |
 | `natural-health-regen` | The health regain event does not say why health was regained. |
 | `enderpearl`, `chorus-fruit-teleport` | The teleport event does not say what caused the teleport. |
-| `nonplayer-protection-domains` | Non-player causes are not given protection domains by this port. |
 
 ## Not covered by any flag
 
