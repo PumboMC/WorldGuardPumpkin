@@ -576,13 +576,11 @@ async fn damage_by_entity_denied(
 
     let permitted = !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
         && !guard.denied_at(&defender_at, &attacker, &builtin::PVP)
-        && guard
-            .allows(
-                &defender_at,
-                &attacker,
-                std::slice::from_ref(&*builtin::PVP),
-            )
-            .await;
+        && guard.allows_without_bypass(
+            &defender_at,
+            &attacker,
+            std::slice::from_ref(&*builtin::PVP),
+        );
 
     if !permitted {
         guard.deny_with(&defender_at, &attacker, "PvP");

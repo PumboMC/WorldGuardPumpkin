@@ -130,6 +130,21 @@ impl Guard {
             || self.has_bypass(player).await
     }
 
+    /// Whether the region rules allow the action, ignoring bypass.
+    ///
+    /// PvP asks this rather than [`Self::allows`]: Java deliberately blocks PvP "even if
+    /// the player has an override permission" (`RegionProtectionListener#onDamageEntity`),
+    /// which is why bypass is checked by the listener and not by `testBuild`.
+    pub(crate) fn allows_without_bypass(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        flags: &[Arc<dyn Flag>],
+    ) -> bool {
+        self.query
+            .test_build(location, player, flags, &self.config.get(&location.extent))
+    }
+
     /// Allow the action, or tell the player what was refused and report false.
     async fn check(
         &self,
