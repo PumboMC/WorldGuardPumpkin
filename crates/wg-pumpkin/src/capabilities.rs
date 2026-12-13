@@ -104,11 +104,14 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "enderdragon-block-damage" => Unsupported(
             "The dragon removes blocks directly without a cancellable event identifying the dragon as the cause.",
         ),
+        "wither-damage" => Partial(
+            "The host reports the wither's body explosion, but its separate block-clearing attack makes direct terrain changes.",
+        ),
         "creeper-explosion" => Partial(
             "Blocks and living victims are checked, using the creeper's current player target when available. Non-living victims can bypass the host damage event.",
         ),
         "tnt" => Partial(
-            "Checks TNT interaction and explosions from new primed TNT and TNT minecarts. TNT restored from storage has no spawn notification, and the blast carries no igniter.",
+            "Checks TNT interaction and explosions from new primed TNT, TNT minecarts and sulfur cubes. TNT restored from storage has no spawn notification, and the blast carries no igniter.",
         ),
         "interact" => Partial(
             "Right-clicked blocks are classified with Java's material lists, and right-clicked entities with Java's entity classes. Blocks those lists do not mark as changed by a click are not checked.",

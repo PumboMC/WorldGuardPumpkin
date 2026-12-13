@@ -21,7 +21,7 @@ inheritance and `__global__` behaviour.
 | --- | --- |
 | Building and block use | `passthrough`, `nonplayer-protection-domains`, `build`, `block-break`, `block-place`, `pistons`, `use-anvil` |
 | Combat | `pvp`, `firework-damage`, `invincible`, `fall-damage` |
-| Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst`, `wither-damage` |
+| Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst` |
 | Entities | `vehicle-destroy`, `sleep` |
 | Movement and messages | `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `deny-message` |
 | Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain`, `time-lock` |
@@ -45,8 +45,9 @@ checked one step along the move.
 | `interact`, `use` | Recognized right-clicks use Java's block and entity classifications. The host's Bedrock block-use path bypasses the interaction event. |
 | `chest-access` | Recognized right-clicks and block-backed inventory openings on both clients. Some inventory interactions carry no block position. |
 | `respawn-anchors` | Activation by Java clients. Bedrock block use bypasses the interaction event. |
-| `tnt` | Right-clicking TNT and explosions from newly spawned primed TNT (including summoned TNT) and TNT minecarts. Primed TNT restored from storage has no spawn notification, and the detonation does not expose the igniter. |
+| `tnt` | Right-clicking TNT and explosions from newly spawned primed TNT (including summoned TNT), TNT minecarts and sulfur cubes. Primed TNT restored from storage has no spawn notification, and the detonation does not expose the igniter. |
 | `creeper-explosion` | Checks damaged blocks and damage events for living victims, using the creeper's current player target when available. Non-living victims can bypass the host damage event. |
+| `wither-damage` | The wither?s body explosion is checked. Its separate block-clearing attack writes terrain directly. |
 | `vehicle-place` | A player using a boat or minecart item on a block. A boat used while aiming only at water or air is not covered. |
 | `lighter` | A player using flint and steel or a fire charge on a block. Dispensers and other ignition sources are not covered. |
 | `item-pickup` | Ordinary items use the collector?s position. Arrows and tridents use the projectile?s position before pickup. Experience orbs have no cancellable pickup event. |
@@ -93,7 +94,7 @@ checked one step along the move.
 ## Global configuration
 
 Applied: the explosion switches (`ignition.block-tnt`, `ignition.block-tnt-block-damage`,
-`mobs.block-creeper-*`, `mobs.block-fireball-*`, `mobs.block-wither-skull-*`,
+`mobs.block-creeper-*`, `mobs.block-fireball-*`, `mobs.block-wither-*` during the body explosion,
 `mobs.block-windcharge-explosions`, `mobs.block-enderdragon-block-damage`,
 `mobs.block-other-explosions`, `regions.explosion-flags-block-entity-damage`),
 `mobs.block-creature-spawn`, `regions.use-creature-spawn-event`,

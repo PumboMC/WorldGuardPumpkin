@@ -53,7 +53,7 @@ impl Source {
     pub(crate) fn of(entity: Option<EntityType>) -> Self {
         match entity {
             Some(EntityType::Creeper) => Self::Creeper,
-            Some(EntityType::Tnt | EntityType::TntMinecart) => Self::Tnt,
+            Some(EntityType::Tnt | EntityType::TntMinecart | EntityType::SulfurCube) => Self::Tnt,
             Some(EntityType::Fireball | EntityType::SmallFireball | EntityType::DragonFireball) => {
                 Self::Fireball
             }
@@ -692,6 +692,7 @@ mod tests {
     #[test]
     fn sources_are_classified_like_bukkit_entity_classes() {
         assert_eq!(Source::of(Some(EntityType::TntMinecart)), Source::Tnt);
+        assert_eq!(Source::of(Some(EntityType::SulfurCube)), Source::Tnt);
         assert_eq!(
             Source::of(Some(EntityType::DragonFireball)),
             Source::Fireball
