@@ -290,7 +290,7 @@ pub(crate) fn region_here(
     let here = location_of(sender)?;
     // `Sort`, not `ComputeParents`: Java asks for the regions that contain the point,
     // ordered by priority, and does not walk up to ancestors.
-    let mut found = manager.query_contains(&here, QueryOption::Sort);
+    let mut found = standing_regions(manager.query_contains(&here, QueryOption::Sort));
 
     match found.len() {
         0 if allow_global => {
@@ -312,6 +312,19 @@ pub(crate) fn region_here(
             )))
         }
     }
+}
+
+/// The regions the sender is standing in, without the world-wide region.
+///
+/// `RegionManager::query_contains` appends `__global__` to every result, but Java's
+/// `ApplicableRegionSet` keeps it aside: `size()` and the iterator count only the regions
+/// that actually contain the point, and the global region is a separate fallback. Counting
+/// it here made a player inside one region look like they were inside several, and made
+/// `/rg select` with no id select the global region instead of reporting that they are in
+/// none.
+fn standing_regions(mut regions: Vec<Arc<ProtectedRegion>>) -> Vec<Arc<ProtectedRegion>> {
+    regions.retain(|region| !region.id().eq_ignore_ascii_case(crate::regions::GLOBAL_ID));
+    regions
 }
 
 /// Save the manager, reporting a failure the way every branch here does.
@@ -774,7 +787,7 @@ async fn flag_region_here(
         )));
     }
     let here = location_of(sender)?;
-    let regions = manager.query_contains(&here, QueryOption::Sort);
+    let regions = standing_regions(manager.query_contains(&here, QueryOption::Sort));
     if regions.len() < 2 {
         return match regions.into_iter().next() {
             Some(region) => Ok(region),
@@ -1951,6 +1964,21 @@ mod tests {
                 .expect("a parent that is not a descendant");
         }
         region
+    }
+
+    /// The world-wide region is a fallback, not a region the player stands in.
+    ///
+    /// `RegionManager::query_contains` appends `__global__` to every result, so counting
+    /// the raw list made one region look like several and let `/rg select` pick the global
+    /// region when the player was in none.
+    #[test]
+    fn the_world_wide_region_is_not_a_region_you_stand_in() {
+        let standing = region("spawn", 0, None);
+        let global = ProtectedRegion::global(crate::regions::GLOBAL_ID).expect("a global region");
+        let filtered = standing_regions(vec![standing.clone(), global]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id(), standing.id());
+        assert!(standing_regions(Vec::new()).is_empty());
     }
 
     /// `/rg setparent <child> <parent>` has to show the whole chain it just built, in
