@@ -1413,6 +1413,20 @@ async fn unknown_flag(
 /// Aliases `setpriority`, `priority` and `pri`.
 pub struct SetPriority;
 
+/// A typed priority, refused rather than clamped when it does not fit.
+///
+/// The argument node is a `Long`, so the host accepts any `i64`; a region's priority is an
+/// `i32`, and silently turning an out-of-range number into `i32::MAX` set a priority the
+/// sender never typed. Java's `args.getInteger(1)` rejects the same input with a usage
+/// error.
+///
+/// The refusal is a plain message rather than a [`CommandError`] so the decision can be
+/// tested: building one needs a host `TextComponent`, which only exists on the server.
+fn priority_of(value: i64) -> Result<i32, &'static str> {
+    i32::try_from(value)
+        .map_err(|_| "The priority must be a whole number between -2147483648 and 2147483647.")
+}
+
 impl CommandHandler for SetPriority {
     async fn handle(
         &self,
@@ -1424,7 +1438,8 @@ impl CommandHandler for SetPriority {
             return fail("<id> <priority>");
         };
         let priority = integer(&args, "priority")?;
-        let priority = i32::try_from(priority).unwrap_or(i32::MAX);
+        let priority = priority_of(priority)
+            .map_err(|problem| CommandError::CommandFailed(legacy(problem)))?;
 
         let manager = manager_of(&sender)?;
         let region = existing_region(&manager, &id, false)?;
@@ -1979,6 +1994,16 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].id(), standing.id());
         assert!(standing_regions(Vec::new()).is_empty());
+    }
+
+    /// A priority outside `i32` is refused rather than clamped.
+    #[test]
+    fn a_priority_that_does_not_fit_is_refused() {
+        assert_eq!(priority_of(0).ok(), Some(0));
+        assert_eq!(priority_of(i64::from(i32::MAX)).ok(), Some(i32::MAX));
+        assert_eq!(priority_of(i64::from(i32::MIN)).ok(), Some(i32::MIN));
+        assert!(priority_of(i64::from(i32::MAX) + 1).is_err());
+        assert!(priority_of(i64::from(i32::MIN) - 1).is_err());
     }
 
     /// `/rg setparent <child> <parent>` has to show the whole chain it just built, in
