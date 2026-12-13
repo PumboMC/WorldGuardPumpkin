@@ -406,12 +406,10 @@ impl<'a> PlayerIndex<'a> {
                 .map(Some)
                 .collect()
         });
-        for index in 0..handles.len() {
-            let matches = handles[index].as_ref().is_some_and(|candidate| {
-                i64::from(candidate.as_entity().get_id()) == i64::from(id)
-            });
-            if matches {
-                let handle = handles[index].take().expect("checked above");
+        for slot in handles.iter_mut() {
+            let Some(candidate) = slot else { continue };
+            if i64::from(candidate.as_entity().get_id()) == i64::from(id) {
+                let handle = slot.take().expect("matched above");
                 return Some(Arc::new(PumpkinPlayer::new(
                     handle,
                     crate::platform().server(),
