@@ -104,6 +104,13 @@ pub struct PumpkinPlayer {
     server: Arc<Server>,
     /// Permission answers awaited from the host before entering `wg-core`.
     permissions: Mutex<HashMap<String, bool>>,
+    /// The world name, resolved once. A wrapper lives for one callback, and a
+    /// world change only happens through a teleport, which clears this.
+    world: Mutex<Option<String>>,
+    /// The last location read, for the several reads one event can make.
+    /// Cleared by [`LocalPlayer::teleport`], so a correction inside a callback
+    /// is never read back as the old position.
+    location: Mutex<Option<Location>>,
 }
 
 impl PumpkinPlayer {
@@ -113,6 +120,8 @@ impl PumpkinPlayer {
             player,
             server,
             permissions: Mutex::new(HashMap::new()),
+            world: Mutex::new(None),
+            location: Mutex::new(None),
         }
     }
 
@@ -193,19 +202,41 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn world_name(&self) -> String {
-        world_name(&self.player)
+        let mut cached = self
+            .world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(name) = cached.as_ref() {
+            return name.clone();
+        }
+        let name = world_name(&self.player);
+        *cached = Some(name.clone());
+        name
     }
 
     fn location(&self) -> Location {
+        if let Some(cached) = self
+            .location
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        {
+            return cached;
+        }
         let (x, y, z) = self.player.get_position();
-        Location {
+        let location = Location {
             extent: self.world_name(),
             x,
             y,
             z,
             yaw: self.player.get_yaw(),
             pitch: self.player.get_pitch(),
-        }
+        };
+        *self
+            .location
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(location.clone());
+        location
     }
 
     fn has_permission(&self, permission: &str) -> bool {
@@ -383,6 +414,16 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn teleport(&self, location: &Location, success: Option<&str>, fail: Option<&str>) {
+        // The position (and possibly the world) is about to change, so nothing
+        // read before this call may be reused after it.
+        *self
+            .location
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .world
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let (Some(world), Some(player)) = (
             world_by_name(&self.server, &location.extent),
             self.owned_handle(),
