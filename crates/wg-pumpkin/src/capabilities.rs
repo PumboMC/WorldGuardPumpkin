@@ -151,6 +151,9 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "lava-harden" => Partial(
             "Only basalt formation reaches the host's event; lava turning into obsidian, cobblestone or stone is not covered.",
         ),
+        "time-lock" => Partial(
+            "The locked time is set when a player enters the region. A world-wide time change such as /time set reaches every player until they enter the region again.",
+        ),
         "mob-spawning" | "deny-spawn" => Partial(
             "Spawn eggs, mob buckets, spawners and /summon are checked. The main natural spawner and some other paths insert creatures directly without a spawn event, and spawners and /summon skip mobs the host also creates by conversion or block builds.",
         ),

@@ -24,7 +24,7 @@ inheritance and `__global__` behaviour.
 | Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst` |
 | Entities | `vehicle-destroy`, `sleep` |
 | Movement and messages | `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `deny-message` |
-| Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain`, `time-lock` |
+| Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain` |
 | Chat and commands | `send-chat`, `blocked-cmds`, `allowed-cmds` |
 | Nature | `snow-fall`, `fire-spread`, `leaf-decay`, `moisture-change` |
 | Teleports | `teleport`, `teleport-message` (used by `/rg teleport`) |
@@ -58,6 +58,7 @@ checked one step along the move.
 | `enderman-grief` | Enderman block pickup; the host reports no event for placement. |
 | `ice-form` | Water freezing into ice. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block. |
 | `lava-harden` | Basalt formation only; lava turning into obsidian, cobblestone or stone fires no event. |
+| `time-lock` | The locked time is set when a player enters the region. A world-wide time change such as `/time set` is sent to every player, ignoring their locked time, until they enter the region again. |
 | `lightning` | Lightning bolt spawns are checked at the strike position. Fire spreading from a bolt outside the region can cross the boundary because lightning writes the fire blocks directly. |
 | `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs, mob buckets, spawners and `/summon`. The main natural spawner and some other paths insert mobs directly and fire neither spawn event. Spawners and `/summon` are not checked for witches, frogs, zombified piglins, cows, villagers, zombie villagers, strays, drowned, zombies, frostbite, golems and withers: the host also spawns these from mob conversions and block builds after removing the original mob or the blocks, and the spawn event gives no reason to tell them apart. `mobs.allow-tamed-spawns` is not applied. |
 | `crop-growth` | The host reports natural crop growth for some crops. Bonemeal and other growth paths can bypass this event. |
