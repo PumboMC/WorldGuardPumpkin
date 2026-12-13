@@ -25,9 +25,8 @@
 //! * the id is **lowercased**, so `worldguard.region.select.spawn` grants on a region named
 //!   `Spawn`;
 //! * a **non-player sender** uses the ordinary per-region node;
-//! * the node is spelled with **dots**. `nodes.rs` registers fixed nodes with a colon because
-//!   that is how Pumpkin namespaces them, but these are built at call time from a region id
-//!   and have to be spelled the way an operator writes them in a permissions file.
+//! * the node is namespaced with a **colon**, `worldguard:region.<perm>.<id>`, because the
+//!   host only resolves wildcards and defaults for colon-namespaced nodes. See [`PREFIX`].
 
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::command::CommandSender;

@@ -163,7 +163,16 @@ fn default_for(node: &str) -> PermissionDefault {
 
 /// Register the specific node a region command is about to check.
 pub(crate) fn register_command_node(node: &str) {
-    if !ALL.iter().any(|(registered, _)| *registered == node) {
+    static SEEN: std::sync::Mutex<std::collections::BTreeSet<String>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    if ALL.iter().any(|(registered, _)| *registered == node) {
+        return;
+    }
+    if SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(node.to_string())
+    {
         let context = CONTEXT.get().expect("permission context installed on load");
         register(
             context,
