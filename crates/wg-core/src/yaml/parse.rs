@@ -693,7 +693,7 @@ impl FlowReader {
             Some('[') => self.parse_seq(),
             Some('{') => self.parse_map(),
             _ => {
-                let (raw, quoted) = self.parse_flow_scalar()?;
+                let (raw, quoted) = self.parse_flow_scalar(false)?;
                 // A quoted scalar never reaches the implicit resolver, as
                 // `decode_scalar_quoted` notes: `['1']` is the string "1",
                 // not the integer 1.
@@ -751,7 +751,7 @@ impl FlowReader {
                 None => return Err(ParseError::new(self.line, "unterminated flow mapping")),
                 _ => {}
             }
-            let (key, quoted) = self.parse_flow_scalar()?;
+            let (key, quoted) = self.parse_flow_scalar(true)?;
             self.skip_ws();
             if self.chars.get(self.pos) != Some(&':') {
                 return Err(ParseError::new(self.line, "expected ':' in flow mapping"));
@@ -785,7 +785,7 @@ impl FlowReader {
     }
 
     /// Read one flow-context scalar, reporting whether it was quoted.
-    fn parse_flow_scalar(&mut self) -> Result<(String, bool), ParseError> {
+    fn parse_flow_scalar(&mut self, key: bool) -> Result<(String, bool), ParseError> {
         self.skip_ws();
         match self.chars.get(self.pos) {
             Some('\'') => {
@@ -844,7 +844,13 @@ impl FlowReader {
             _ => {
                 let mut raw = String::new();
                 while let Some(&c) = self.chars.get(self.pos) {
-                    if matches!(c, ',' | ']' | '}' | ':') {
+                    // A namespace colon inside a value, as in minecraft:cow, is plain text.
+                    let colon_separator = c == ':'
+                        && (key
+                            || self.chars.get(self.pos + 1).is_none_or(|next| {
+                                next.is_whitespace() || matches!(next, ',' | '[' | ']' | '{' | '}')
+                            }));
+                    if matches!(c, ',' | ']' | '}') || colon_separator {
                         break;
                     }
                     raw.push(c);
@@ -1129,6 +1135,23 @@ mod tests {
         let doc = parse("a:\n    - one\n    - two\nb: [three, four]\n").unwrap();
         assert_eq!(doc.get("a"), Some(&Value::seq(["one", "two"])));
         assert_eq!(doc.get("b"), Some(&Value::seq(["three", "four"])));
+    }
+
+    #[test]
+    fn compact_region_lists_round_trip_namespaced_ids() {
+        let source = "regions:\n    __global__:\n        flags:\n            deny-spawn: [minecraft:cow, minecraft:pig]\n";
+        let doc = parse(source).unwrap();
+        assert_eq!(
+            doc.get_path("regions.__global__.flags.deny-spawn"),
+            Some(&Value::seq(["minecraft:cow", "minecraft:pig"]))
+        );
+        let yaml = crate::yaml::emit::to_string(&doc, crate::yaml::YamlFormat::Compact);
+        assert_eq!(parse(&yaml).unwrap(), doc);
+        let inline = parse("region: {id:minecraft:overworld}\n").unwrap();
+        assert_eq!(
+            inline.get_path("region.id"),
+            Some(&Value::Str("minecraft:overworld".into()))
+        );
     }
 
     #[test]
