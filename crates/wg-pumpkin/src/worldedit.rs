@@ -32,8 +32,6 @@
 //! which is exactly what an earlier version of `cuboid_bounds` did.
 
 use pumpkin_plugin_api::ipc;
-use wg_core::local_player::LocalPlayer;
-use wg_core::platform::WorldGuardPlatform;
 
 #[derive(Debug, PartialEq)]
 struct EditRequest {
@@ -90,10 +88,8 @@ pub async fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
         })
         .ok_or("Unknown edit world")?;
     let world = crate::player::world_resource_name(&world);
-    let player = crate::player::PumpkinPlayer::resolved(handle, server).await;
-    let bypass = crate::sessions().has_bypass_for(player.unique_id(), &world, || {
-        platform.check_bypass(&player, &world)
-    });
+    let guard = crate::events::Guard::new(&platform);
+    let player = guard.player(handle);
     let location = wg_core::util::locations::Location::new(
         &world,
         f64::from(request.position.0),
@@ -107,13 +103,7 @@ pub async fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
     if request.actions & 2 != 0 {
         flags.push(wg_core::protection::flags::builtin::BLOCK_PLACE.clone());
     }
-    let allowed = bypass
-        || platform.region_container().create_query().test_build(
-            &location,
-            &player,
-            &flags,
-            &platform.configuration().get(&world),
-        );
+    let allowed = guard.allows(&location, &player, &flags).await;
     Ok(vec![1, u8::from(allowed)])
 }
 

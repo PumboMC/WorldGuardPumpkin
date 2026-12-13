@@ -68,7 +68,7 @@ impl EventHandler<FoodLevelChangeEvent> for OnFoodLevelChange {
         if data.cancelled {
             return;
         }
-        let Some(player) = participant(&server, data.entity_id).await else {
+        let Some(player) = participant(&server, data.entity_id) else {
             return;
         };
         if i32::from(data.food_level) >= player.food_level() {
@@ -151,7 +151,7 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
         let Ok(mut data) = event.get() else {
             return;
         };
-        let Some(player) = participant(&server, data.entity_id).await else {
+        let Some(player) = participant(&server, data.entity_id) else {
             return;
         };
         let player: Arc<dyn LocalPlayer> = player;
@@ -376,13 +376,13 @@ fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {
 ///
 /// The numeric id comes from `player.as-entity().get-id()`, which is the only route from a
 /// `player` to the id the events carry: `player.get-id()` is a uuid.
-pub(crate) async fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
+pub(crate) fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
     let shared = crate::platform().server();
     let handle = server
         .get_all_players()
         .into_iter()
         .find(|candidate| i64::from(candidate.as_entity().get_id()) == i64::from(id))?;
-    Some(Arc::new(PumpkinPlayer::resolved(handle, shared).await))
+    Some(Arc::new(PumpkinPlayer::new(handle, shared)))
 }
 
 /// Damage from a firework is refused where `firework-damage` is denied for its cause.
@@ -502,19 +502,14 @@ async fn damage_by_entity_denied(
 ) -> bool {
     let mut denied = false;
     // A projectile's shooter is the attacker, as Java's cause chain makes it.
-    let attacker = match participant(server, event.damager_id).await {
-        Some(attacker) => Some(attacker),
-        None => match event.shooter_uuid {
-            Some(shooter) => match server.get_player_by_uuid(shooter) {
-                Some(handle) => Some(Arc::new(
-                    PumpkinPlayer::resolved(handle, crate::platform().server()).await,
-                )),
-                None => None,
-            },
-            None => None,
-        },
-    };
-    let defender = participant(server, event.entity_id).await;
+    let attacker = participant(server, event.damager_id).or_else(|| {
+        let handle = server.get_player_by_uuid(event.shooter_uuid?)?;
+        Some(Arc::new(PumpkinPlayer::new(
+            handle,
+            crate::platform().server(),
+        )))
+    });
+    let defender = participant(server, event.entity_id);
     if firework_damage_denied(server, event, attacker.as_deref()) {
         return true;
     }
@@ -574,7 +569,13 @@ async fn damage_by_entity_denied(
             let platform = crate::platform();
             let guard = Guard::new(&platform);
             if platform.configuration().get(&at.extent).use_regions
-                && !guard.allows(&at, attacker, &builtin::DAMAGE_ANIMALS)
+                && !guard
+                    .allows(
+                        &at,
+                        attacker,
+                        std::slice::from_ref(&*builtin::DAMAGE_ANIMALS),
+                    )
+                    .await
             {
                 guard.deny_with(&at, attacker, "harm that");
                 denied = true;
@@ -595,9 +596,15 @@ async fn damage_by_entity_denied(
     let attacker_at = attacker.location();
     let defender_at = defender.location();
 
-    let permitted = guard.allows(&defender_at, &attacker, &builtin::PVP)
-        && !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
-        && !guard.denied_at(&defender_at, &attacker, &builtin::PVP);
+    let permitted = !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
+        && !guard.denied_at(&defender_at, &attacker, &builtin::PVP)
+        && guard
+            .allows(
+                &defender_at,
+                &attacker,
+                std::slice::from_ref(&*builtin::PVP),
+            )
+            .await;
 
     if !permitted {
         guard.deny_with(&defender_at, &attacker, "PvP");
@@ -623,7 +630,7 @@ impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
         if data.cancelled || !data.cause.eq_ignore_ascii_case("fall") {
             return;
         }
-        let Some(victim) = participant(&server, data.entity_id).await else {
+        let Some(victim) = participant(&server, data.entity_id) else {
             return;
         };
 
@@ -655,14 +662,16 @@ impl EventHandler<PlayerBedEnterEvent> for OnPlayerBedEnter {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let location = wg_core::util::locations::Location::new(
             player.world_name(),
             f64::from(data.bed_pos.x),
             f64::from(data.bed_pos.y),
             f64::from(data.bed_pos.z),
         );
-        let allowed = guard.allows(&location, &player, &builtin::SLEEP);
+        let allowed = guard
+            .allows(&location, &player, std::slice::from_ref(&*builtin::SLEEP))
+            .await;
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;

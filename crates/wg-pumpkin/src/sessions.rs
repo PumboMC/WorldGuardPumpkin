@@ -8,7 +8,6 @@ use pumpkin_plugin_api::events::{
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::local_player::LocalPlayer;
-use wg_core::platform::WorldGuardPlatform;
 use wg_core::session::{MoveType, RUN_DELAY_TICKS};
 use wg_core::util::locations::Location;
 
@@ -17,11 +16,11 @@ use crate::player::PumpkinPlayer;
 
 static TASK: OnceLock<u32> = OnceLock::new();
 
-/// A second handle to `player`, with the permissions sessions ask about.
-async fn wrap(player: &pumpkin_plugin_api::player::Player) -> Option<Arc<dyn LocalPlayer>> {
+/// A second handle to the player, so the event retains its own handle.
+fn wrap(player: &pumpkin_plugin_api::player::Player) -> Option<Arc<PumpkinPlayer>> {
     let server = crate::platform().server();
     let handle = server.get_player_by_uuid(player.get_id())?;
-    Some(Arc::new(PumpkinPlayer::resolved(handle, server).await) as Arc<dyn LocalPlayer>)
+    Some(Arc::new(PumpkinPlayer::new(handle, server)))
 }
 
 pub fn register(context: &Context) {
@@ -45,8 +44,7 @@ async fn tick(server: Server) {
     let guard = Guard::new(&platform);
     let manager = crate::sessions();
     for handle in server.get_all_players() {
-        let player: Arc<dyn LocalPlayer> =
-            Arc::new(PumpkinPlayer::resolved(handle, platform.server()).await);
+        let player: Arc<dyn LocalPlayer> = Arc::new(PumpkinPlayer::new(handle, platform.server()));
         let session = manager.get(&player);
         let location = player.location();
         let set = guard.regions(&location);
@@ -74,9 +72,10 @@ async fn test_move(
     destination: Location,
     move_type: MoveType,
 ) -> bool {
-    let Some(player) = wrap(handle).await else {
+    let Some(wrapped) = wrap(handle) else {
         return true;
     };
+    let player: Arc<dyn LocalPlayer> = wrapped.clone();
     let guard = Guard::new(&crate::platform());
     let session = crate::sessions().get(&player);
     if !session.is_initialized() {
@@ -92,17 +91,18 @@ async fn test_move(
         MoveType::OtherNonCancellable,
         false,
     );
-    let platform = crate::platform();
-    let bypass = crate::sessions().has_bypass(&player, &destination.extent, |player, world| {
-        platform.check_bypass(player.as_ref(), world)
-    });
+    let set = guard.regions(&destination);
+    let forced = move_type != MoveType::Move;
+    let bypass =
+        session.needs_boundary_bypass(&player, &destination, set.as_ref(), move_type, forced)
+            && guard.has_bypass(&wrapped).await;
     session
         .validate_move_with_bypass(
             &player,
             &destination,
-            guard.regions(&destination).as_ref(),
+            set.as_ref(),
             move_type,
-            move_type != MoveType::Move,
+            forced,
             bypass,
         )
         .is_none()

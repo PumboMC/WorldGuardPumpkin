@@ -863,10 +863,7 @@ mod tests {
     /// * a node a handler asks for — the string argument of a `perms::has_plugin_permission`
     ///   call, which is how every other check in this crate is written.
     ///
-    /// The per-region nodes are not exempt from this and are the reason it matters: they
-    /// cannot be registered at all, so `perms::granted` supplies Java's `OP` default for
-    /// them, and the only thing standing between a player and somebody else's build is one
-    /// of these checks.
+    /// Commands register their per-region nodes when they resolve the region and action.
     #[test]
     fn every_node_is_either_a_command_root_or_a_handler_check() {
         let roots = root_nodes();
@@ -884,6 +881,7 @@ mod tests {
         for (node, description) in crate::nodes::ALL {
             assert!(
                 node == crate::nodes::BYPASS
+                    || node == crate::nodes::NOTIFY
                     || checked.iter().any(|asked| asked == node)
                     || roots.iter().any(|root| root == node),
                 "{node} ({description}) is registered but nothing reaches it. It is neither a \

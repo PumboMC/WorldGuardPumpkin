@@ -113,6 +113,7 @@ is `worldguard:region.claim`. Registered nodes:
 | `worldguard:use` | everyone | `/rg` and `/wg` themselves |
 | `worldguard:reload` | op level 3 | `/wg reload` |
 | `worldguard:bypass` | op level 3 | bypassing region protection |
+| `worldguard:notify` | op level 3 | receiving blacklist and region notifications |
 | `worldguard:region.list` | op level 3 | `/rg list` |
 | `worldguard:region.save` | op level 3 | `/rg save` |
 | `worldguard:region.load` | op level 3 | `/rg load` |
@@ -123,10 +124,11 @@ Per-region nodes follow Java's names (for example
 `worldguard:region.flag.regions.<id>`, `worldguard:region.flag.flags.<flag>.<value>.<id>`,
 and the `.own.` and `.member.` forms) and default to operators.
 
-Permission checks are asynchronous on this host. Commands await them. Listeners
-await `worldguard:bypass` and `worldguard.god.override-regions` before checking an
-event; any other node asked during an event is answered from the player's explicit
-grants and the registered default, without the host's permission-check event.
+Commands and listeners await Pumpkin's permission checks, including blacklist
+exemptions and notification recipients. Protection listeners check bypass only
+when a rule would deny the action and the player's session allows bypass. An
+answer can be reused within the current callback. Region command nodes receive
+their operator defaults through the host registry.
 
 ## Commands, storage and lifecycle
 

@@ -3,9 +3,7 @@
 //! This is the single seam between `wg-core` and the server: worlds, players,
 //! configuration storage and region persistence are all reached through it.
 //!
-//! Everything here is synchronous. That is not a simplification — Pumpkin runs
-//! plugin code under a single global admission lock, so there is no safe way to
-//! park work on a task and have the rest of the plugin observe it.
+//! The synchronous core delegates asynchronous host work through callback adapters.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -290,25 +288,13 @@ impl WorldGuardPlatform for PumpkinPlatform {
     }
 
     fn broadcast_notification_raw(&self, message: &str) {
-        for player in self
-            .server
-            .get_all_players()
-            .into_iter()
-            .filter(crate::player::receives_notifications)
-        {
-            player.send_system_message(crate::player::legacy(message), false);
-        }
+        let message = message.to_string();
+        crate::player::notify_players(&self.server, move || crate::player::legacy(&message));
     }
 
     fn broadcast_notification_component(&self, component: &TextComponent) {
-        for player in self
-            .server
-            .get_all_players()
-            .into_iter()
-            .filter(crate::player::receives_notifications)
-        {
-            player.send_system_message(wg_text::to_pumpkin(component), false);
-        }
+        let component = component.clone();
+        crate::player::notify_players(&self.server, move || wg_text::to_pumpkin(&component));
     }
 
     fn world_names(&self) -> Vec<String> {

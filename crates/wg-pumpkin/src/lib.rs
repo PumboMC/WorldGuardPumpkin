@@ -150,6 +150,7 @@ impl Plugin for WorldGuardPumpkin {
         if !matches!(activated, Ok(Ok(answer)) if answer == [1, 2]) {
             return Err("WorldEdit's protection bridge is missing/incompatible. Install matching WorldEdit and WorldGuard builds.".into());
         }
+        let (context, node_count) = nodes::register_all(context);
         let data_folder = context.get_data_folder();
 
         // Warnings are routed to Pumpkin's logger rather than to stdout, which
@@ -163,13 +164,8 @@ impl Plugin for WorldGuardPumpkin {
         // Clone the handle out of `context` so the sink does not borrow it.
         let server = context.get_server();
         wg_core::world_guard::set_notification_sink(Box::new(move |component| {
-            for player in server
-                .get_all_players()
-                .into_iter()
-                .filter(player::receives_notifications)
-            {
-                player.send_system_message(text::to_pumpkin(component), false);
-            }
+            let component = component.clone();
+            player::notify_players(&server, move || text::to_pumpkin(&component));
         }));
 
         // Commands and persistence must use the same registry. A separate empty
@@ -201,14 +197,9 @@ impl Plugin for WorldGuardPumpkin {
         );
         let _ = SESSIONS.set(sessions);
 
-        // Permissions first: `register_command` attaches a `has_permission`
-        // requirement, and an unregistered node hides the command from
-        // everyone.
-        let node_count = nodes::register_all(&context);
-
-        events::register_all(&context);
-        commands::register_all(&context).await;
-        sessions::register(&context);
+        events::register_all(context);
+        commands::register_all(context).await;
+        sessions::register(context);
 
         pumpkin_plugin_api::logging::log(
             pumpkin_plugin_api::logging::LogLevel::Info,

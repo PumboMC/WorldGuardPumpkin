@@ -34,13 +34,14 @@ Permissions use Pumpkin's colon namespace, so Java's `worldguard.region.claim` i
 | `worldguard:use` | everyone | `/rg` and `/wg` |
 | `worldguard:reload` | operators | `/wg reload` |
 | `worldguard:bypass` | operators | bypassing region protection |
+| `worldguard:notify` | operators | receiving blacklist and region notifications |
 | `worldguard:region.list` | operators | `/rg list` |
 | `worldguard:region.save` | operators | `/rg save` |
 | `worldguard:region.load` | operators | `/rg load` |
 | `worldguard:region.claim` | operators | `/rg claim` |
 | `worldguard:region.define` | operators | `/rg define` |
 
-Per-region permissions follow WorldGuard's names, such as `worldguard:region.flag.regions.<id>` and `worldguard:region.addmember.own.<id>`, and default to operators (op level 3).
+Per-region permissions follow WorldGuard's names, such as `worldguard:region.flag.regions.<id>` and `worldguard:region.addmember.own.<id>`, and default to operators (op level 3). Commands, protection listeners, blacklist exemptions and notifications use Pumpkin's permission checks.
 
 ## Build
 

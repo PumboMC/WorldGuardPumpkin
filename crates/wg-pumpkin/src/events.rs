@@ -109,9 +109,8 @@ impl Guard {
         }
     }
 
-    /// Wrap a Pumpkin player handle, awaiting the permissions listeners ask about.
-    pub(crate) async fn player(&self, handle: pumpkin_plugin_api::player::Player) -> PumpkinPlayer {
-        PumpkinPlayer::resolved(handle, self.platform.server()).await
+    pub(crate) fn player(&self, handle: pumpkin_plugin_api::player::Player) -> PumpkinPlayer {
+        PumpkinPlayer::new(handle, self.platform.server())
     }
 
     /// Whether `player` may perform the action governed by `flag` at `location`.
@@ -120,27 +119,19 @@ impl Guard {
     /// which is how Java composes them: `build` alone is the region-wide gate,
     /// and each listener adds the one flag it cares about so a region can deny
     /// just that action while leaving the rest alone.
-    pub(crate) fn allows(
+    pub(crate) async fn allows(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
-        flag: &Arc<dyn Flag>,
+        flags: &[Arc<dyn Flag>],
     ) -> bool {
-        // Through the session manager rather than straight to `check_bypass`, because the
-        // session manager is where a player's own `/rg bypass off` is honoured: it
-        // short-circuits on `Session#hasBypassDisabled` and caches the permission answer
-        // for the two seconds `AbstractSessionManager` caches it for. Asking the platform
-        // directly would ignore the toggle entirely, making the command inert.
-        if self.has_bypass(player, &location.extent) {
-            return true;
-        }
-        let world_config = self.config.get(&location.extent);
         self.query
-            .test_build(location, player, std::slice::from_ref(flag), &world_config)
+            .test_build(location, player, flags, &self.config.get(&location.extent))
+            || self.has_bypass(player).await
     }
 
     /// Allow the action, or tell the player what was refused and report false.
-    pub(crate) fn check(
+    async fn check(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
@@ -148,27 +139,24 @@ impl Guard {
         what: &str,
     ) -> bool {
         self.check_flags(location, player, std::slice::from_ref(flag), what)
+            .await
     }
 
-    pub(crate) fn check_flags(
+    pub(crate) async fn check_flags(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
         flags: &[Arc<dyn Flag>],
         what: &str,
     ) -> bool {
-        if self.has_bypass(player, &location.extent)
-            || self
-                .query
-                .test_build(location, player, flags, &self.config.get(&location.extent))
-        {
+        if self.allows(location, player, flags).await {
             return true;
         }
         self.deny_with(location, player, what);
         false
     }
 
-    fn blacklist_allows(
+    async fn blacklist_allows(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
@@ -176,10 +164,12 @@ impl Guard {
         target: Target,
     ) -> bool {
         let event = BlacklistEvent::new(kind, target, location.to_block_point(), Some(player));
-        self.config
-            .get(&location.extent)
-            .blacklist
-            .check_for_player(&event, Some(player), false, false)
+        let config = self.config.get(&location.extent);
+        let blacklist = &config.blacklist;
+        player
+            .resolve_permissions(&blacklist.exemption_permissions(&event))
+            .await;
+        blacklist.check_for_player(&event, Some(player), false, false)
     }
 
     /// Whether `flag` is explicitly **denied** at `location`, for `player`.
@@ -242,10 +232,14 @@ impl Guard {
         player.print_raw(&expanded.replace("%what%", what));
     }
 
-    fn has_bypass(&self, player: &PumpkinPlayer, world: &str) -> bool {
-        crate::sessions().has_bypass_for(player.unique_id(), world, || {
-            self.platform.check_bypass(player, world)
-        })
+    pub(crate) async fn has_bypass(&self, player: &PumpkinPlayer) -> bool {
+        if crate::sessions()
+            .session_for(player.unique_id())
+            .is_none_or(|session| session.has_bypass_disabled())
+        {
+            return false;
+        }
+        player.check_permission(crate::nodes::BYPASS).await
     }
 
     /// The configuration of `world`.
@@ -309,26 +303,32 @@ impl EventHandler<BlockBreakEvent> for OnBlockBreak {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(handle).await;
+        let player = guard.player(handle);
         let location = block_location(
             &crate::player::world_resource_name(&data.target_world),
             data.block_pos.x,
             data.block_pos.y,
             data.block_pos.z,
         );
-        if !guard.blacklist_allows(
-            &location,
-            &player,
-            BlacklistEventType::Break,
-            Target::Block {
-                type_id: data.block.clone(),
-            },
-        ) || !guard.check(
-            &location,
-            &player,
-            &builtin::BLOCK_BREAK,
-            "break that block",
-        ) {
+        if !guard
+            .blacklist_allows(
+                &location,
+                &player,
+                BlacklistEventType::Break,
+                Target::Block {
+                    type_id: data.block.clone(),
+                },
+            )
+            .await
+            || !guard
+                .check(
+                    &location,
+                    &player,
+                    &builtin::BLOCK_BREAK,
+                    "break that block",
+                )
+                .await
+        {
             data.player = Some(player.into_handle());
             data.cancelled = true;
             let _ = event.set(data);
@@ -349,26 +349,31 @@ impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let location = block_location(
             &player.world_name(),
             data.block_pos.x,
             data.block_pos.y,
             data.block_pos.z,
         );
-        let cancelled = !guard.blacklist_allows(
-            &location,
-            &player,
-            BlacklistEventType::Place,
-            Target::Block {
-                type_id: data.block_placed.clone(),
-            },
-        ) || !guard.check(
-            &location,
-            &player,
-            &builtin::BLOCK_PLACE,
-            "place that block",
-        );
+        let cancelled = !guard
+            .blacklist_allows(
+                &location,
+                &player,
+                BlacklistEventType::Place,
+                Target::Block {
+                    type_id: data.block_placed.clone(),
+                },
+            )
+            .await
+            || !guard
+                .check(
+                    &location,
+                    &player,
+                    &builtin::BLOCK_PLACE,
+                    "place that block",
+                )
+                .await;
         data.player = player.into_handle();
         if cancelled {
             data.cancelled = true;
@@ -421,7 +426,7 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
         };
         let world = data.player.get_world();
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         // Java uses the block that was clicked when the client sent one, and
         // falls back to the player's own position otherwise (air clicks).
         let location = match data.clicked_pos {
@@ -432,43 +437,53 @@ impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
             &data.action,
             &data.block,
             skip_region_use,
-            || {
-                guard.blacklist_allows(
-                    &location,
-                    &player,
-                    BlacklistEventType::Interact,
-                    Target::Block {
-                        type_id: data.block.clone(),
-                    },
-                )
+            async || {
+                guard
+                    .blacklist_allows(
+                        &location,
+                        &player,
+                        BlacklistEventType::Interact,
+                        Target::Block {
+                            type_id: data.block.clone(),
+                        },
+                    )
+                    .await
             },
-            |flags| guard.check_flags(&location, &player, flags, use_what(flags)),
-        ) && match (
-            held_item
-                .as_deref()
-                .and_then(|item| held_item_use(item, &data.block)),
-            data.clicked_pos,
-            data.clicked_face,
-        ) {
-            (Some(usage), Some(clicked), Some(face)) => {
-                let target = match usage.target {
-                    ItemTarget::Clicked => clicked,
-                    ItemTarget::PlacedUnlessWaterloggable if waterloggable(&world, clicked) => {
-                        clicked
-                    }
-                    ItemTarget::Placed | ItemTarget::PlacedUnlessWaterloggable => {
-                        relative(clicked, face)
-                    }
-                };
-                guard.check_flags(
-                    &block_location(&player.world_name(), target.x, target.y, target.z),
-                    &player,
-                    &usage.flags,
-                    usage.what,
-                )
-            }
-            _ => true,
-        };
+            async |flags| {
+                guard
+                    .check_flags(&location, &player, flags, use_what(flags))
+                    .await
+            },
+        )
+        .await
+            && match (
+                held_item
+                    .as_deref()
+                    .and_then(|item| held_item_use(item, &data.block)),
+                data.clicked_pos,
+                data.clicked_face,
+            ) {
+                (Some(usage), Some(clicked), Some(face)) => {
+                    let target = match usage.target {
+                        ItemTarget::Clicked => clicked,
+                        ItemTarget::PlacedUnlessWaterloggable if waterloggable(&world, clicked) => {
+                            clicked
+                        }
+                        ItemTarget::Placed | ItemTarget::PlacedUnlessWaterloggable => {
+                            relative(clicked, face)
+                        }
+                    };
+                    guard
+                        .check_flags(
+                            &block_location(&player.world_name(), target.x, target.y, target.z),
+                            &player,
+                            &usage.flags,
+                            usage.what,
+                        )
+                        .await
+                }
+                _ => true,
+            };
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;
@@ -594,20 +609,24 @@ fn use_what(flags: &[Arc<dyn Flag>]) -> &'static str {
 
 /// Blacklist checks apply to every right-clicked block, independently of the
 /// smaller set of blocks whose region-use semantics we can classify.
-fn interaction_allowed(
+async fn interaction_allowed(
     action: &pumpkin_plugin_api::events_wit::InteractAction,
     block: &str,
     skip_region_use: bool,
-    blacklist_check: impl FnOnce() -> bool,
-    region_check: impl FnOnce(&[Arc<dyn Flag>]) -> bool,
+    blacklist_check: impl AsyncFnOnce() -> bool,
+    region_check: impl AsyncFnOnce(&[Arc<dyn Flag>]) -> bool,
 ) -> bool {
     use pumpkin_plugin_api::events_wit::InteractAction;
     if !matches!(action, InteractAction::RightClickBlock) {
         return true;
     }
-    blacklist_check()
-        && (skip_region_use
-            || interaction_flags(action, block).is_none_or(|flags| region_check(&flags)))
+    if !blacklist_check().await {
+        return false;
+    }
+    if !skip_region_use && let Some(flags) = interaction_flags(action, block) {
+        return region_check(&flags).await;
+    }
+    true
 }
 
 fn skip_block_use_for_held_item(sneaking: bool, main_hand: bool, off_hand: bool) -> bool {
@@ -807,16 +826,21 @@ impl EventHandler<PlayerDropItemEvent> for OnPlayerDropItem {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let location = player.location();
-        let cancelled = !guard.blacklist_allows(
-            &location,
-            &player,
-            BlacklistEventType::Drop,
-            Target::Item {
-                type_id: data.item_name.clone(),
-            },
-        ) || !guard.check(&location, &player, &builtin::ITEM_DROP, "drop items");
+        let cancelled = !guard
+            .blacklist_allows(
+                &location,
+                &player,
+                BlacklistEventType::Drop,
+                Target::Item {
+                    type_id: data.item_name.clone(),
+                },
+            )
+            .await
+            || !guard
+                .check(&location, &player, &builtin::ITEM_DROP, "drop items")
+                .await;
         data.player = player.into_handle();
         if cancelled {
             data.cancelled = true;
@@ -837,7 +861,7 @@ impl EventHandler<PlayerChatEvent> for OnPlayerChat {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let location = player.location();
         let regions = guard.regions(&location);
         let allowed = chat_allowed(regions.as_ref(), Some(&subject(&player)));
@@ -877,7 +901,7 @@ impl EventHandler<PlayerCommandPreprocessEvent> for OnPlayerCommandPreprocess {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let location = player.location();
         let set = guard.regions(&location);
         let subject = subject(&player as &dyn LocalPlayer);
@@ -888,11 +912,8 @@ impl EventHandler<PlayerCommandPreprocessEvent> for OnPlayerCommandPreprocess {
         );
 
         // `CommandFilter#test` returns true when the command is allowed.
-        let allowed = command_allowed(
-            &filter,
-            &data.command,
-            guard.has_bypass(&player, &location.extent),
-        );
+        let allowed =
+            command_allowed(&filter, &data.command, false) || guard.has_bypass(&player).await;
         if !allowed {
             // Java's `"use " + event.getMessage()`, whose message keeps the slash.
             guard.send_deny_message(&location, &player, &format!("use /{}", data.command));
@@ -918,19 +939,21 @@ impl EventHandler<SignChangeEvent> for OnSignChange {
             return;
         }
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let location = block_location(
             &crate::player::world_resource_name(&data.target_world),
             data.block_pos.x,
             data.block_pos.y,
             data.block_pos.z,
         );
-        let allowed = guard.check(
-            &location,
-            &player,
-            &builtin::BLOCK_PLACE,
-            "place that block",
-        );
+        let allowed = guard
+            .check(
+                &location,
+                &player,
+                &builtin::BLOCK_PLACE,
+                "place that block",
+            )
+            .await;
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;
@@ -1088,6 +1111,28 @@ pub fn register_all(context: &Context) {
 
 #[cfg(test)]
 mod event_tests {
+    fn interaction_allowed(
+        action: &pumpkin_plugin_api::events_wit::InteractAction,
+        block: &str,
+        skip_region_use: bool,
+        blacklist_check: impl FnOnce() -> bool,
+        region_check: impl FnOnce(&[Arc<dyn wg_core::protection::flags::Flag>]) -> bool,
+    ) -> bool {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let mut check = std::pin::pin!(super::interaction_allowed(
+            action,
+            block,
+            skip_region_use,
+            async move || blacklist_check(),
+            async move |flags| region_check(flags),
+        ));
+        match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(allowed) => allowed,
+            Poll::Pending => panic!("test interaction checks should complete immediately"),
+        }
+    }
+
     use super::*;
     use pumpkin_plugin_api::events_wit::InteractAction::*;
     use wg_core::protection::RegionResultSet;

@@ -41,18 +41,18 @@ enum Cause {
     Unknown,
 }
 
-async fn cause_of(server: &Server, id: Option<i32>) -> Cause {
+fn cause_of(server: &Server, id: Option<i32>) -> Cause {
     let Some(id) = id else {
         return Cause::Unknown;
     };
-    if let Some(player) = crate::damage::participant(server, id).await {
+    if let Some(player) = crate::damage::participant(server, id) {
         return Cause::Player(player);
     }
     entity_location(server, id).map_or(Cause::Unknown, Cause::Entity)
 }
 
 /// `testBuild(target, cause, flags)`, telling a player cause what was refused.
-fn cause_allowed(
+async fn cause_allowed(
     guard: &Guard,
     cause: &Cause,
     target: &Location,
@@ -60,7 +60,7 @@ fn cause_allowed(
     what: &str,
 ) -> bool {
     match cause {
-        Cause::Player(player) => guard.check_flags(target, player, flags, what),
+        Cause::Player(player) => guard.check_flags(target, player, flags, what).await,
         Cause::Entity(at) => guard.build_allowed_for(target, &guard.overlap_at(at), flags),
         Cause::Unknown => guard.build_allowed_for(target, &ConstantAssociable::non_member(), flags),
     }
@@ -76,7 +76,7 @@ async fn vehicle_change_allowed(
     let Some(target) = entity_location(server, vehicle) else {
         return true;
     };
-    let cause = cause_of(server, attacker).await;
+    let cause = cause_of(server, attacker);
     cause_allowed(
         &Guard::new(&crate::platform()),
         &cause,
@@ -84,6 +84,7 @@ async fn vehicle_change_allowed(
         std::slice::from_ref(&builtin::DESTROY_VEHICLE),
         what,
     )
+    .await
 }
 
 /// Port of the vehicle branch of `RegionProtectionListener#onDamageEntity`.
@@ -134,19 +135,22 @@ impl EventHandler<EntityMountEvent> for OnEntityMount {
         if data.cancelled {
             return;
         }
-        let Some(player) = crate::damage::participant(&server, data.entity_id).await else {
+        let Some(player) = crate::damage::participant(&server, data.entity_id) else {
             return;
         };
         let Some(vehicle) = entity_location(&server, data.mounted_id) else {
             return;
         };
         let guard = Guard::new(&crate::platform());
-        if !guard.check_flags(
-            &vehicle,
-            &player,
-            &[builtin::RIDE.clone(), builtin::INTERACT.clone()],
-            "ride that",
-        ) {
+        if !guard
+            .check_flags(
+                &vehicle,
+                &player,
+                &[builtin::RIDE.clone(), builtin::INTERACT.clone()],
+                "ride that",
+            )
+            .await
+        {
             data.cancelled = true;
             let _ = event.set(data);
         }
@@ -169,9 +173,11 @@ impl EventHandler<EntityPickupItemEvent> for OnEntityPickupItem {
         }
         let guard = Guard::new(&crate::platform());
         let flags = std::slice::from_ref(&*builtin::ITEM_PICKUP);
-        let allowed = match cause_of(&server, Some(data.entity_id)).await {
+        let allowed = match cause_of(&server, Some(data.entity_id)) {
             Cause::Player(player) => {
-                guard.check_flags(&player.location(), &player, flags, "pick up items")
+                guard
+                    .check_flags(&player.location(), &player, flags, "pick up items")
+                    .await
             }
             Cause::Entity(at) => guard.build_allowed_for(&at, &guard.overlap_at(&at), flags),
             Cause::Unknown => true,
@@ -312,9 +318,9 @@ impl EventHandler<PlayerInteractEntityEvent> for OnPlayerInteractEntity {
         };
         let (x, y, z) = entity.get_position();
         let guard = Guard::new(&crate::platform());
-        let player = guard.player(data.player).await;
+        let player = guard.player(data.player);
         let target = Location::new(player.world_name(), x, y, z);
-        let allowed = guard.check_flags(&target, &player, &flags, what);
+        let allowed = guard.check_flags(&target, &player, &flags, what).await;
         data.player = player.into_handle();
         if !allowed {
             data.cancelled = true;

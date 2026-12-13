@@ -6,16 +6,6 @@
 //!
 //! Status and entity accessors use the Pumpkin v0.2 plugin API.
 //!
-//! ## Permissions
-//!
-//! `wg-core` asks permission questions synchronously, but the host answers them
-//! asynchronously (it fires `PlayerPermissionCheckEvent` so permission plugins
-//! can override the result). A [`PumpkinPlayer`] therefore carries answers that
-//! were awaited before `wg-core` was entered: [`PumpkinPlayer::resolved`]
-//! awaits [`PREFETCHED`]. A node that was not awaited is answered from the
-//! player's explicit grants and the registered default, which is the host's
-//! own answer before any permission plugin changes it.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -27,35 +17,27 @@ use wg_core::local_player::{Actor, GameMode, LocalPlayer, WeatherType};
 use wg_core::text::TextComponent;
 use wg_core::util::locations::Location;
 
-/// The nodes `wg-core` may ask about while handling an event for a player.
-pub(crate) const PREFETCHED: [&str; 2] = [crate::nodes::BYPASS, "worldguard.god.override-regions"];
-
-pub(crate) fn receives_notifications(player: &Player) -> bool {
-    player
-        .has_permission_set("worldguard.notify")
-        .or_else(|| explicit_or_default(player, "worldguard:notify"))
-        .unwrap_or_else(|| {
-            player.get_permission_level() >= pumpkin_plugin_api::permission::PermissionLevel::Three
-        })
-}
-
-/// The host's permission answer without the permission-check event: explicit
-/// grants with the host's wildcard walk, then the registered default.
-fn explicit_or_default(player: &Player, node: &str) -> Option<bool> {
-    crate::perms::explicit_permission(node, |candidate| player.has_permission_set(candidate))
-        .or_else(|| {
-            crate::nodes::registered_default(node).map(|default| {
-                use pumpkin_plugin_api::permission::PermissionDefault;
-                match default {
-                    PermissionDefault::Allow => true,
-                    PermissionDefault::Deny => false,
-                    PermissionDefault::Op(level) => player.get_permission_level() >= level,
-                }
-            })
-        })
-}
-
 use crate::text as wg_text;
+
+/// Send `message` to every online player the host grants [`crate::nodes::NOTIFY`].
+///
+/// Each player's check is awaited in its own task, so the caller does not wait.
+pub(crate) fn notify_players(
+    server: &Server,
+    message: impl Fn() -> pumpkin_plugin_api::text::TextComponent + Clone + 'static,
+) {
+    for player in server.get_all_players() {
+        let message = message.clone();
+        crate::spawn(async move {
+            if player
+                .has_permission(crate::nodes::NOTIFY.to_string())
+                .await
+            {
+                player.send_system_message(message(), false);
+            }
+        });
+    }
+}
 
 /// The world name Pumpkin reports for a player's current world.
 fn world_name(player: &Player) -> String {
@@ -134,22 +116,44 @@ impl PumpkinPlayer {
         }
     }
 
-    /// Wrap a handle and await the [`PREFETCHED`] nodes.
-    pub async fn resolved(player: Player, server: Arc<Server>) -> Self {
-        let wrapped = Self::new(player, server);
-        wrapped.resolve(&PREFETCHED).await;
-        wrapped
+    /// Check a node once for this callback's player handle.
+    pub async fn check_permission(&self, node: &str) -> bool {
+        if let Some(granted) = self.permission_answer(node) {
+            return granted;
+        }
+        let granted = self.player.has_permission(node.to_string()).await;
+        self.permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node.to_string(), granted);
+        granted
     }
 
-    /// Await the host's answer for each of `nodes` and keep it.
-    pub async fn resolve(&self, nodes: &[&str]) {
-        for node in nodes {
-            let granted = self.player.has_permission(node.to_string()).await;
-            self.permissions
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(node.to_string(), granted);
-        }
+    fn permission_answer(&self, node: &str) -> Option<bool> {
+        self.permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(node)
+            .copied()
+    }
+
+    /// Resolve independent blacklist exemptions before evaluating the rules.
+    pub async fn resolve_permissions(&self, nodes: &[String]) {
+        let mut pending: Vec<_> = nodes
+            .iter()
+            .filter(|node| self.permission_answer(node).is_none())
+            .map(|node| Box::pin(self.check_permission(node)))
+            .collect();
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            pending.retain_mut(|check| check.as_mut().poll(cx).is_pending());
+            if pending.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
     }
 
     /// A second, owned handle to the same player, for a spawned host call.
@@ -205,15 +209,7 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn has_permission(&self, permission: &str) -> bool {
-        if let Some(granted) = self
-            .permissions
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(permission)
-        {
-            return *granted;
-        }
-        explicit_or_default(&self.player, permission).unwrap_or(false)
+        self.permission_answer(permission).unwrap_or(false)
     }
 
     fn has_group(&self, group: &str) -> bool {

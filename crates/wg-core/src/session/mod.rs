@@ -323,6 +323,30 @@ impl Session {
         None
     }
 
+    /// Whether the proposed move would be stopped by a bypassable boundary rule.
+    pub fn needs_boundary_bypass(
+        &self,
+        player: &Arc<dyn LocalPlayer>,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        move_type: MoveType,
+        forced: bool,
+    ) -> bool {
+        let from = self.last_valid();
+        move_type.is_cancellable()
+            && (forced
+                || self.need_refresh.load(Ordering::Acquire)
+                || is_different_block(&from, to))
+            && self
+                .handlers
+                .write()
+                .expect("handlers")
+                .iter_mut()
+                .any(|(_, handler)| {
+                    !handler.validate_boundary(player, &from, to, to_set, move_type, false)
+                })
+    }
+
     /// Check a proposed move without committing region-boundary effects.
     /// Call `test_move_to` with the host's observed position after acceptance.
     pub fn validate_move_with_bypass(
@@ -348,7 +372,7 @@ impl Session {
         }
         if !bypass && move_type.is_cancellable() {
             for (_, handler) in handlers.iter_mut() {
-                if !handler.validate_boundary(player, &from, to, to_set, move_type) {
+                if !handler.validate_boundary(player, &from, to, to_set, move_type, true) {
                     return Some(from);
                 }
             }
@@ -610,6 +634,7 @@ pub trait Handler: Send + Sync + std::fmt::Debug {
         _to: &Location,
         _to_set: &dyn ApplicableRegionSet,
         _move_type: MoveType,
+        _notify: bool,
     ) -> bool {
         true
     }
@@ -666,8 +691,16 @@ impl Handler for EntryHandler {
         to: &Location,
         to_set: &dyn ApplicableRegionSet,
         move_type: MoveType,
+        notify: bool,
     ) -> bool {
-        self.on_cross_boundary(player, from, to, to_set, (&[], &[]), move_type)
+        if notify {
+            self.on_cross_boundary(player, from, to, to_set, (&[], &[]), move_type)
+        } else {
+            to_set.test_state(
+                Some(&subject(player)),
+                std::slice::from_ref(&*builtin::ENTRY),
+            )
+        }
     }
 
     fn initialize(
@@ -785,10 +818,16 @@ impl Handler for ExitHandler {
         to: &Location,
         to_set: &dyn ApplicableRegionSet,
         move_type: MoveType,
+        notify: bool,
     ) -> bool {
         let mut proposed = self.clone();
+        if !notify {
+            proposed.stored_message = None;
+        }
         let allowed = proposed.on_cross_boundary(player, from, to, to_set, (&[], &[]), move_type);
-        self.last_message = proposed.last_message;
+        if notify {
+            self.last_message = proposed.last_message;
+        }
         allowed
     }
 
