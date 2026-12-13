@@ -89,9 +89,9 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "lava-fire" => Unsupported(
             "The host's ignite event carries no world or cause, and lava does not fire it.",
         ),
-        "lightning" => {
-            Unsupported("The host's lightning strike event does not say which world it is in.")
-        }
+        "lightning" => Partial(
+            "Lightning bolt spawns are checked at the strike position. The host fires no ignition event when a bolt outside a region sets fire inside it.",
+        ),
         "copper-fade" | "snow-melt" | "ice-melt" | "frosted-ice-melt" | "soil-dry"
         | "coral-fade" => Unsupported("The host declares a block fade event but never fires it."),
         "grass-growth" | "mycelium-spread" | "vine-growth" | "rock-growth" | "mushroom-growth"
@@ -144,7 +144,7 @@ fn coverage(flag: &str) -> Option<Coverage> {
             "Only basalt formation reaches the host's event; lava turning into obsidian, cobblestone or stone is not covered.",
         ),
         "mob-spawning" | "deny-spawn" => Partial(
-            "Spawn eggs, dispensed eggs and mob buckets are checked. Natural spawning, spawners and /summon do not reach the host's creature spawn event.",
+            "Spawn eggs, mob buckets, spawners and /summon are checked. The main natural spawner and some other paths insert creatures directly without a spawn event.",
         ),
         "use" | "chest-access" => Partial(
             "Right-clicked blocks are classified with Java's material lists. Blocks those lists do not mark as changed by a click are not checked.",

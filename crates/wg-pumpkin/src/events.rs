@@ -990,21 +990,186 @@ fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Observe newly spawned TNT before the host removes it to detonate.
+/// Mob IDs from Pumpkin 6f6321a's assets/entities.json, where `mob` is true.
+/// The generic spawn callback serializes the numeric registry ID as text.
+fn spawned_mob_name(host_type: &str) -> Option<&'static str> {
+    Some(match host_type.parse::<u16>().ok()? {
+        2 => "allay",
+        4 => "armadillo",
+        7 => "axolotl",
+        10 => "bat",
+        11 => "bee",
+        14 => "blaze",
+        16 => "bogged",
+        17 => "breeze",
+        19 => "camel",
+        20 => "camel_husk",
+        21 => "cat",
+        22 => "cave_spider",
+        26 => "chicken",
+        27 => "cod",
+        28 => "copper_golem",
+        30 => "cow",
+        31 => "creaking",
+        32 => "creeper",
+        36 => "dolphin",
+        37 => "donkey",
+        39 => "drowned",
+        41 => "elder_guardian",
+        42 => "enderman",
+        43 => "endermite",
+        44 => "ender_dragon",
+        47 => "evoker",
+        55 => "fox",
+        56 => "frog",
+        57 => "frostbite",
+        59 => "ghast",
+        60 => "happy_ghast",
+        61 => "giant",
+        63 => "glow_squid",
+        64 => "goat",
+        65 => "guardian",
+        66 => "hoglin",
+        68 => "horse",
+        69 => "husk",
+        71 => "illusioner",
+        73 => "iron_golem",
+        81 => "llama",
+        83 => "magma_cube",
+        89 => "mooshroom",
+        90 => "mule",
+        91 => "nautilus",
+        94 => "ocelot",
+        99 => "panda",
+        100 => "parched",
+        101 => "parrot",
+        102 => "phantom",
+        103 => "pig",
+        104 => "piglin",
+        105 => "piglin_brute",
+        106 => "pillager",
+        107 => "polar_bear",
+        112 => "pufferfish",
+        113 => "rabbit",
+        114 => "ravager",
+        115 => "salmon",
+        116 => "sheep",
+        117 => "shulker",
+        119 => "silverfish",
+        120 => "skeleton",
+        121 => "skeleton_horse",
+        122 => "slime",
+        124 => "sniffer",
+        126 => "snow_golem",
+        129 => "spider",
+        132 => "squid",
+        133 => "stray",
+        134 => "strider",
+        135 => "sulfur_cube",
+        136 => "tadpole",
+        140 => "trader_llama",
+        142 => "tropical_fish",
+        143 => "turtle",
+        144 => "vex",
+        145 => "villager",
+        146 => "vindicator",
+        147 => "wandering_trader",
+        148 => "warden",
+        150 => "witch",
+        151 => "wither",
+        152 => "wither_skeleton",
+        154 => "wolf",
+        155 => "zoglin",
+        156 => "zombie",
+        157 => "zombie_horse",
+        158 => "zombie_nautilus",
+        159 => "zombie_villager",
+        160 => "zombified_piglin",
+        _ => return None,
+    })
+}
+
+fn creature_spawn_denied(guard: &Guard, location: &Location, entity_type: &str) -> bool {
+    let config = guard.world_config(&location.extent);
+    let use_spawn_event = guard
+        .config
+        .global()
+        .read_boolean("regions.use-creature-spawn-event", true);
+    spawn_denied_by_names(&config.block_creature_spawn, entity_type)
+        || (config.use_regions && use_spawn_event && {
+            let regions = guard.regions(location);
+            !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
+                || spawn_denied_by_list(
+                    regions.query_value(None, &builtin::DENY_SPAWN),
+                    entity_type,
+                )
+        })
+}
+
+fn lightning_spawn_denied(
+    guard: &Guard,
+    world: &pumpkin_plugin_api::World,
+    location: &Location,
+) -> bool {
+    let config = guard.world_config(&location.extent);
+    if !config.disallowed_lightning_blocks.is_empty() {
+        use pumpkin_plugin_api::common::BlockPos;
+        let point = location.to_block_point();
+        let mut pos = BlockPos {
+            x: point.x(),
+            y: point.y(),
+            z: point.z(),
+        };
+        let mut block = world.get_block(pos).name;
+        if block == "air" || block == "minecraft:air" {
+            pos.y = pos.y.saturating_sub(1);
+            block = world.get_block(pos).name;
+        }
+        if spawn_denied_by_names(&config.disallowed_lightning_blocks, &block) {
+            return true;
+        }
+    }
+    config.use_regions && !guard.state_allows(location, &builtin::LIGHTNING)
+}
+
 struct OnEntitySpawn;
 
 impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
     async fn handle(&self, _server: Server, event: EventRef<'_, EntitySpawnEvent>) {
-        if let Ok(data) = event.get()
-            && !data.cancelled
-        {
-            crate::explosion::remember_spawned_tnt(&data.entity_type, data.entity_id);
+        // Both scripted and weather-driven lightning pass through this world-aware hook.
+        const LIGHTNING_TYPE_ID: &str = "80";
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        crate::explosion::remember_spawned_tnt(&data.entity_type, data.entity_id);
+        let mob = spawned_mob_name(&data.entity_type);
+        if data.entity_type != LIGHTNING_TYPE_ID && mob.is_none() {
+            return;
+        }
+
+        let guard = Guard::new(&crate::platform());
+        let (x, y, z) = data.position;
+        let location = Location::new(
+            crate::player::world_resource_name(&data.target_world),
+            x,
+            y,
+            z,
+        );
+        let denied = match mob {
+            Some(kind) => creature_spawn_denied(&guard, &location, kind),
+            None => lightning_spawn_denied(&guard, &data.target_world, &location),
+        };
+        if denied {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
 
-// The separate creature event supplies a registry name and world, although on
-// this host it only fires for egg/bucket spawn paths.
+// The creature event covers eggs and buckets before they reach the generic spawn callback.
 struct OnCreatureSpawn;
 
 impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
@@ -1012,7 +1177,7 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
         let Ok(mut data) = event.get() else {
             return;
         };
-        if data.cancelled {
+        if data.cancelled || data.entity_type.ends_with("armor_stand") {
             return;
         }
         let guard = Guard::new(&crate::platform());
@@ -1023,27 +1188,7 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
             y,
             z,
         );
-        let config = guard.world_config(&location.extent);
-        let platform = crate::platform();
-        let use_spawn_event = platform
-            .configuration()
-            .global()
-            .read_boolean("regions.use-creature-spawn-event", true);
-        // Java's order: armor stands are judged as blocks, then the global block list, then
-        // the regions.
-        if data.entity_type.ends_with("armor_stand") {
-            return;
-        }
-        let denied = spawn_denied_by_names(&config.block_creature_spawn, &data.entity_type)
-            || (config.use_regions && use_spawn_event && {
-                let regions = guard.regions(&location);
-                !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
-                    || spawn_denied_by_list(
-                        regions.query_value(None, &builtin::DENY_SPAWN),
-                        &data.entity_type,
-                    )
-            });
-        if denied {
+        if creature_spawn_denied(&guard, &location, &data.entity_type) {
             data.cancelled = true;
             let _ = event.set(data);
         }
@@ -1143,6 +1288,16 @@ mod event_tests {
     use wg_core::protection::flags::value::State;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn generic_spawn_ids_identify_mobs_without_catching_non_creatures() {
+        assert_eq!(spawned_mob_name("103"), Some("pig"));
+        assert_eq!(spawned_mob_name("156"), Some("zombie"));
+        assert_eq!(spawned_mob_name("5"), None);
+        assert_eq!(spawned_mob_name("80"), None);
+        assert_eq!(spawned_mob_name("138"), None);
+        assert_eq!(spawned_mob_name("minecraft:pig"), None);
+    }
 
     #[test]
     fn right_clicked_blocks_follow_javas_material_classes() {

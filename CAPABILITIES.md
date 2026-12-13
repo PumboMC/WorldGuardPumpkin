@@ -55,7 +55,8 @@ checked one step along the move.
 | `enderman-grief` | Enderman block pickup; the host reports no event for placement. |
 | `ice-form` | Water freezing into ice. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block. |
 | `lava-harden` | Basalt formation only; lava turning into obsidian, cobblestone or stone fires no event. |
-| `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs and mob buckets. Natural spawning, spawners and `/summon` do not reach the host's creature spawn event. |
+| `lightning` | Lightning bolt spawns are checked at the strike position. Fire spreading from a bolt outside the region can cross the boundary because lightning writes the fire blocks directly. |
+| `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs, mob buckets, spawners and `/summon`. The main natural spawner and some other paths insert mobs directly and fire neither spawn event. |
 | `crop-growth` | The host reports natural crop growth for some crops. Bonemeal and other growth paths can bypass this event. |
 | `spawn` | Used by `/rg teleport -s`. The host's respawn event cannot change where a player respawns. |
 | `weather-lock` | Player weather has only clear and downfall, so thunder is shown as downfall. |
@@ -66,7 +67,6 @@ checked one step along the move.
 | --- | --- |
 | `water-flow`, `lava-flow` | The liquid flow event reports the same block as source and destination, always names water, and fires after the destination block was broken. |
 | `lava-fire` | The ignite event carries no world or cause, and lava does not fire it. |
-| `lightning` | The lightning strike event does not say which world it is in. |
 | `snow-melt`, `ice-melt`, `frosted-ice-melt`, `soil-dry`, `coral-fade`, `copper-fade` | The host declares a block fade event but never fires it. |
 | `grass-growth`, `mycelium-spread`, `vine-growth`, `rock-growth`, `mushroom-growth`, `sculk-growth` | Block spread fires only for fire, and sculk bloom never fires. |
 | `frosted-ice-form` | Frost Walker fires no event. |
@@ -94,7 +94,8 @@ Applied: the explosion switches (`ignition.block-tnt`, `ignition.block-tnt-block
 `mobs.block-creeper-*`, `mobs.block-fireball-*`, `mobs.block-wither-skull-*`,
 `mobs.block-windcharge-explosions`, `mobs.block-enderdragon-block-damage`,
 `mobs.block-other-explosions`, `regions.explosion-flags-block-entity-damage`),
-`mobs.block-creature-spawn`, `regions.use-creature-spawn-event`, the fire spread,
+`mobs.block-creature-spawn`, `regions.use-creature-spawn-event`,
+`weather.prevent-lightning-strike-blocks`, the fire spread,
 ice, snow, leaf, crop and soil switches, `dynamics.snow-fall-blocks`, the player
 damage switches, direct mob damage and enderman pickup.
 
