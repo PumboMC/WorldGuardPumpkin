@@ -591,6 +591,17 @@ async fn damage_by_entity_denied(
     denied
 }
 
+/// Whether the host's damage-cause debug string names `message_id`.
+///
+/// `EntityDamageByBlockEvent.cause` is `format!("{damage_type:?}")` of a
+/// `pumpkin_data::damage::DamageType`, whose derived `Debug` prints the whole struct, e.g.
+/// `DamageType { death_message_type: FallVariants, ..., message_id: "fall", ... }`. The
+/// variant name is not in the string at all, so the `message_id` field is the only stable
+/// part to match on.
+fn damage_cause_is(cause: &str, message_id: &str) -> bool {
+    cause.contains(&format!("message_id: \"{message_id}\""))
+}
+
 /// Port of `RegionFlagsListener#onEntityDamage`, the fall-damage branch.
 ///
 /// Generic damage handles ordinary fall and fly-into-wall damage. This additional
@@ -605,7 +616,7 @@ impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
         let Ok(mut data) = event.get() else {
             return;
         };
-        if data.cancelled || !data.cause.eq_ignore_ascii_case("fall") {
+        if data.cancelled || !damage_cause_is(&data.cause, "fall") {
             return;
         }
         let Some(victim) = participant(&server, data.entity_id) else {
@@ -661,6 +672,20 @@ impl EventHandler<PlayerBedEnterEvent> for OnPlayerBedEnter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host's by-block cause is a `DamageType` debug dump, not the variant name.
+    #[test]
+    fn the_fall_cause_is_matched_by_its_message_id() {
+        let fall = "DamageType { death_message_type: FallVariants, exhaustion: 0.0, \
+                    effects: None, message_id: \"fall\", scaling: \
+                    WhenCausedByLivingNonPlayer, id: 10 }";
+        assert!(damage_cause_is(fall, "fall"));
+        let anvil = "DamageType { death_message_type: Default, exhaustion: 0.1, \
+                     effects: None, message_id: \"anvil\", scaling: \
+                     WhenCausedByLivingNonPlayer, id: 11 }";
+        assert!(!damage_cause_is(anvil, "fall"));
+        assert!(!damage_cause_is("FALL", "fall"));
+    }
 
     #[test]
     fn fall_damage_types_are_distinct() {
