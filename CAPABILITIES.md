@@ -19,7 +19,7 @@ inheritance and `__global__` behaviour.
 
 | Area | Flags |
 | --- | --- |
-| Building | `passthrough`, `nonplayer-protection-domains`, `build`, `block-break`, `block-place`, `pistons` |
+| Building and block use | `passthrough`, `nonplayer-protection-domains`, `build`, `block-break`, `block-place`, `pistons`, `use-anvil` |
 | Combat | `pvp`, `firework-damage`, `invincible`, `fall-damage` |
 | Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst`, `wither-damage` |
 | Entities | `vehicle-destroy`, `sleep` |
@@ -42,7 +42,9 @@ checked one step along the move.
 
 | Flags | Covered paths and remaining gaps |
 | --- | --- |
-| `interact`, `use`, `chest-access`, `use-anvil`, `respawn-anchors` | Right-clicked blocks are classified with Java's `Materials` lists, and right-clicked entities with Java's entity classes. Blocks Java's material table does not list as changed by a click are not checked. |
+| `interact`, `use` | Recognized right-clicks use Java's block and entity classifications. The host's Bedrock block-use path bypasses the interaction event. |
+| `chest-access` | Recognized right-clicks and block-backed inventory openings on both clients. Some inventory interactions carry no block position. |
+| `respawn-anchors` | Activation by Java clients. Bedrock block use bypasses the interaction event. |
 | `tnt` | Right-clicking TNT and explosions from newly spawned primed TNT (including summoned TNT) and TNT minecarts. Primed TNT restored from storage has no spawn notification, and the detonation does not expose the igniter. |
 | `creeper-explosion` | Checks damaged blocks and damage events for living victims, using the creeper's current player target when available. Non-living victims can bypass the host damage event. |
 | `vehicle-place` | A player using a boat or minecart item on a block. A boat used while aiming only at water or air is not covered. |

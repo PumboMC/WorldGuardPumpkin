@@ -110,8 +110,11 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "tnt" => Partial(
             "Checks TNT interaction and explosions from new primed TNT and TNT minecarts. TNT restored from storage has no spawn notification, and the blast carries no igniter.",
         ),
-        "interact" | "respawn-anchors" | "use-anvil" => Partial(
+        "interact" => Partial(
             "Right-clicked blocks are classified with Java's material lists, and right-clicked entities with Java's entity classes. Blocks those lists do not mark as changed by a click are not checked.",
+        ),
+        "respawn-anchors" => Partial(
+            "Checked when Java clients use respawn anchors. The host's Bedrock block-use path bypasses the interaction event.",
         ),
         "vehicle-place" => Partial(
             "Checked when a player uses a boat or minecart item on a block. Using a boat while aiming at nothing but water or air is not covered.",
@@ -146,8 +149,11 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "mob-spawning" | "deny-spawn" => Partial(
             "Spawn eggs, mob buckets, spawners and /summon are checked. The main natural spawner and some other paths insert creatures directly without a spawn event.",
         ),
-        "use" | "chest-access" => Partial(
+        "use" => Partial(
             "Right-clicked blocks are classified with Java's material lists. Blocks those lists do not mark as changed by a click are not checked.",
+        ),
+        "chest-access" => Partial(
+            "Checks right-clicks and cancellable inventory opens at recognized container blocks. The host does not provide a block position for all inventory interactions.",
         ),
         "crop-growth" => Partial(
             "Natural crop-growth events are checked; bonemeal and other uninstrumented growth paths are not protected.",

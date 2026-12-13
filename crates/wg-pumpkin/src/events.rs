@@ -30,8 +30,8 @@ use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
     BlockBreakEvent, BlockPlaceEvent, CreatureSpawnEvent, EntitySpawnEvent, EventHandler,
-    EventPriority, EventRef, PlayerChatEvent, PlayerCommandPreprocessEvent, PlayerDropItemEvent,
-    PlayerInteractEvent, SignChangeEvent,
+    EventPriority, EventRef, InventoryOpenEvent, PlayerChatEvent, PlayerCommandPreprocessEvent,
+    PlayerDropItemEvent, PlayerInteractEvent, SignChangeEvent,
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::blacklist::{BlacklistEvent, EventType as BlacklistEventType, Target};
@@ -648,7 +648,7 @@ pub(crate) fn interaction_flags(
         Vec::new()
     } else if inventory_block(name) {
         vec![builtin::CHEST_ACCESS.clone()]
-    } else if matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil") {
+    } else if is_anvil(name) {
         vec![builtin::USE_ANVIL.clone()]
     } else if name.ends_with("_bed") {
         vec![builtin::INTERACT.clone(), builtin::SLEEP.clone()]
@@ -771,6 +771,10 @@ fn considered_building_if_used(name: &str) -> bool {
 }
 
 /// `Materials#isInventoryBlock`.
+fn is_anvil(name: &str) -> bool {
+    matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil")
+}
+
 fn inventory_block(name: &str) -> bool {
     matches!(
         name,
@@ -812,6 +816,45 @@ fn use_flag_applicable(name: &str) -> bool {
                 | "grindstone"
                 | "vault"
         )
+}
+
+/// Both Java and Bedrock can open a container without a right-click callback.
+struct OnInventoryOpen;
+
+impl EventHandler<InventoryOpenEvent> for OnInventoryOpen {
+    async fn handle(&self, _server: Server, event: EventRef<'_, InventoryOpenEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        let Some(pos) = data.block_pos else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let block = data.target_world.get_block(pos).name;
+        let name = block.strip_prefix("minecraft:").unwrap_or(&block);
+        let flag = if is_anvil(name) {
+            &builtin::USE_ANVIL
+        } else if inventory_block(name) {
+            &builtin::CHEST_ACCESS
+        } else {
+            return;
+        };
+        let location = block_location(
+            &crate::player::world_resource_name(&data.target_world),
+            pos.x,
+            pos.y,
+            pos.z,
+        );
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
+        if !guard.check(&location, &player, flag, "open that").await {
+            data.player = player.into_handle();
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
+    }
 }
 
 struct OnPlayerDropItem;
@@ -1202,6 +1245,11 @@ pub fn register_all(context: &Context) {
     crate::explosion::register(context);
     crate::pistons::register(context);
     crate::entities::register(context, optional_flags.ride);
+    context.register_event_handler::<InventoryOpenEvent, _>(
+        OnInventoryOpen,
+        EventPriority::High,
+        true,
+    );
     context.register_event_handler::<PlayerDropItemEvent, _>(
         OnPlayerDropItem,
         EventPriority::High,
