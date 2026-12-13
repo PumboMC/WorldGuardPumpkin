@@ -546,7 +546,13 @@ async fn damage_by_entity_denied(
                 crate::platform().server(),
             )))
         });
-    let defender = players.get(&event.target_world, event.entity_id);
+    // The index hands each player out once, so a player hurting themselves reuses the
+    // attacker rather than reading as a non-player victim.
+    let defender = if event.damager_id == event.entity_id {
+        attacker.clone()
+    } else {
+        players.get(&event.target_world, event.entity_id)
+    };
     if explosive_damage_denied(server, event, attacker.as_deref()) {
         return true;
     }
