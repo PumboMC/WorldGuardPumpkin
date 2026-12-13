@@ -164,13 +164,24 @@ impl RegionIndex {
         self.by_chunk.retain(|_, ids| !ids.is_empty());
     }
 
-    /// Candidate region ids for a position.
-    fn candidates(&self, position: crate::util::vector::BlockVector3) -> Vec<String> {
+    /// Offer every candidate region id for a position to `visit`.
+    ///
+    /// Borrowed rather than collected: this runs on every region query, and building
+    /// an owned list cloned each id in the chunk bucket.
+    fn for_each_candidate(
+        &self,
+        position: crate::util::vector::BlockVector3,
+        mut visit: impl FnMut(&str),
+    ) {
         let key = (
             position.x.div_euclid(CHUNK_SIZE),
             position.z.div_euclid(CHUNK_SIZE),
         );
-        let mut ids: Vec<String> = self.by_chunk.get(&key).cloned().unwrap_or_default();
+        if let Some(ids) = self.by_chunk.get(&key) {
+            for id in ids {
+                visit(id);
+            }
+        }
         for id in &self.oversized {
             if let Some((min, max)) = self.bounds.get(id)
                 && position.x >= min.x
@@ -178,10 +189,9 @@ impl RegionIndex {
                 && position.z >= min.z
                 && position.z <= max.z
             {
-                ids.push(id.clone());
+                visit(id);
             }
         }
-        ids
     }
 }
 
@@ -446,22 +456,18 @@ impl RegionManager {
     ) -> Vec<Arc<ProtectedRegion>> {
         let position = location.to_block_point();
         let regions = self.regions.read().expect("region manager");
-        let ids = self
-            .index
-            .read()
-            .expect("region index")
-            .candidates(position);
 
         let mut found: Vec<Arc<ProtectedRegion>> = Vec::new();
         {
-            for id in ids {
-                let Some(region) = regions.get(&id) else {
-                    continue;
+            let index = self.index.read().expect("region index");
+            index.for_each_candidate(position, |id| {
+                let Some(region) = regions.get(id) else {
+                    return;
                 };
                 if region.contains(position) {
                     found.push(region.clone());
                 }
-            }
+            });
         }
         drop(regions);
 
