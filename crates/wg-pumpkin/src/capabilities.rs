@@ -64,12 +64,14 @@ fn coverage(flag: &str) -> Option<Coverage> {
     use Coverage::{Partial, Unsupported};
     Some(match flag {
         "potion-splash" => Unsupported(
-            "The host's potion splash event does not say who threw the potion, which is the cause Java tests.",
+            "The splash event omits the thrower, and the host ignores changes to individual affected entities.",
         ),
         "block-trampling" | "use-dripleaf" => Unsupported(
             "The host reports no event for stepping on farmland, turtle eggs or dripleaf.",
         ),
-        "ravager-grief" => Unsupported("The host reports no event when a ravager breaks blocks."),
+        "ravager-grief" => Unsupported(
+            "The ravager uses a block-break event with no actor, so the break cannot be identified as ravager griefing.",
+        ),
         "entity-painting-destroy" | "entity-item-frame-destroy" => {
             Unsupported("The host declares hanging-entity break events but never fires them.")
         }
@@ -129,7 +131,7 @@ fn coverage(flag: &str) -> Option<Coverage> {
             "Ordinary items are checked at the collector's position. Arrows and tridents are checked at the projectile's position before pickup. Experience orbs have no cancellable pickup event.",
         ),
         "exp-drops" => Partial(
-            "Experience from broken blocks is removed. Mob deaths, fishing and experience bottles are not covered: the host does not let a plugin change their experience.",
+            "Checks experience from broken blocks. The host discards changes to the death event's experience value, and fishing and experience bottles do not expose mutable experience drops.",
         ),
         "item-drop" => Partial(
             "Only held-item drop and drop-stack events are checked; other inventory and container drop paths are not protected.",
@@ -164,8 +166,8 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "spawn" => Partial(
             "Used by /rg teleport -s and for overworld deaths that already resolve to an overworld respawn. The pre-respawn callback can change coordinates, but has no world or rotation field.",
         ),
-        "weather-lock" => Partial(
-            "The host's player weather has only clear and downfall, so thunder is shown as downfall.",
+        "weather-lock" => Unsupported(
+            "The host stores the per-player override but sends world weather to every player regardless of it.",
         ),
         _ => return None,
     })
@@ -195,6 +197,11 @@ mod tests {
         assert!(options.unsupported_reason("water-flow").is_some());
         assert!(options.unsupported_reason("water-flow-group").is_some());
         assert!(options.unsupported_reason("fire-spread").is_none());
+        assert!(matches!(
+            options.coverage("wither-damage"),
+            Some(Coverage::Partial(_))
+        ));
+        assert!(options.unsupported_reason("weather-lock").is_some());
     }
 
     #[test]

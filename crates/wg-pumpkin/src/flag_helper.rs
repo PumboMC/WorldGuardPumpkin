@@ -207,9 +207,7 @@ impl FlagHelper<'_> {
                 );
                 let mut hover = Vec::new();
                 if let Some(reason) = unsupported {
-                    hover.push(format!(
-                        "§cCannot change: unsupported by the current Pumpkin API. {reason}"
-                    ));
+                    hover.push(format!("§cCannot change. {reason}"));
                 }
                 if allowed {
                     hover.push(if selected { "§6Click to unset".to_string() }
@@ -270,9 +268,7 @@ impl FlagHelper<'_> {
         let allowed = !unknown && unsupported.is_none() && (self.may_set)(flag);
         let mut hover = Vec::new();
         if let Some(reason) = unsupported {
-            hover.push(format!(
-                "§cCannot change: unsupported by the current Pumpkin API. {reason}"
-            ));
+            hover.push(format!("§cCannot change. {reason}"));
         }
         if allowed {
             hover.push(if explicit {
@@ -562,7 +558,7 @@ mod tests {
                     .hover_event()
                     .unwrap()
                     .value
-                    .contains("unsupported by the current Pumpkin API")
+                    .contains("same block as source and destination")
             );
         }
         let ice = renderer.line(builtin::ICE_FORM.as_ref(), false, 3);
