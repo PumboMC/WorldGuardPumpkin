@@ -159,7 +159,7 @@ fn coverage(flag: &str) -> Option<Coverage> {
             "Natural crop-growth events are checked; bonemeal and other uninstrumented growth paths are not protected.",
         ),
         "spawn" => Partial(
-            "Used by /rg teleport -s. The host's respawn event cannot change where a player respawns.",
+            "Used by /rg teleport -s and for overworld deaths that already resolve to an overworld respawn. The pre-respawn callback can change coordinates, but has no world or rotation field.",
         ),
         "weather-lock" => Partial(
             "The host's player weather has only clear and downfall, so thunder is shown as downfall.",

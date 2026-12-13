@@ -60,7 +60,7 @@ checked one step along the move.
 | `lightning` | Lightning bolt spawns are checked at the strike position. Fire spreading from a bolt outside the region can cross the boundary because lightning writes the fire blocks directly. |
 | `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs, mob buckets, spawners and `/summon`. The main natural spawner and some other paths insert mobs directly and fire neither spawn event. |
 | `crop-growth` | The host reports natural crop growth for some crops. Bonemeal and other growth paths can bypass this event. |
-| `spawn` | Used by `/rg teleport -s`. The host's respawn event cannot change where a player respawns. |
+| `spawn` | Used by `/rg teleport -s` and to change coordinates after an overworld death when the host?s respawn also resolves to the overworld. The pre-respawn callback cannot change worlds or rotation. |
 | `weather-lock` | Player weather has only clear and downfall, so thunder is shown as downfall. |
 
 ## Flags not enforced

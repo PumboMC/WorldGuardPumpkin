@@ -4,10 +4,12 @@ use std::sync::{Arc, OnceLock};
 
 use pumpkin_plugin_api::events::{
     EventHandler, EventPriority, EventRef, PlayerChangeWorldEvent, PlayerLeaveEvent,
-    PlayerMoveEvent, PlayerTeleportEvent,
+    PlayerMoveEvent, PlayerSpawnLocationEvent, PlayerTeleportEvent,
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::local_player::LocalPlayer;
+use wg_core::protection::association::subject;
+use wg_core::protection::flags::builtin;
 use wg_core::session::{MoveType, RUN_DELAY_TICKS};
 use wg_core::util::locations::Location;
 
@@ -27,6 +29,11 @@ pub fn register(context: &Context) {
     context.register_event_handler::<PlayerMoveEvent, _>(OnMove, EventPriority::High, true);
     context.register_event_handler::<PlayerLeaveEvent, _>(OnLeave, EventPriority::Normal, true);
     context.register_event_handler::<PlayerTeleportEvent, _>(OnTeleport, EventPriority::High, true);
+    context.register_event_handler::<PlayerSpawnLocationEvent, _>(
+        OnSpawnLocation,
+        EventPriority::High,
+        true,
+    );
     context.register_event_handler::<PlayerChangeWorldEvent, _>(
         OnChangeWorld,
         EventPriority::High,
@@ -171,6 +178,46 @@ impl EventHandler<PlayerChangeWorldEvent> for OnChangeWorld {
             data.cancelled = true;
             let _ = event.set(data);
         }
+    }
+}
+
+/// The pre-respawn callback exposes coordinates. Limit overrides to the overworld
+/// when the saved point and the host fallback both resolve to that dimension.
+struct OnSpawnLocation;
+
+impl EventHandler<PlayerSpawnLocationEvent> for OnSpawnLocation {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerSpawnLocationEvent>) {
+        const OVERWORLD: &str = "minecraft:overworld";
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled
+            || data.player.get_health() > 0.0
+            || data.player.get_world().get_dimension() != OVERWORLD
+            || data
+                .player
+                .get_respawn_location_full()
+                .is_some_and(|(dimension, _, _, _)| dimension != OVERWORLD)
+        {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
+        let death = player.location();
+        let value = guard
+            .regions(&death)
+            .query_value(Some(&subject(&player)), &builtin::SPAWN_LOC);
+        let Some(spawn) = value.as_ref().and_then(|value| value.as_location()) else {
+            return;
+        };
+        if spawn.extent != death.extent
+            || ![spawn.x, spawn.y, spawn.z].iter().all(|v| v.is_finite())
+        {
+            return;
+        }
+        data.player = player.into_handle();
+        data.spawn_pos = (spawn.x, spawn.y, spawn.z);
+        let _ = event.set(data);
     }
 }
 
