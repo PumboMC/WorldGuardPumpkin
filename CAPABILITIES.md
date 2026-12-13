@@ -59,7 +59,7 @@ checked one step along the move.
 | `ice-form` | Water freezing into ice. Water next to blue ice is treated as forming brittle ice, which has no flag, because the host does not report the new block. |
 | `lava-harden` | Basalt formation only; lava turning into obsidian, cobblestone or stone fires no event. |
 | `lightning` | Lightning bolt spawns are checked at the strike position. Fire spreading from a bolt outside the region can cross the boundary because lightning writes the fire blocks directly. |
-| `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs, mob buckets, spawners and `/summon`. The main natural spawner and some other paths insert mobs directly and fire neither spawn event. |
+| `mob-spawning`, `deny-spawn` | Spawn eggs, dispensed eggs, mob buckets, spawners and `/summon`. The main natural spawner and some other paths insert mobs directly and fire neither spawn event. Spawners and `/summon` are not checked for witches, frogs, zombified piglins, cows, villagers, zombie villagers, strays, drowned, zombies, frostbite, golems and withers: the host also spawns these from mob conversions and block builds after removing the original mob or the blocks, and the spawn event gives no reason to tell them apart. `mobs.allow-tamed-spawns` is not applied. |
 | `crop-growth` | The host reports natural crop growth for some crops. Bonemeal and other growth paths can bypass this event. |
 | `spawn` | Used by `/rg teleport -s` and to change coordinates after an overworld death when the host's respawn also resolves to the overworld. The pre-respawn callback cannot change worlds or rotation. |
 

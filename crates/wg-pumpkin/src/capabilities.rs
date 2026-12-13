@@ -152,7 +152,7 @@ fn coverage(flag: &str) -> Option<Coverage> {
             "Only basalt formation reaches the host's event; lava turning into obsidian, cobblestone or stone is not covered.",
         ),
         "mob-spawning" | "deny-spawn" => Partial(
-            "Spawn eggs, mob buckets, spawners and /summon are checked. The main natural spawner and some other paths insert creatures directly without a spawn event.",
+            "Spawn eggs, mob buckets, spawners and /summon are checked. The main natural spawner and some other paths insert creatures directly without a spawn event, and spawners and /summon skip mobs the host also creates by conversion or block builds.",
         ),
         "use" => Partial(
             "Right-clicked blocks are classified with Java's material lists. Blocks those lists do not mark as changed by a click are not checked.",

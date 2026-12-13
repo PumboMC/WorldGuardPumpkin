@@ -1033,6 +1033,36 @@ fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Mobs the host also inserts through the generic spawn callback after it has
+/// already committed a change it does not undo on cancellation.
+///
+/// Pumpkin 6f6321a's `convert_to` removes the original mob whether or not the
+/// converted one was inserted, and golem and wither patterns are cleared before
+/// their spawn. The callback carries no reason, so cancelling one of these types
+/// there would delete a mob or consume the materials. Spawn eggs and buckets of
+/// these types are still checked through `CreatureSpawnEvent`.
+fn cancelling_spawn_loses_data(kind: &str) -> bool {
+    matches!(
+        kind,
+        // Conversion results.
+        "witch"
+            | "frog"
+            | "zombified_piglin"
+            | "cow"
+            | "villager"
+            | "zombie_villager"
+            | "stray"
+            | "drowned"
+            | "zombie"
+            | "frostbite"
+            // Built from block patterns.
+            | "iron_golem"
+            | "snow_golem"
+            | "copper_golem"
+            | "wither"
+    )
+}
+
 /// Mob IDs from Pumpkin 6f6321a's assets/entities.json, where `mob` is true.
 /// The generic spawn callback serializes the numeric registry ID as text.
 fn spawned_mob_name(host_type: &str) -> Option<&'static str> {
@@ -1202,6 +1232,7 @@ impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
             z,
         );
         let denied = match mob {
+            Some(kind) if cancelling_spawn_loses_data(kind) => false,
             Some(kind) => creature_spawn_denied(&guard, &location, kind),
             None => lightning_spawn_denied(&guard, &data.target_world, &location),
         };
@@ -1345,6 +1376,26 @@ mod event_tests {
         assert_eq!(spawned_mob_name("80"), None);
         assert_eq!(spawned_mob_name("138"), None);
         assert_eq!(spawned_mob_name("minecraft:pig"), None);
+    }
+
+    #[test]
+    fn generic_spawns_that_follow_a_committed_change_are_never_cancelled() {
+        for id in [
+            "150", "56", "160", "30", "145", "159", "133", "39", "156", "57",
+        ] {
+            let kind = spawned_mob_name(id).unwrap();
+            assert!(
+                cancelling_spawn_loses_data(kind),
+                "conversion result {kind}"
+            );
+        }
+        for id in ["73", "126", "28", "151"] {
+            let kind = spawned_mob_name(id).unwrap();
+            assert!(cancelling_spawn_loses_data(kind), "built mob {kind}");
+        }
+        assert!(!cancelling_spawn_loses_data("pig"));
+        assert!(!cancelling_spawn_loses_data("creeper"));
+        assert!(!cancelling_spawn_loses_data("skeleton"));
     }
 
     #[test]
