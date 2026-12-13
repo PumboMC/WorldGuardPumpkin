@@ -21,7 +21,7 @@ inheritance and `__global__` behaviour.
 | --- | --- |
 | Building | `passthrough`, `nonplayer-protection-domains`, `build`, `block-break`, `block-place`, `pistons` |
 | Combat | `pvp`, `firework-damage`, `invincible`, `fall-damage` |
-| Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst` |
+| Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst`, `wither-damage` |
 | Entities | `vehicle-destroy`, `sleep` |
 | Movement and messages | `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `deny-message` |
 | Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain`, `time-lock` |
@@ -31,7 +31,9 @@ inheritance and `__global__` behaviour.
 
 Explosions follow Java's listener order: blocks the cause may not build on are
 spared, so an explosion outside a region does not damage the region, and the
-explosion flags and global explosion switches apply afterwards.
+explosion flags and global explosion switches apply afterwards. The wither's
+body explosion is covered by `wither-damage`. Skull explosions use
+`ghast-fireball`.
 Piston pushes and pulls are refused when a moved block or its destination denies
 `pistons` or lies in a region the piston is not in; destroyed blocks are also
 checked one step along the move.
@@ -41,8 +43,8 @@ checked one step along the move.
 | Flags | Covered paths and remaining gaps |
 | --- | --- |
 | `interact`, `use`, `chest-access`, `use-anvil`, `respawn-anchors` | Right-clicked blocks are classified with Java's `Materials` lists, and right-clicked entities with Java's entity classes. Blocks Java's material table does not list as changed by a click are not checked. |
-| `tnt` | Right-clicking TNT, and explosions of TNT primed from a TNT block or a TNT minecart. Summoned TNT counts as another explosion, because the host removes TNT before reporting its explosion. |
-| `creeper-explosion` | Explosions are attributed to the creeper's position; the host does not report whom it was chasing. |
+| `tnt` | Right-clicking TNT and explosions from newly spawned primed TNT (including summoned TNT) and TNT minecarts. Primed TNT restored from storage has no spawn notification, and the detonation does not expose the igniter. |
+| `creeper-explosion` | Checks damaged blocks and damage events for living victims, using the creeper's current player target when available. Non-living victims can bypass the host damage event. |
 | `vehicle-place` | A player using a boat or minecart item on a block. A boat used while aiming only at water or air is not covered. |
 | `lighter` | A player using flint and steel or a fire charge on a block. Dispensers and other ignition sources are not covered. |
 | `item-pickup` | Checked where the collecting player or mob stands. Experience orbs, arrows and tridents are collected before the host asks. |
@@ -68,7 +70,7 @@ checked one step along the move.
 | `snow-melt`, `ice-melt`, `frosted-ice-melt`, `soil-dry`, `coral-fade`, `copper-fade` | The host declares a block fade event but never fires it. |
 | `grass-growth`, `mycelium-spread`, `vine-growth`, `rock-growth`, `mushroom-growth`, `sculk-growth` | Block spread fires only for fire, and sculk bloom never fires. |
 | `frosted-ice-form` | Frost Walker fires no event. |
-| `enderdragon-block-damage`, `wither-damage` | The host never reports an explosion or block change caused by these entities. |
+| `enderdragon-block-damage` | The dragon removes blocks directly without a cancellable event identifying the dragon as the cause. |
 | `ravager-grief` | Ravagers breaking blocks fires no event. |
 | `entity-painting-destroy`, `entity-item-frame-destroy` | Hanging-entity break events are declared but never fired. |
 | `item-frame-rotation` | The host does not expose what an item frame holds; frames follow `build`. |
@@ -84,7 +86,7 @@ checked one step along the move.
   would delete the liquid. Emptying a bucket is checked as `block-place`.
 - Interactions are attributed to the exploding, pushing or spreading block or
   entity; the host does not report the player behind TNT, projectiles fired by
-  dispensers, or a creeper's target.
+  dispensers.
 
 ## Global configuration
 

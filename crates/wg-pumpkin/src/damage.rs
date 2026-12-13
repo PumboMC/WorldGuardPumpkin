@@ -385,37 +385,36 @@ pub(crate) fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>
     Some(Arc::new(PumpkinPlayer::new(handle, shared)))
 }
 
-/// Damage from a firework is refused where `firework-damage` is denied for its cause.
-///
-/// Java adds the flag to every damage a firework deals (`EventAbstractionListener#
-/// onEntityDamage`), and every branch of `RegionProtectionListener#onDamageEntity` refuses
-/// once a relevant flag is denied. The cause is the shooting player when there is one,
-/// otherwise the regions the firework is in.
-fn firework_damage_denied(
+/// Refuse damage from a firework or creeper where its source-specific flag denies it.
+fn explosive_damage_denied(
     server: &Server,
     event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
     shooter: Option<&PumpkinPlayer>,
 ) -> bool {
-    let Some(firework) = event
-        .target_world
-        .get_entity_by_id(event.damager_id)
-        .filter(|entity| entity.get_type() == pumpkin_plugin_api::EntityType::FireworkRocket)
-    else {
+    let Some(explosive) = event.target_world.get_entity_by_id(event.damager_id) else {
         return false;
+    };
+    let (flag, creeper_target) = match explosive.get_type() {
+        pumpkin_plugin_api::EntityType::FireworkRocket => (&builtin::FIREWORK_DAMAGE, None),
+        pumpkin_plugin_api::EntityType::Creeper => (
+            &builtin::CREEPER_EXPLOSION,
+            crate::explosion::creeper_target(server, &explosive),
+        ),
+        _ => return false,
     };
     let Some(target) = crate::entities::entity_location(server, event.entity_id) else {
         return false;
     };
     let guard = Guard::new(&crate::platform());
-    let flags = std::slice::from_ref(&*builtin::FIREWORK_DAMAGE);
+    let flags = std::slice::from_ref(&**flag);
     let regions = guard.regions(&target);
-    let state = match shooter {
+    let state = match shooter.or(creeper_target.as_ref()) {
         Some(player) => regions.query_state(
             Some(&wg_core::protection::association::subject(player)),
             flags,
         ),
         None => {
-            let (x, y, z) = firework.get_position();
+            let (x, y, z) = explosive.get_position();
             let cause = guard.overlap_at(&wg_core::util::locations::Location::new(
                 target.extent.clone(),
                 x,
@@ -510,7 +509,7 @@ async fn damage_by_entity_denied(
         )))
     });
     let defender = participant(server, event.entity_id);
-    if firework_damage_denied(server, event, attacker.as_deref()) {
+    if explosive_damage_denied(server, event, attacker.as_deref()) {
         return true;
     }
     if let (None, Some(defender), Some(shooter)) = (&attacker, &defender, event.shooter_uuid) {

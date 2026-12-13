@@ -101,14 +101,14 @@ fn coverage(flag: &str) -> Option<Coverage> {
         "item-frame-rotation" => Unsupported(
             "The host does not expose what an item frame holds, so turning its item cannot be told apart from other use; frames follow build.",
         ),
-        "enderdragon-block-damage" | "wither-damage" => Unsupported(
-            "The host never reports an explosion or block change caused by this entity, so this flag is not enforced.",
+        "enderdragon-block-damage" => Unsupported(
+            "The dragon removes blocks directly without a cancellable event identifying the dragon as the cause.",
         ),
         "creeper-explosion" => Partial(
-            "Explosions are attributed to the creeper's position: the host does not report whom a creeper was chasing.",
+            "Blocks and living victims are checked, using the creeper's current player target when available. Non-living victims can bypass the host damage event.",
         ),
         "tnt" => Partial(
-            "The host removes TNT before reporting its explosion, so only TNT primed from a TNT block or a TNT minecart is recognised; summoned TNT counts as another explosion. Explosions are attributed to the TNT's position because the host does not report who lit it.",
+            "Checks TNT interaction and explosions from new primed TNT and TNT minecarts. TNT restored from storage has no spawn notification, and the blast carries no igniter.",
         ),
         "interact" | "respawn-anchors" | "use-anvil" => Partial(
             "Right-clicked blocks are classified with Java's material lists, and right-clicked entities with Java's entity classes. Blocks those lists do not mark as changed by a click are not checked.",

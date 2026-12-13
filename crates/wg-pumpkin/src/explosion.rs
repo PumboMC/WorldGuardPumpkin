@@ -15,21 +15,21 @@
 //! Wind charges trigger blocks rather than destroying them, which Java models as a
 //! block *use* with the charge's flag added.
 //!
-//! The host does not report who lit TNT or whom a creeper was chasing, so the cause is
-//! always the exploding entity itself.
+//! Creeper blasts can use the mob's player target. The host does not expose the TNT igniter.
 
 use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
     BlockExplodeEvent, EntityExplodeEvent, EventHandler, EventPriority, EventRef,
-    ExplosionPrimeEvent,
 };
 use pumpkin_plugin_api::{Context, EntityType, Server};
 use wg_core::config::WorldConfiguration;
+use wg_core::protection::association::{RegionAssociable, subject};
 use wg_core::protection::flags::{Flag, builtin};
 use wg_core::util::locations::Location;
 
 use crate::events::{Guard, block_location};
+use crate::player::PumpkinPlayer;
 
 /// What exploded, in the categories Java's listeners distinguish.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,7 +244,7 @@ pub(crate) fn decide(
             if config.block_wither_block_damage {
                 return clear(decision);
             }
-            if region_flag_clears(&decision, &builtin::WITHER_DAMAGE) {
+            if region_flag_clears(&decision, source.explosion_flag()) {
                 return cancel(decision);
             }
         }
@@ -275,7 +275,8 @@ struct WorldQuery<'a> {
     world: &'a pumpkin_plugin_api::World,
     world_name: &'a str,
     blocks: &'a [pumpkin_plugin_api::common::BlockPos],
-    cause: wg_core::protection::association::RegionOverlapAssociation,
+    cause: &'a dyn RegionAssociable,
+    bypass_build: bool,
 }
 
 impl WorldQuery<'_> {
@@ -291,8 +292,10 @@ impl ExplosionQuery for WorldQuery<'_> {
     }
 
     fn build(&self, block: usize, flags: &[Arc<dyn Flag>]) -> bool {
-        self.guard
-            .build_allowed_for(&self.location(block), &self.cause, flags)
+        self.bypass_build
+            || self
+                .guard
+                .build_allowed_for(&self.location(block), self.cause, flags)
     }
 
     fn use_flags(&self, block: usize) -> Vec<Arc<dyn Flag>> {
@@ -307,47 +310,77 @@ impl ExplosionQuery for WorldQuery<'_> {
 
 /// Run [`decide`] for an explosion caused at `origin`, returning the new block list or
 /// `None` when the explosion is cancelled.
-fn protect(
+async fn protect(
     source: Source,
     world: &pumpkin_plugin_api::World,
     origin: &Location,
     blocks: &[pumpkin_plugin_api::common::BlockPos],
+    player: Option<&PumpkinPlayer>,
 ) -> Option<Vec<pumpkin_plugin_api::common::BlockPos>> {
     let guard = Guard::new(&crate::platform());
     let config = guard.world_config(&origin.extent);
-    let query = WorldQuery {
+    let overlap = guard.overlap_at(origin);
+    let player_subject = player.map(|player| subject(player));
+    let cause: &dyn RegionAssociable = match &player_subject {
+        Some(player) => player,
+        None => &overlap,
+    };
+    let mut query = WorldQuery {
         guard: &guard,
         world,
         world_name: &origin.extent,
         blocks,
-        cause: guard.overlap_at(origin),
+        cause,
+        bypass_build: false,
     };
-    let decision = decide(source, &config, blocks.len(), &query);
+    let mut decision = decide(source, &config, blocks.len(), &query);
+    if let Some(player) = player
+        && !decision.cancelled
+        && decision.kept.len() != blocks.len()
+    {
+        query.bypass_build = true;
+        let bypassed = decide(source, &config, blocks.len(), &query);
+        if bypassed != decision && guard.has_bypass(player).await {
+            decision = bypassed;
+        }
+    }
     (!decision.cancelled).then(|| decision.kept.iter().map(|i| blocks[*i]).collect())
 }
 
-/// TNT entities primed from a TNT block, by entity id.
-///
-/// The host removes a TNT entity before reporting its explosion, so the explosion's
-/// entity id no longer resolves to a type; the priming event is the only place the id is
-/// known to be TNT.
-static PRIMED_TNT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+/// The mob is still present when the host reports its explosion or damages a victim.
+pub(crate) fn creeper_target(
+    server: &Server,
+    creeper: &pumpkin_plugin_api::world::Entity,
+) -> Option<PumpkinPlayer> {
+    let target = creeper.as_mob()?.get_target()?;
+    let handle = server.get_player_by_uuid(target.get_uuid())?;
+    Some(PumpkinPlayer::new(handle, crate::platform().server()))
+}
+
+/// TNT removes itself before the explosion callback. Keep the runtime IDs supplied
+/// by the spawn callback, which includes TNT primed from blocks and summoned TNT.
+static SPAWNED_TNT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
 
 /// How many primed TNT entities are remembered; older ones were unloaded or removed.
-const PRIMED_TNT_LIMIT: usize = 4096;
+const SPAWNED_TNT_LIMIT: usize = 4096;
 
-fn remember_primed_tnt(id: i32) {
-    let mut primed = PRIMED_TNT
+pub(crate) fn remember_spawned_tnt(entity_type: &str, id: i32) {
+    // World::spawn_entity serializes the numeric registry ID in Pumpkin 6f6321a.
+    const TNT_TYPE_ID: &str = "138";
+    if entity_type != TNT_TYPE_ID {
+        return;
+    }
+    let mut primed = SPAWNED_TNT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if primed.len() >= PRIMED_TNT_LIMIT {
+    if primed.len() >= SPAWNED_TNT_LIMIT {
         primed.remove(0);
     }
     primed.push(id);
 }
 
-fn take_primed_tnt(id: i32) -> bool {
-    let mut primed = PRIMED_TNT
+fn take_spawned_tnt(id: i32) -> bool {
+    let mut primed = SPAWNED_TNT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match primed.iter().position(|primed| *primed == id) {
@@ -359,34 +392,26 @@ fn take_primed_tnt(id: i32) -> bool {
     }
 }
 
-struct OnExplosionPrime;
-
-impl EventHandler<ExplosionPrimeEvent> for OnExplosionPrime {
-    async fn handle(&self, _server: Server, event: EventRef<'_, ExplosionPrimeEvent>) {
-        if let Ok(data) = event.get()
-            && !data.cancelled
-        {
-            remember_primed_tnt(data.entity_id);
-        }
-    }
-}
-
 struct OnEntityExplode;
 
 impl EventHandler<EntityExplodeEvent> for OnEntityExplode {
-    async fn handle(&self, _server: Server, event: EventRef<'_, EntityExplodeEvent>) {
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityExplodeEvent>) {
         let Ok(mut data) = event.get() else {
             return;
+        };
+        let entity = data.target_world.get_entity_by_id(data.entity_id);
+        let source = match &entity {
+            Some(entity) => Source::of(Some(entity.get_type())),
+            None if take_spawned_tnt(data.entity_id) => Source::Tnt,
+            None => Source::Other,
         };
         if data.cancelled {
             return;
         }
-        let entity = data.target_world.get_entity_by_id(data.entity_id);
-        let source = match &entity {
-            Some(entity) => Source::of(Some(entity.get_type())),
-            None if take_primed_tnt(data.entity_id) => Source::Tnt,
-            None => Source::Other,
-        };
+        let player = entity
+            .as_ref()
+            .filter(|_| source == Source::Creeper)
+            .and_then(|creeper| creeper_target(&server, creeper));
         let (x, y, z) = entity
             .as_ref()
             .map_or(data.position, |entity| entity.get_position());
@@ -396,7 +421,15 @@ impl EventHandler<EntityExplodeEvent> for OnEntityExplode {
             y,
             z,
         );
-        match protect(source, &data.target_world, &origin, &data.affected_blocks) {
+        match protect(
+            source,
+            &data.target_world,
+            &origin,
+            &data.affected_blocks,
+            player.as_ref(),
+        )
+        .await
+        {
             None => data.cancelled = true,
             Some(kept) if kept.len() != data.affected_blocks.len() => data.affected_blocks = kept,
             Some(_) => return,
@@ -426,7 +459,10 @@ impl EventHandler<BlockExplodeEvent> for OnBlockExplode {
             &data.target_world,
             &origin,
             &data.affected_blocks,
-        ) {
+            None,
+        )
+        .await
+        {
             None => data.cancelled = true,
             Some(kept) if kept.len() != data.affected_blocks.len() => data.affected_blocks = kept,
             Some(_) => return,
@@ -436,11 +472,6 @@ impl EventHandler<BlockExplodeEvent> for OnBlockExplode {
 }
 
 pub fn register(context: &Context) {
-    context.register_event_handler::<ExplosionPrimeEvent, _>(
-        OnExplosionPrime,
-        EventPriority::Lowest,
-        true,
-    );
     context.register_event_handler::<EntityExplodeEvent, _>(
         OnEntityExplode,
         EventPriority::High,
@@ -575,7 +606,9 @@ mod tests {
         };
         let mut config = config();
         config.explosion_flag_cancellation = false;
-        assert!(decide(Source::Wither, &config, 1, &fake).cancelled);
+        let wither = Source::of(Some(EntityType::Wither));
+        assert!(decide(wither, &config, 1, &fake).cancelled);
+        assert!(!decide(Source::of(Some(EntityType::WitherSkull)), &config, 1, &fake).cancelled);
     }
 
     #[test]
@@ -649,10 +682,11 @@ mod tests {
 
     #[test]
     fn primed_tnt_is_recognised_once() {
-        remember_primed_tnt(-42);
-        assert!(take_primed_tnt(-42));
-        assert!(!take_primed_tnt(-42));
-        assert!(!take_primed_tnt(-43));
+        remember_spawned_tnt("138", -42);
+        remember_spawned_tnt("80", -43);
+        assert!(take_spawned_tnt(-42));
+        assert!(!take_spawned_tnt(-42));
+        assert!(!take_spawned_tnt(-43));
     }
 
     #[test]

@@ -990,13 +990,17 @@ fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Port of `EntitySpawnListener#onEntitySpawn`.
-///
-/// The generic spawn event carries no creature classification or reason.
+/// Observe newly spawned TNT before the host removes it to detonate.
 struct OnEntitySpawn;
 
 impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
-    async fn handle(&self, _server: Server, _event: EventRef<'_, EntitySpawnEvent>) {}
+    async fn handle(&self, _server: Server, event: EventRef<'_, EntitySpawnEvent>) {
+        if let Ok(data) = event.get()
+            && !data.cancelled
+        {
+            crate::explosion::remember_spawned_tnt(&data.entity_type, data.entity_id);
+        }
+    }
 }
 
 // The separate creature event supplies a registry name and world, although on
