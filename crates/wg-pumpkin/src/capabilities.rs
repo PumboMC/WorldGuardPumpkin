@@ -3,6 +3,15 @@
 //! Each unsupported flag names what the host is missing, so the reason can be checked
 //! against a newer host before the flag is enabled.
 
+pub const RIDE_OPTION: &str = "regions.enable-ride";
+pub const SNOWMAN_TRAILS_OPTION: &str = "regions.enable-snowman-trails";
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OptionalFlags {
+    pub ride: bool,
+    pub snowman_trails: bool,
+}
+
 pub enum Coverage {
     Unsupported(&'static str),
     Partial(&'static str),
@@ -23,7 +32,35 @@ impl Coverage {
     }
 }
 
-pub fn coverage(flag: &str) -> Option<Coverage> {
+impl OptionalFlags {
+    pub fn coverage(self, flag: &str) -> Option<Coverage> {
+        use Coverage::Unsupported;
+        let flag = flag.strip_suffix("-group").unwrap_or(flag);
+        match flag {
+            "ride" if !self.ride => Some(Unsupported(
+                "Set regions.enable-ride to true in WorldGuard config.yml and restart to enable it.",
+            )),
+            "snowman-trails" if !self.snowman_trails => Some(Unsupported(
+                "Set regions.enable-snowman-trails to true in WorldGuard config.yml and restart to enable it.",
+            )),
+            _ => coverage(flag),
+        }
+    }
+
+    pub fn limitation(self, flag: &str) -> Option<&'static str> {
+        self.coverage(flag).map(|coverage| coverage.message())
+    }
+
+    /// Unsupported flags and their companion group flags cannot be changed.
+    pub fn unsupported_reason(self, flag: &str) -> Option<&'static str> {
+        match self.coverage(flag) {
+            Some(Coverage::Unsupported(reason)) => Some(reason),
+            _ => None,
+        }
+    }
+}
+
+fn coverage(flag: &str) -> Option<Coverage> {
     use Coverage::{Partial, Unsupported};
     Some(match flag {
         "potion-splash" => Unsupported(
@@ -137,24 +174,12 @@ pub fn coverage(flag: &str) -> Option<Coverage> {
     })
 }
 
-pub fn limitation(flag: &str) -> Option<&'static str> {
-    coverage(flag).map(|coverage| coverage.message())
-}
-
-/// Unsupported flags and their companion group flags cannot be changed.
-pub fn unsupported_reason(flag: &str) -> Option<&'static str> {
-    let flag = flag.strip_suffix("-group").unwrap_or(flag);
-    match coverage(flag) {
-        Some(Coverage::Unsupported(reason)) => Some(reason),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn critical_unsupported_and_partial_flags_have_honest_diagnostics() {
+        let options = OptionalFlags::default();
         for name in [
             "chest-access",
             "water-flow",
@@ -163,15 +188,42 @@ mod tests {
             "mob-spawning",
             "spawn",
         ] {
-            assert!(limitation(name).is_some(), "{name}");
+            assert!(options.limitation(name).is_some(), "{name}");
         }
-        assert!(limitation("greeting").is_none());
-        assert!(limitation("build").is_none());
-        assert!(limitation("other-explosion").is_none());
-        assert!(limitation("ghast-fireball").is_none());
-        assert!(limitation("pistons").is_none());
-        assert!(unsupported_reason("water-flow").is_some());
-        assert!(unsupported_reason("water-flow-group").is_some());
-        assert!(unsupported_reason("fire-spread").is_none());
+        assert!(options.limitation("greeting").is_none());
+        assert!(options.limitation("build").is_none());
+        assert!(options.limitation("other-explosion").is_none());
+        assert!(options.limitation("ghast-fireball").is_none());
+        assert!(options.limitation("pistons").is_none());
+        assert!(options.unsupported_reason("water-flow").is_some());
+        assert!(options.unsupported_reason("water-flow-group").is_some());
+        assert!(options.unsupported_reason("fire-spread").is_none());
+    }
+
+    #[test]
+    fn optional_flags_and_their_groups_are_only_available_when_enabled() {
+        let off = OptionalFlags::default();
+        assert!(
+            off.unsupported_reason("ride")
+                .unwrap()
+                .contains(RIDE_OPTION)
+        );
+        assert!(off.unsupported_reason("ride-group").is_some());
+        assert!(
+            off.unsupported_reason("snowman-trails")
+                .unwrap()
+                .contains(SNOWMAN_TRAILS_OPTION)
+        );
+        assert!(off.unsupported_reason("snowman-trails-group").is_some());
+
+        let ride = OptionalFlags { ride: true, ..off };
+        assert!(ride.unsupported_reason("ride").is_none());
+        assert!(ride.unsupported_reason("snowman-trails").is_some());
+        let snow = OptionalFlags {
+            snowman_trails: true,
+            ..off
+        };
+        assert!(snow.unsupported_reason("ride").is_some());
+        assert!(snow.unsupported_reason("snowman-trails").is_none());
     }
 }

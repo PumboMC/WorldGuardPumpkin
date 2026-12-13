@@ -329,7 +329,7 @@ impl EventHandler<PlayerInteractEntityEvent> for OnPlayerInteractEntity {
     }
 }
 
-pub fn register(context: &Context) {
+pub fn register(context: &Context, ride: bool) {
     context.register_event_handler::<PlayerInteractEntityEvent, _>(
         OnPlayerInteractEntity,
         EventPriority::High,
@@ -346,7 +346,13 @@ pub fn register(context: &Context) {
         EventPriority::High,
         true,
     );
-    context.register_event_handler::<EntityMountEvent, _>(OnEntityMount, EventPriority::High, true);
+    if ride {
+        context.register_event_handler::<EntityMountEvent, _>(
+            OnEntityMount,
+            EventPriority::High,
+            true,
+        );
+    }
     context.register_event_handler::<EntityPickupItemEvent, _>(
         OnEntityPickupItem,
         EventPriority::High,

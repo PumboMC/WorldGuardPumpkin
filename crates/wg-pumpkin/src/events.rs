@@ -1049,10 +1049,11 @@ impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
 
 /// Register every listener, in the Java declaration order.
 pub fn register_all(context: &Context) {
+    let optional_flags = crate::platform().optional_flags();
     crate::damage::register(context);
     crate::explosion::register(context);
     crate::pistons::register(context);
-    crate::entities::register(context);
+    crate::entities::register(context, optional_flags.ride);
     context.register_event_handler::<PlayerDropItemEvent, _>(
         OnPlayerDropItem,
         EventPriority::High,
@@ -1106,7 +1107,7 @@ pub fn register_all(context: &Context) {
         true,
     );
 
-    crate::nature::register(context);
+    crate::nature::register(context, optional_flags.snowman_trails);
 }
 
 #[cfg(test)]

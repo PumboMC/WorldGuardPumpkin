@@ -17,6 +17,7 @@ use wg_core::protection::managers::{
 use wg_core::protection::regions::ProtectedRegion;
 use wg_core::text::TextComponent;
 
+use crate::capabilities::{OptionalFlags, RIDE_OPTION, SNOWMAN_TRAILS_OPTION};
 use crate::player::online_players;
 use crate::text as wg_text;
 
@@ -76,6 +77,7 @@ pub struct PumpkinPlatform {
     regions: Arc<RegionContainer>,
     /// Loaded once during `new`; each world's file is then read on first use.
     config: Arc<wg_core::config::ConfigurationManager>,
+    optional_flags: OptionalFlags,
 }
 
 impl PumpkinPlatform {
@@ -97,6 +99,10 @@ impl PumpkinPlatform {
         if let Err(error) = config.load(&worlds) {
             wg_core::world_guard::log_warning(&format!("failed to load configuration: {error}"));
         }
+        let optional_flags = OptionalFlags {
+            ride: config.global().read_boolean(RIDE_OPTION, false),
+            snowman_trails: config.global().read_boolean(SNOWMAN_TRAILS_OPTION, false),
+        };
         let config = Arc::new(config);
 
         // Load a `regions.yml` for every world the server knows about.
@@ -122,7 +128,7 @@ impl PumpkinPlatform {
                 Ok(manager) => {
                     for region in manager.all() {
                         for flag in region.flags().keys() {
-                            if let Some(limitation) = crate::capabilities::limitation(flag) {
+                            if let Some(limitation) = optional_flags.limitation(flag) {
                                 wg_core::world_guard::log_warning(&format!(
                                     "Region '{name}/{}', flag '{flag}': {limitation}",
                                     region.id()
@@ -146,6 +152,7 @@ impl PumpkinPlatform {
             config_dir,
             regions,
             config,
+            optional_flags,
         })
     }
 
@@ -157,6 +164,11 @@ impl PumpkinPlatform {
     /// The loaded configuration, keyed by world.
     pub fn configuration(&self) -> Arc<wg_core::config::ConfigurationManager> {
         self.config.clone()
+    }
+
+    /// Optional listeners and flag availability are fixed at startup.
+    pub fn optional_flags(&self) -> OptionalFlags {
+        self.optional_flags
     }
 
     fn ensure_regions_clean(&self) -> Result<(), String> {

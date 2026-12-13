@@ -350,14 +350,16 @@ impl EventHandler<MoistureChangeEvent> for OnMoistureChange {
     }
 }
 
-pub fn register(context: &Context) {
+pub fn register(context: &Context, snowman_trails: bool) {
     context.register_event_handler::<BlockBurnEvent, _>(OnBlockBurn, EventPriority::High, true);
     context.register_event_handler::<BlockFormEvent, _>(OnBlockForm, EventPriority::High, true);
-    context.register_event_handler::<EntityBlockFormEvent, _>(
-        OnEntityBlockForm,
-        EventPriority::High,
-        true,
-    );
+    if snowman_trails {
+        context.register_event_handler::<EntityBlockFormEvent, _>(
+            OnEntityBlockForm,
+            EventPriority::High,
+            true,
+        );
+    }
     context.register_event_handler::<BlockGrowEvent, _>(OnBlockGrow, EventPriority::High, true);
     context.register_event_handler::<BlockSpreadEvent, _>(OnBlockSpread, EventPriority::High, true);
     context.register_event_handler::<LeavesDecayEvent, _>(OnLeavesDecay, EventPriority::High, true);

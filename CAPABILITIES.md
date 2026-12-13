@@ -22,7 +22,7 @@ inheritance and `__global__` behaviour.
 | Building | `passthrough`, `build`, `block-break`, `block-place`, `pistons` |
 | Combat | `pvp`, `firework-damage`, `invincible`, `fall-damage` |
 | Explosions | `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst` |
-| Entities | `vehicle-destroy`, `ride`, `sleep`, `snowman-trails` |
+| Entities | `vehicle-destroy`, `sleep` |
 | Movement and messages | `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `deny-message` |
 | Player state | `game-mode`, `heal-delay`, `heal-amount`, `heal-min-health`, `heal-max-health`, `feed-delay`, `feed-amount`, `feed-min-hunger`, `feed-max-hunger`, `natural-hunger-drain`, `time-lock` |
 | Chat and commands | `send-chat`, `blocked-cmds`, `allowed-cmds` |
@@ -146,8 +146,18 @@ their operator defaults through the host registry.
 
 ## Performance
 
-Listening for entity mounting and entity-formed blocks (`ride`, `snowman-trails`)
-makes the host tick entities in order rather than in parallel islands.
+Enable either optional flag in WorldGuard's global `config.yml` and restart:
+
+```yaml
+regions:
+    enable-ride: false
+    enable-snowman-trails: false
+```
+
+Both default to false. When an option is off, the corresponding listener is
+absent, `/rg flag` refuses edits to the flag, and tab completion omits it. Saved
+values take effect when the listener is enabled again. Enabling either listener
+makes Pumpkin tick entities serially instead of using parallel entity islands.
 
 ## Verification limits
 

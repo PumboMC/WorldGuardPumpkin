@@ -95,7 +95,7 @@ impl CommandSuggestionHandler for FlagSuggestions {
                     r.get_all()
                         .iter()
                         .map(|f| f.name().to_string())
-                        .filter(|name| crate::capabilities::unsupported_reason(name).is_none())
+                        .filter(|name| platform.optional_flags().unsupported_reason(name).is_none())
                         .collect()
                 })
                 .unwrap_or_default(),
@@ -908,6 +908,7 @@ async fn send_flag_helper(
             registry,
             mono_space: sender.as_player().is_none(),
             spawn_overlap,
+            optional_flags: crate::platform().optional_flags(),
             may_set,
             may_set_value,
         }
@@ -1171,20 +1172,23 @@ impl CommandHandler for Flag {
                 &region,
                 flag.name(),
                 value.as_deref(),
-            ).await {
+            )
+            .await
+            {
                 return fail(crate::region_ops::NO_PERMISSION);
             }
 
-            if let Some(reason) = crate::capabilities::unsupported_reason(flag.name()) {
+            let optional_flags = crate::platform().optional_flags();
+            if let Some(reason) = optional_flags.unsupported_reason(flag.name()) {
                 return fail(&format!(
-                    "Flag '{}' cannot be changed: it is not supported by the current Pumpkin API. {reason}",
+                    "Flag '{}' cannot be changed. {reason}",
                     flag.name()
                 ));
             }
 
             // Parse the group before the value, and mutate neither if either is invalid.
             if value.is_some()
-                && let Some(limitation) = crate::capabilities::limitation(flag.name())
+                && let Some(limitation) = optional_flags.limitation(flag.name())
             {
                 sender.send_message(legacy(&format!("§eWarning: {}: {limitation}", flag.name())));
             }
@@ -1227,7 +1231,8 @@ impl CommandHandler for Flag {
                             &platform.server(),
                             "locationoverride",
                             &region,
-                        ).await,
+                        )
+                        .await,
                         world_max_y: Some(platform.world_max_y(&config_world)),
                     };
                     let mut builder = FlagContext::create()
