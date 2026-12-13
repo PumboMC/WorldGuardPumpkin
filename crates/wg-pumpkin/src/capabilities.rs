@@ -123,7 +123,7 @@ fn coverage(flag: &str) -> Option<Coverage> {
             "Checked when a player uses flint and steel or a fire charge on a block. Dispensers and other ignition sources are not covered.",
         ),
         "item-pickup" => Partial(
-            "Checked where the collecting player or mob stands, because the host does not say which item entity is collected. Experience orbs, arrows and tridents are picked up before the host asks.",
+            "Ordinary items are checked at the collector's position. Arrows and tridents are checked at the projectile's position before pickup. Experience orbs have no cancellable pickup event.",
         ),
         "exp-drops" => Partial(
             "Experience from broken blocks is removed. Mob deaths, fishing and experience bottles are not covered: the host does not let a plugin change their experience.",

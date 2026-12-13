@@ -49,7 +49,7 @@ checked one step along the move.
 | `creeper-explosion` | Checks damaged blocks and damage events for living victims, using the creeper's current player target when available. Non-living victims can bypass the host damage event. |
 | `vehicle-place` | A player using a boat or minecart item on a block. A boat used while aiming only at water or air is not covered. |
 | `lighter` | A player using flint and steel or a fire charge on a block. Dispensers and other ignition sources are not covered. |
-| `item-pickup` | Checked where the collecting player or mob stands. Experience orbs, arrows and tridents are collected before the host asks. |
+| `item-pickup` | Ordinary items use the collector?s position. Arrows and tridents use the projectile?s position before pickup. Experience orbs have no cancellable pickup event. |
 | `item-drop` | Held-item drop and drop-stack events. |
 | `exp-drops` | Experience from broken blocks. The host does not let a plugin change experience from mob deaths, fishing or experience bottles. |
 | `damage-animals` | Direct and projectile attacks by players against a fixed list of non-hostile entity types. |

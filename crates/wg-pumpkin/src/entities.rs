@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
     BlockExpEvent, EntityMountEvent, EntityPickupItemEvent, EventHandler, EventPriority, EventRef,
-    PlayerInteractEntityEvent, VehicleDamageEvent, VehicleDestroyEvent,
+    PlayerInteractEntityEvent, PlayerPickupArrowEvent, VehicleDamageEvent, VehicleDestroyEvent,
 };
 use pumpkin_plugin_api::events_wit::EntityInteractionAction;
 use pumpkin_plugin_api::{Context, EntityType, Server};
@@ -189,6 +189,41 @@ impl EventHandler<EntityPickupItemEvent> for OnEntityPickupItem {
     }
 }
 
+/// The host fires this for arrows and tridents before inventory insertion.
+struct OnProjectilePickup;
+
+impl EventHandler<PlayerPickupArrowEvent> for OnProjectilePickup {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerPickupArrowEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let world = data.player.get_world();
+        let Some(projectile) = world.get_entity_by_id(data.arrow_id) else {
+            return;
+        };
+        let (x, y, z) = projectile.get_position();
+        let location = Location::new(crate::player::world_resource_name(&world), x, y, z);
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
+        if !guard
+            .check_flags(
+                &location,
+                &player,
+                std::slice::from_ref(&*builtin::ITEM_PICKUP),
+                "pick up items",
+            )
+            .await
+        {
+            data.player = player.into_handle();
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
+    }
+}
+
 /// Port of `EventAbstractionListener#onBlockExp`: experience from a broken block is an
 /// orb spawned by the block, so `exp-drops` removes it.
 struct OnBlockExp;
@@ -336,6 +371,11 @@ pub fn register(context: &Context, ride: bool) {
         true,
     );
     context.register_event_handler::<BlockExpEvent, _>(OnBlockExp, EventPriority::High, true);
+    context.register_event_handler::<PlayerPickupArrowEvent, _>(
+        OnProjectilePickup,
+        EventPriority::High,
+        true,
+    );
     context.register_event_handler::<VehicleDamageEvent, _>(
         OnVehicleDamage,
         EventPriority::High,
