@@ -19,7 +19,9 @@ use pumpkin_plugin_api::command_wit::Number;
 use pumpkin_plugin_api::commands::{CommandHandler, CommandSuggestionHandler};
 use wg_core::domains::DefaultDomain;
 use wg_core::platform::WorldGuardPlatform;
+use wg_core::protection::flags::inbuilt_flag_names;
 use wg_core::protection::flags::registry::FlagRegistry;
+use wg_core::protection::flags::types::UnknownFlag;
 use wg_core::protection::flags::value::{FlagContext, FlagValue};
 use wg_core::protection::managers::{QueryOption, RegionManager};
 use wg_core::protection::regions::ProtectedRegion;
@@ -522,7 +524,7 @@ fn region_printout(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>)
         region.region_type().name(),
         region.priority()
     ))
-    .append(flags_list(region, context, Color::Green))
+    .append(flags_list(region, context, true))
     .append(TextComponent::of(format!("\n{}", parent_tree(region))));
 
     // `appendDomain` (`:264-276`), whose two rows are each a label, the domain,
@@ -651,8 +653,8 @@ fn domain_list(domain: &DefaultDomain) -> String {
     }
 }
 
-/// `RegionPrintoutBuilder#appendFlagsList`, so the values and the `(none)` are plain
-/// text.
+/// `RegionPrintoutBuilder#appendFlagsList`. Each value has its own component so
+/// its legacy formatting cannot extend past the next separator.
 ///
 /// Two things about the row *set* are not obvious from Java's loop over
 /// `region.getFlags()`, because it actually loops over the flag **registry**:
@@ -669,42 +671,63 @@ fn domain_list(domain: &DefaultDomain) -> String {
 fn flags_list(
     region: &Arc<ProtectedRegion>,
     context: &PrintoutContext<'_>,
-    button_color: Color,
+    use_colors: bool,
 ) -> TextComponent {
     let flags = region.flags();
-    let rows: Vec<String> = flags
+    let mut rows = flags
         .iter()
         .filter(|(name, _)| !is_folded_group(name, context.registry))
-        .map(|(name, value)| {
-            // Rendered through the flag's own display, not `Debug`. A `teleport`
-            // used to print `Location(Location { extent: "world", x: 1.0, … })`,
-            // which is Rust's struct layout rather than anything a player can act
-            // on. Java prints `String.valueOf(val)` for every flag alike.
-            let shown = context
-                .registry
-                .and_then(|registry| registry.get(name))
-                .map_or_else(|| format!("{value}"), |flag| flag.display_value(value));
-            match flags.get(&format!("{name}-group")) {
-                // Java reads the group from the region's own entry for the
-                // companion flag, so a group without a value contributes nothing
-                // and the row is just `name: value`.
-                Some(FlagValue::RegionGroup(group)) => {
-                    format!("{name} -g {}: {shown}", group.name())
-                }
-                _ => format!("{name}: {shown}"),
-            }
-        })
-        .collect();
-    let mut list = if rows.is_empty() {
-        TextComponent::of("(none)")
-    } else {
-        TextComponent::of(rows.join(", "))
-    };
+        .peekable();
+    let mut list = TextComponent::empty();
+    if rows.peek().is_none() {
+        let color = if use_colors { Color::Red } else { Color::White };
+        list = list.append(TextComponent::colored("(none)", color));
+    }
+    let builtins = use_colors.then(inbuilt_flag_names).unwrap_or_default();
+    for (index, (name, value)) in rows.enumerate() {
+        let flag = context.registry.and_then(|registry| registry.get(name));
+        let shown = flag
+            .as_ref()
+            .map_or_else(|| value.to_string(), |flag| flag.display_value(value));
+        let label = match flags.get(&format!("{name}-group")) {
+            Some(FlagValue::RegionGroup(group)) => format!("{name} -g {}: ", group.name()),
+            _ => format!("{name}: "),
+        };
+        let label_color = if !use_colors {
+            Color::White
+        } else if matches!(name.as_str(), "build" | "block-break" | "block-place")
+            || (name == "passthrough" && region.id() != crate::regions::GLOBAL_ID)
+        {
+            Color::DarkRed
+        } else if builtins.contains(name) {
+            Color::Gold
+        } else if flag.is_none_or(|flag| flag.as_any().is::<UnknownFlag>()) {
+            Color::Gray
+        } else {
+            Color::LightPurple
+        };
+        let value_color = if use_colors {
+            Color::Yellow
+        } else {
+            Color::White
+        };
+        if index > 0 {
+            list = list.append(TextComponent::of(", "));
+        }
+        list = list
+            .append(TextComponent::colored(label, label_color))
+            .append(TextComponent::colored(shown, value_color));
+    }
     // `appendFlagsList` (`:180-185`), after the `(none)` and after the list, so a
     // region with no flags still offers the button.
     if context.perms.is_some_and(|perms| perms.may_set_flag) {
+        let color = if use_colors {
+            Color::Green
+        } else {
+            Color::Gray
+        };
         list = list.append(
-            TextComponent::colored(" [Flags]", button_color)
+            TextComponent::colored(" [Flags]", color)
                 .hover_text("Click to set a flag")
                 .click_run_command(context.command("flags", region.id())),
         );
@@ -726,8 +749,14 @@ fn current_flags_line(
     context: &PrintoutContext<'_>,
 ) -> TextComponent {
     TextComponent::of("(Current flags: ")
-        .append(flags_list(region, context, Color::Gray))
+        .append(flags_list(region, context, false))
         .append(TextComponent::of(")"))
+}
+
+fn flag_set_message(flag: &str, region: &str, value: String) -> TextComponent {
+    TextComponent::of(format!("Region flag {flag} set on '{region}' to '"))
+        .append(TextComponent::of(value))
+        .append(TextComponent::of("'."))
 }
 
 /// The flag a `<flag>-group` entry belongs to, mirroring the loader's
@@ -1322,11 +1351,10 @@ impl CommandHandler for Flag {
                     region.set_flag(&flag, Some(current.clone()));
                     save_regions(&manager)?;
                     if helper_page.is_none() {
-                        sender.send_message(legacy(&format!(
-                            "Region flag {} set on '{}' to '{}'.",
+                        sender.send_message(crate::text::to_pumpkin(&flag_set_message(
                             flag.name(),
                             region.id(),
-                            flag.display_value(current)
+                            flag.display_value(current),
                         )));
                     }
                 }
@@ -2429,6 +2457,50 @@ mod tests {
                 .iter()
                 .all(|part| part.click_event().is_none())
         );
+    }
+
+    #[test]
+    fn legacy_flag_colours_are_confined_to_the_value_component() {
+        let registry = registry();
+        let region = region("spawn", 0, None);
+        let greeting = "§6Copper Garden\n§eWelcome to the protected plaza";
+        region.set_flags_by_name(BTreeMap::from([
+            (
+                "greeting-title".to_string(),
+                FlagValue::String(greeting.to_string()),
+            ),
+            ("pvp".to_string(), FlagValue::State(State::Allow)),
+        ]));
+
+        let context = player(&registry);
+        for (use_colors, label_color, value_color, button_color) in [
+            (true, Color::Gold, Color::Yellow, Color::Green),
+            (false, Color::White, Color::White, Color::Gray),
+        ] {
+            let list = flags_list(&region, &context, use_colors);
+            let spans: Vec<_> = list
+                .children()
+                .iter()
+                .map(|part| (part.text(), part.colour()))
+                .collect();
+            assert_eq!(
+                spans,
+                [
+                    ("greeting-title: ", Some(label_color)),
+                    (greeting, Some(value_color)),
+                    (", ", None),
+                    ("pvp: ", Some(label_color)),
+                    ("ALLOW", Some(value_color)),
+                    (" [Flags]", Some(button_color)),
+                ]
+            );
+            assert!(list.children().last().unwrap().click_event().is_some());
+        }
+
+        let message = flag_set_message("greeting-title", region.id(), greeting.to_string());
+        assert_eq!(message.children()[0].text(), greeting);
+        assert_eq!(message.children()[1].text(), "'.");
+        assert_eq!(message.children()[1].colour(), None);
     }
 
     /// `/rg flag`'s closing block, which is one line and has no box.
