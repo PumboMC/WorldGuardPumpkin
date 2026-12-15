@@ -428,14 +428,23 @@ struct PrintoutPerms {
 
 /// Everything the printout needs besides the region itself.
 ///
-/// The two fields are the parts of `RegionPrintoutBuilder` that are neither the region
-/// nor a permission: the flag registry it reads values out of, and whether
-/// `Flags.TELE_LOC` resolves to a location, which is the first half of Java's
-/// `[Teleport]` condition.
 struct PrintoutContext<'a> {
+    world: &'a str,
     registry: Option<&'a dyn FlagRegistry>,
     teleport_location: bool,
     perms: Option<PrintoutPerms>,
+}
+
+impl PrintoutContext<'_> {
+    fn command(&self, subcommand: &str, id: &str) -> String {
+        let world = self.world;
+        // Pumpkin's quotable command arguments need quotes around punctuation such as `/`.
+        if id.starts_with('-') || id.contains([',', '\'', '/']) {
+            format!("/rg {subcommand} -w \"{world}\" \"{id}\"")
+        } else {
+            format!("/rg {subcommand} -w \"{world}\" {id}")
+        }
+    }
 }
 
 /// Java's `RegionPrintoutBuilder#perms` for this sender.
@@ -502,55 +511,49 @@ fn has_teleport_location(
 /// The rows are Java's, in Java's order, and the box that opens the message is
 /// Java's too — but Java does *not* pad the rows into columns, and neither does
 /// this: `MessageBox` centres its title and then appends the contents verbatim.
-fn region_printout(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> String {
+fn region_printout(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> TextComponent {
     // `RegionPrintoutBuilder#call` builds a `MessageBox` around the printout, and
     // `MessageBox`'s constructor appends the centred title and a newline before
     // the contents (`MessageBox.java:55`, `RegionPrintoutBuilder.java:366-368`).
-    let mut out = message_box_title(REGION_INFO_TITLE);
-    out.push('\n');
-
-    // `appendBasics` (`:89-102`). The type and the priority share the region's
-    // parenthesis rather than getting a row each; Java spells the type with
-    // `RegionType#getName`, which is what `RegionType::name` returns.
-    out.push_str(&format!(
-        "Region: {} (type={}, priority={})\n",
+    let title = message_box_title(REGION_INFO_TITLE);
+    let mut out = TextComponent::of(format!(
+        "{title}\nRegion: {} (type={}, priority={})\nFlags: ",
         region.id(),
         region.region_type().name(),
         region.priority()
-    ));
-
-    // `appendFlags` (`:107-113`), which is `appendFlagsList(true)` behind a
-    // `Flags: ` label and a newline.
-    out.push_str("Flags: ");
-    out.push_str(&flags_list(region, context));
-    out.push('\n');
-
-    // `appendParents` (`:191-259`). It appends nothing at all for a region with
-    // no parent, and every line it does append already ends in a newline.
-    out.push_str(&parent_tree(region));
+    ))
+    .append(flags_list(region, context, Color::Green))
+    .append(TextComponent::of(format!("\n{}", parent_tree(region))));
 
     // `appendDomain` (`:264-276`), whose two rows are each a label, the domain,
     // and a newline.
     let perms = context.perms.unwrap_or_default();
-    out.push_str(&domain_row(
+    let id = region.id();
+    out = out.append(domain_row(
         "Owners",
         &region.owners(),
-        perms.may_add_owners,
-        perms.may_remove_owners,
+        perms.may_add_owners.then_some("addowner"),
+        perms.may_remove_owners.then_some("removeowner"),
+        context,
+        id,
     ));
-    out.push_str(&domain_row(
+    out = out.append(domain_row(
         "Members",
         &region.members(),
-        perms.may_add_members,
-        perms.may_remove_members,
+        perms.may_add_members.then_some("addmember"),
+        perms.may_remove_members.then_some("removemember"),
+        context,
+        id,
     ));
 
     // `appendBounds` (`:309-339`). `BlockVector3#toString` is `(x, y, z)`, and
     // Rust's `Display` for it is the same without the brackets.
     let (min, max) = (region.minimum_point(), region.maximum_point());
-    out.push_str(&format!("Bounds: ({min}) -> ({max})"));
-    out.push_str(teleport_suffix(region, context));
-    out.push('\n');
+    out = out.append(TextComponent::of(format!("Bounds: ({min}) -> ({max})")));
+    if let Some(teleport) = teleport_suffix(region, context) {
+        out = out.append(teleport);
+    }
+    out = out.append(TextComponent::of("\n"));
 
     // Java's last line, a subtle "(Any names suffixed by * ...)" note, is appended only
     // when `cache != null && perms == null` (`RegionPrintoutBuilder.java:359-361`), i.e.
@@ -558,7 +561,7 @@ fn region_printout(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>)
     // tree always has the profile side of it: it renders names and has no `-u` to
     // suppress the cache with. So the condition reduces to Java's `perms == null`.
     if context.perms.is_none() {
-        out.push_str(LAST_SEEN_NAMES_NOTE);
+        out = out.append(TextComponent::of(LAST_SEEN_NAMES_NOTE));
     }
     out
 }
@@ -573,16 +576,36 @@ const LAST_SEEN_NAMES_NOTE: &str =
 /// adding to an empty domain is exactly the case it is for. `[Rem]` and `[Clr]` are
 /// offered only when the domain has something in it: clearing an empty domain has
 /// nothing to clear and removing a name that is not there is not what the button says.
-fn domain_row(label: &str, domain: &DefaultDomain, add: bool, remove: bool) -> String {
-    let mut row = format!("{label}: {}", domain_list(domain));
-    if add {
-        row.push_str(" [Add]");
+fn domain_row(
+    label: &str,
+    domain: &DefaultDomain,
+    add: Option<&str>,
+    remove: Option<&str>,
+    context: &PrintoutContext<'_>,
+    id: &str,
+) -> TextComponent {
+    let mut row = TextComponent::of(format!("{label}: {}", domain_list(domain)));
+    if let Some(add) = add {
+        row = row.append(
+            TextComponent::colored(" [Add]", Color::Green)
+                .hover_text("Click to add a player or group")
+                .click_suggest_command(format!("{} ", context.command(add, id))),
+        );
     }
-    if remove && !domain.is_empty() {
-        row.push_str(" [Rem] [Clr]");
+    if let Some(remove) = remove.filter(|_| !domain.is_empty()) {
+        row = row
+            .append(
+                TextComponent::colored(" [Rem]", Color::Red)
+                    .hover_text("Click to remove a player or group")
+                    .click_suggest_command(format!("{} ", context.command(remove, id))),
+            )
+            .append(
+                TextComponent::colored(" [Clr]", Color::Red)
+                    .hover_text("Click to clear")
+                    .click_suggest_command(context.command(&format!("{remove} -a"), id)),
+            );
     }
-    row.push('\n');
-    row
+    row.append(TextComponent::of("\n"))
 }
 
 /// The `Bounds` row's suffix, port of `appendBounds` (`:321-336`).
@@ -591,17 +614,27 @@ fn domain_row(label: &str, domain: &DefaultDomain, add: bool, remove: bool) -> S
 /// `[Center Teleport]` otherwise, when the sender may teleport to the centre and the
 /// region is a physical area. They are an `if`/`else if`, so a region with a `teleport`
 /// location the sender may use never also offers the centre.
-fn teleport_suffix(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> &'static str {
-    let Some(perms) = context.perms else {
-        return "";
-    };
-    if context.teleport_location && perms.may_teleport_to {
-        " [Teleport]"
+fn teleport_suffix(
+    region: &Arc<ProtectedRegion>,
+    context: &PrintoutContext<'_>,
+) -> Option<TextComponent> {
+    let perms = context.perms?;
+    let (label, hover, subcommand) = if context.teleport_location && perms.may_teleport_to {
+        (" [Teleport]", "Click to teleport", "tp")
     } else if perms.may_teleport_to_center && region.is_physical_area() {
-        " [Center Teleport]"
+        (
+            " [Center Teleport]",
+            "Click to teleport to the center of the region",
+            "tp -c",
+        )
     } else {
-        ""
-    }
+        return None;
+    };
+    Some(
+        TextComponent::colored(label, Color::Gray)
+            .hover_text(hover)
+            .click_run_command(context.command(subcommand, region.id())),
+    )
 }
 
 /// The title `RegionPrintoutBuilder` gives its box.
@@ -621,11 +654,6 @@ fn domain_list(domain: &DefaultDomain) -> String {
 /// `RegionPrintoutBuilder#appendFlagsList`, so the values and the `(none)` are plain
 /// text.
 ///
-/// Java takes a `useColors` flag and this always behaves as if it were false, which is
-/// what the *only* caller that passes false asks for (`/rg flag`'s closing block) and
-/// what survives a chat line that carries no styling: the colours differ, the words do
-/// not.
-///
 /// Two things about the row *set* are not obvious from Java's loop over
 /// `region.getFlags()`, because it actually loops over the flag **registry**:
 ///
@@ -638,7 +666,11 @@ fn domain_list(domain: &DefaultDomain) -> String {
 /// The order is Java's only by accident — it walks a `ConcurrentMap`'s values —
 /// so this keeps the region's own `BTreeMap` order, which is the alphabetical
 /// one and is at least stable between runs.
-fn flags_list(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> String {
+fn flags_list(
+    region: &Arc<ProtectedRegion>,
+    context: &PrintoutContext<'_>,
+    button_color: Color,
+) -> TextComponent {
     let flags = region.flags();
     let rows: Vec<String> = flags
         .iter()
@@ -664,14 +696,18 @@ fn flags_list(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> S
         })
         .collect();
     let mut list = if rows.is_empty() {
-        "(none)".to_string()
+        TextComponent::of("(none)")
     } else {
-        rows.join(", ")
+        TextComponent::of(rows.join(", "))
     };
     // `appendFlagsList` (`:180-185`), after the `(none)` and after the list, so a
     // region with no flags still offers the button.
     if context.perms.is_some_and(|perms| perms.may_set_flag) {
-        list.push_str(" [Flags]");
+        list = list.append(
+            TextComponent::colored(" [Flags]", button_color)
+                .hover_text("Click to set a flag")
+                .click_run_command(context.command("flags", region.id())),
+        );
     }
     list
 }
@@ -685,8 +721,13 @@ fn flags_list(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> S
 ///
 /// The list is `appendFlagsList(false)`, which is the same one `/rg info` prints, so
 /// the `[Flags]` button is on it here too.
-fn current_flags_line(region: &Arc<ProtectedRegion>, context: &PrintoutContext<'_>) -> String {
-    format!("(Current flags: {})", flags_list(region, context))
+fn current_flags_line(
+    region: &Arc<ProtectedRegion>,
+    context: &PrintoutContext<'_>,
+) -> TextComponent {
+    TextComponent::of("(Current flags: ")
+        .append(flags_list(region, context, Color::Gray))
+        .append(TextComponent::of(")"))
 }
 
 /// The flag a `<flag>-group` entry belongs to, mirroring the loader's
@@ -736,13 +777,14 @@ impl CommandHandler for Info {
 
         let registry = wg_core::world_guard::installed_flag_registry();
         let context = PrintoutContext {
+            world: manager.name(),
             registry: registry
                 .as_deref()
                 .map(|registry| registry as &dyn FlagRegistry),
             teleport_location: has_teleport_location(&sender, &server, &region),
             perms: printout_perms(&sender, &server, &region).await,
         };
-        sender.send_message(legacy(&region_printout(&region, &context)));
+        sender.send_message(crate::text::to_pumpkin(&region_printout(&region, &context)));
         // `RegionCommands.java:433`: Java's `onSuccess` prints the spawn-overlap
         // warning after the box, once the asynchronous fetch has finished, so it
         // lands below the printout rather than inside it.
@@ -1336,13 +1378,16 @@ impl CommandHandler for Flag {
                 return Ok(0);
             }
             let context = PrintoutContext {
+                world: &world,
                 registry: registry
                     .as_deref()
                     .map(|registry| registry as &dyn FlagRegistry),
                 teleport_location: false,
                 perms: printout_perms(&sender, &crate::platform().server(), &region).await,
             };
-            sender.send_message(legacy(&current_flags_line(&region, &context)));
+            sender.send_message(crate::text::to_pumpkin(&current_flags_line(
+                &region, &context,
+            )));
             // `checkSpawnOverlap(sender, world, existing)`, the same helper `/rg info` and
             // `/rg define` end with.
             crate::regions::check_spawn_overlap_in(&sender, &world, &region);
@@ -2058,6 +2103,7 @@ mod tests {
     /// This is what every test below that does not say otherwise renders.
     fn console(registry: &SimpleFlagRegistry) -> PrintoutContext<'_> {
         PrintoutContext {
+            world: "world",
             registry: Some(registry),
             teleport_location: false,
             perms: None,
@@ -2067,6 +2113,7 @@ mod tests {
     /// A player's view of the printout, with every affordance the sender holds.
     fn player(registry: &SimpleFlagRegistry) -> PrintoutContext<'_> {
         PrintoutContext {
+            world: "world",
             registry: Some(registry),
             teleport_location: true,
             perms: Some(PrintoutPerms {
@@ -2104,7 +2151,7 @@ mod tests {
     #[test]
     fn the_region_printout_is_a_box_around_javas_rows() {
         assert_eq!(
-            region_printout(&region("spawn", 0, None), &console(&registry())),
+            region_printout(&region("spawn", 0, None), &console(&registry())).plain(),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: spawn (type=cuboid, priority=0)\n",
@@ -2132,7 +2179,7 @@ mod tests {
         });
 
         assert_eq!(
-            region_printout(&child, &console(&registry())),
+            region_printout(&child, &console(&registry())).plain(),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: child (type=cuboid, priority=1)\n",
@@ -2172,7 +2219,7 @@ mod tests {
         ]));
 
         assert_eq!(
-            region_printout(&spawn, &console(&registry)),
+            region_printout(&spawn, &console(&registry)).plain(),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: spawn (type=cuboid, priority=0)\n",
@@ -2194,7 +2241,7 @@ mod tests {
     fn a_global_region_uses_the_same_box() {
         let global = ProtectedRegion::global(crate::regions::GLOBAL_ID).expect("a global region");
         assert_eq!(
-            region_printout(&global, &console(&registry())),
+            region_printout(&global, &console(&registry())).plain(),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: __global__ (type=global, priority=0)\n",
@@ -2225,7 +2272,7 @@ mod tests {
         });
 
         assert_eq!(
-            region_printout(&spawn, &player(&registry())),
+            region_printout(&spawn, &player(&registry())).plain(),
             concat!(
                 "----------------- Region Info -----------------\n",
                 "Region: spawn (type=cuboid, priority=0)\n",
@@ -2249,13 +2296,26 @@ mod tests {
             owners.add_player_name("notch");
         });
 
+        let registry = registry();
+        let context = player(&registry);
+        let owners = |domain: &DefaultDomain| {
+            domain_row(
+                "Owners",
+                domain,
+                Some("addowner"),
+                Some("removeowner"),
+                &context,
+                spawn.id(),
+            )
+            .plain()
+        };
         assert_eq!(
-            domain_row("Owners", &DefaultDomain::new(), true, true),
+            owners(&DefaultDomain::new()),
             "Owners: (none) [Add]\n",
             "`[Rem]` and `[Clr]` are gated on `domain.size() > 0` (`RegionPrintoutBuilder.java:297`)"
         );
         assert_eq!(
-            domain_row("Owners", &spawn.owners(), true, true),
+            owners(&spawn.owners()),
             "Owners: name:notch [Add] [Rem] [Clr]\n"
         );
     }
@@ -2272,6 +2332,7 @@ mod tests {
         let spawn = region("spawn", 0, None);
         let registry = registry();
         let centre_only = PrintoutContext {
+            world: "world",
             registry: Some(&registry),
             teleport_location: false,
             perms: Some(PrintoutPerms {
@@ -2280,25 +2341,93 @@ mod tests {
                 ..PrintoutPerms::default()
             }),
         };
-        assert_eq!(teleport_suffix(&spawn, &centre_only), " [Center Teleport]");
+        assert_eq!(
+            teleport_suffix(&spawn, &centre_only).unwrap().text(),
+            " [Center Teleport]"
+        );
 
         let teleport = PrintoutContext {
             teleport_location: true,
             ..centre_only
         };
         assert_eq!(
-            teleport_suffix(&spawn, &teleport),
+            teleport_suffix(&spawn, &teleport).unwrap().text(),
             " [Teleport]",
             "a region with a usable `teleport` location never also offers the centre"
         );
-        assert_eq!(teleport_suffix(&spawn, &console(&registry)), "");
-        assert_eq!(
+        assert!(teleport_suffix(&spawn, &console(&registry)).is_none());
+        assert!(
             teleport_suffix(
                 &ProtectedRegion::global(crate::regions::GLOBAL_ID).expect("a global region"),
                 &centre_only
-            ),
-            "",
+            )
+            .is_none(),
             "a global region is not a physical area (`RegionPrintoutBuilder.java:334`)"
+        );
+    }
+
+    #[test]
+    fn region_info_buttons_carry_world_qualified_click_actions() {
+        use wg_core::text::ClickEvent;
+
+        let registry = registry();
+        let context = PrintoutContext {
+            world: "world_nether",
+            teleport_location: false,
+            ..player(&registry)
+        };
+        let region = region("-market", 0, None);
+        region.update_owners(|owners| owners.add_player_name("alex"));
+        let info = region_printout(&region, &context);
+        let mut clicks = Vec::new();
+        for part in info.walk() {
+            if let Some(click) = part.click_event() {
+                assert!(part.hover_event().is_some());
+                clicks.push((part.text().trim(), click.clone()));
+            }
+        }
+        assert_eq!(
+            clicks,
+            [
+                (
+                    "[Flags]",
+                    ClickEvent::RunCommand("/rg flags -w \"world_nether\" \"-market\"".into())
+                ),
+                (
+                    "[Add]",
+                    ClickEvent::SuggestCommand(
+                        "/rg addowner -w \"world_nether\" \"-market\" ".into()
+                    )
+                ),
+                (
+                    "[Rem]",
+                    ClickEvent::SuggestCommand(
+                        "/rg removeowner -w \"world_nether\" \"-market\" ".into()
+                    )
+                ),
+                (
+                    "[Clr]",
+                    ClickEvent::SuggestCommand(
+                        "/rg removeowner -a -w \"world_nether\" \"-market\"".into()
+                    )
+                ),
+                (
+                    "[Add]",
+                    ClickEvent::SuggestCommand(
+                        "/rg addmember -w \"world_nether\" \"-market\" ".into()
+                    )
+                ),
+                (
+                    "[Center Teleport]",
+                    ClickEvent::RunCommand("/rg tp -c -w \"world_nether\" \"-market\"".into())
+                ),
+            ]
+        );
+        assert!(
+            region_printout(&region, &console(&registry))
+                .walk()
+                .iter()
+                .all(|part| part.click_event().is_none())
         );
     }
 
@@ -2319,15 +2448,15 @@ mod tests {
         )]));
 
         assert_eq!(
-            current_flags_line(&spawn, &console(&registry)),
+            current_flags_line(&spawn, &console(&registry)).plain(),
             "(Current flags: pvp: ALLOW)"
         );
         assert_eq!(
-            current_flags_line(&spawn, &player(&registry)),
+            current_flags_line(&spawn, &player(&registry)).plain(),
             "(Current flags: pvp: ALLOW [Flags])"
         );
         assert_eq!(
-            current_flags_line(&region("empty", 0, None), &console(&registry)),
+            current_flags_line(&region("empty", 0, None), &console(&registry)).plain(),
             "(Current flags: (none))"
         );
     }

@@ -23,12 +23,7 @@ impl FlagArgs {
         while index < words.len() {
             let (word, start) = &words[index];
             index += 1;
-            let is_switch = word.starts_with('-')
-                && word.len() > 1
-                && word[1..]
-                    .chars()
-                    .all(|c| c.is_ascii_alphabetic() || c == '?');
-            if !is_switch {
+            if !is_switch(word, &input[*start..]) {
                 positional.push((word.clone(), *start));
                 continue;
             }
@@ -118,16 +113,11 @@ pub fn completion(input: &str, listing: bool) -> (usize, Completion) {
     };
     let mut positional = Vec::new();
     let mut pending = None;
-    for (word, _) in tokens.iter().filter(|(_, offset)| *offset < start) {
+    for (word, offset) in tokens.iter().filter(|(_, offset)| *offset < start) {
         if pending.take().is_some() {
             continue;
         }
-        if word.starts_with('-')
-            && word.len() > 1
-            && word[1..]
-                .chars()
-                .all(|c| c.is_ascii_alphabetic() || c == '?')
-        {
+        if is_switch(word, &input[*offset..]) {
             pending = word[1..].chars().find(|c| {
                 if listing {
                     matches!(c, 'w' | 'p')
@@ -149,6 +139,16 @@ pub fn completion(input: &str, listing: bool) -> (usize, Completion) {
         None => Completion::Value(positional[1].to_string()),
     };
     (start, target)
+}
+
+fn is_switch(word: &str, original: &str) -> bool {
+    // A quoted region ID such as "-market" is not a switch.
+    !original.starts_with(['\'', '"'])
+        && word.starts_with('-')
+        && word.len() > 1
+        && word[1..]
+            .chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '?')
 }
 
 fn words(input: &str) -> Vec<(String, usize)> {
@@ -189,6 +189,13 @@ fn words(input: &str) -> Vec<(String, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_region_id_starting_with_a_dash_is_not_a_switch() {
+        let args = FlagArgs::parse("-w \"world\" \"-market\"", true).unwrap();
+        assert_eq!(args.world.as_deref(), Some("world"));
+        assert_eq!(args.id.as_deref(), Some("-market"));
+    }
 
     #[test]
     fn java_helper_commands_keep_world_page_and_the_full_text_value() {

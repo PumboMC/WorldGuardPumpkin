@@ -315,6 +315,26 @@ async fn register_regions(context: &Context) {
         CommandNode::argument("owners", &ArgumentType::String(StringType::Greedy)).execute(handler)
     }
 
+    // The info links include `-w` so they still target the region's world after the player moves.
+    fn teleport_mode(node: CommandNode, handler: crate::region_players::Teleport) -> CommandNode {
+        node.then(region_id(handler))
+            .then(
+                CommandNode::literal("-w").then(
+                    CommandNode::argument("world", &ArgumentType::String(StringType::Quotable))
+                        .then(region_id(handler))
+                        .execute(handler),
+                ),
+            )
+            .execute(handler)
+    }
+
+    fn teleport(node: CommandNode) -> CommandNode {
+        use crate::region_players::Teleport;
+        teleport_mode(node, Teleport::DEFAULT)
+            .then(teleport_mode(CommandNode::literal("-s"), Teleport::SPAWN))
+            .then(teleport_mode(CommandNode::literal("-c"), Teleport::CENTER))
+    }
+
     // A block position, for the commands that take `<pt1> <pt2>`.
     // `region`, `regions` and `rg`, which is the alias set WorldGuard 7 registers on
     // its region root (ProtectionCommands.java:38).
@@ -553,57 +573,8 @@ async fn register_regions(context: &Context) {
             .then(region_id(crate::region_players::Select))
             .execute(crate::region_players::Select),
     )
-    // `/rg teleport <id>`, aliases `tp`. Java writes `-s` and `-c` as flags; a flag cannot be
-    // optional in this tree, so they become literals standing before the id and each gets
-    // its own handler. The bare form is the plain `teleport` and needs the id.
-    .then(
-        CommandNode::literal("teleport")
-            .then(
-                region_id(crate::region_players::Teleport::DEFAULT)
-                    .execute(crate::region_players::Teleport::DEFAULT),
-            )
-            .then(
-                CommandNode::literal("-s")
-                    .then(
-                        region_id(crate::region_players::Teleport::SPAWN)
-                            .execute(crate::region_players::Teleport::SPAWN),
-                    )
-                    .execute(crate::region_players::Teleport::SPAWN),
-            )
-            .then(
-                CommandNode::literal("-c")
-                    .then(
-                        region_id(crate::region_players::Teleport::CENTER)
-                            .execute(crate::region_players::Teleport::CENTER),
-                    )
-                    .execute(crate::region_players::Teleport::CENTER),
-            )
-            .execute(crate::region_players::Teleport::DEFAULT),
-    )
-    .then(
-        CommandNode::literal("tp")
-            .then(
-                region_id(crate::region_players::Teleport::DEFAULT)
-                    .execute(crate::region_players::Teleport::DEFAULT),
-            )
-            .then(
-                CommandNode::literal("-s")
-                    .then(
-                        region_id(crate::region_players::Teleport::SPAWN)
-                            .execute(crate::region_players::Teleport::SPAWN),
-                    )
-                    .execute(crate::region_players::Teleport::SPAWN),
-            )
-            .then(
-                CommandNode::literal("-c")
-                    .then(
-                        region_id(crate::region_players::Teleport::CENTER)
-                            .execute(crate::region_players::Teleport::CENTER),
-                    )
-                    .execute(crate::region_players::Teleport::CENTER),
-            )
-            .execute(crate::region_players::Teleport::DEFAULT),
-    )
+    .then(teleport(CommandNode::literal("teleport")))
+    .then(teleport(CommandNode::literal("tp")))
     // `/rg toggle-bypass [on|off]`, alias `bypass`. The argument is optional in Java, so the
     // bare literal runs too and falls back to toggling.
     //
