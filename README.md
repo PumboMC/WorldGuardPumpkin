@@ -57,4 +57,4 @@ The Rust 1.100.0 toolchain and WASIp3 target are pinned in `rust-toolchain.toml`
 
 ## Compatibility
 
-The plugin reports version **2.0.0** and targets Java WorldGuard **7.0.20** behavior. Pumpkin API compatibility details are in [CAPABILITIES.md](CAPABILITIES.md).
+The plugin reports version **2.1.0** and targets Java WorldGuard **7.0.20** behavior. Pumpkin API compatibility details are in [CAPABILITIES.md](CAPABILITIES.md).

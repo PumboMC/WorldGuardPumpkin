@@ -61,6 +61,21 @@ impl MoveType {
     }
 }
 
+/// What a proposed move would run into.
+///
+/// The distinction between a plain refusal and a bypassable one is what lets bypass be
+/// asked once: only entry and exit can be exempted, and their refusals are the ones the
+/// boundary check produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveDenial {
+    /// The move would be accepted.
+    Allowed,
+    /// A handler refused it, and bypass would not exempt it.
+    Denied,
+    /// A boundary handler refused it, and bypass would exempt it.
+    Bypassable,
+}
+
 /// A per-player session.
 ///
 /// Mutations happen from the command layer while ticks read from the tick
@@ -323,28 +338,62 @@ impl Session {
         None
     }
 
-    /// Whether the proposed move would be stopped by a bypassable boundary rule.
-    pub fn needs_boundary_bypass(
+    /// Whether the proposed move would be stopped, and whether bypass could exempt it.
+    ///
+    /// One pass answers both questions: the handlers' own tests run first (a refusal
+    /// there is never bypassable), then the boundary check runs without its side
+    /// effects. A boundary refusal is what `entry` and `exit` produce, and it is the
+    /// only kind bypass exempts, so the caller decides bypass once from this result
+    /// rather than re-running the boundary check to find out.
+    pub fn check_move(
         &self,
         player: &Arc<dyn LocalPlayer>,
         to: &Location,
         to_set: &dyn ApplicableRegionSet,
         move_type: MoveType,
         forced: bool,
-    ) -> bool {
+    ) -> MoveDenial {
         let from = self.last_valid();
-        move_type.is_cancellable()
-            && (forced
-                || self.need_refresh.load(Ordering::Acquire)
-                || is_different_block(&from, to))
-            && self
-                .handlers
-                .write()
-                .expect("handlers")
-                .iter_mut()
-                .any(|(_, handler)| {
-                    !handler.validate_boundary(player, &from, to, to_set, move_type, false)
-                })
+        if !forced && !self.need_refresh.load(Ordering::Acquire) && !is_different_block(&from, to) {
+            return MoveDenial::Allowed;
+        }
+        let mut handlers = self.handlers.write().expect("handlers");
+        for (_, handler) in handlers.iter_mut() {
+            if !handler.test_move_to(player, &from, to, to_set, move_type)
+                && move_type.is_cancellable()
+            {
+                return MoveDenial::Denied;
+            }
+        }
+        if !move_type.is_cancellable() {
+            return MoveDenial::Allowed;
+        }
+        for (_, handler) in handlers.iter_mut() {
+            if !handler.validate_boundary(player, &from, to, to_set, move_type, false) {
+                return MoveDenial::Bypassable;
+            }
+        }
+        MoveDenial::Allowed
+    }
+
+    /// Re-run the boundary check to emit its refusal, after [`Self::check_move`]
+    /// answered [`MoveDenial::Bypassable`] and bypass was not available.
+    ///
+    /// The second pass exists only for its side effects (the deny message and the
+    /// message rate limit), so it runs only when a denial will actually be shown.
+    pub fn announce_boundary_denial(
+        &self,
+        player: &Arc<dyn LocalPlayer>,
+        to: &Location,
+        to_set: &dyn ApplicableRegionSet,
+        move_type: MoveType,
+    ) {
+        let from = self.last_valid();
+        for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
+            if !handler.validate_boundary(player, &from, to, to_set, move_type, true) {
+                return;
+            }
+        }
     }
 
     /// Check a proposed move without committing region-boundary effects.
@@ -359,25 +408,15 @@ impl Session {
         bypass: bool,
     ) -> Option<Location> {
         let from = self.last_valid();
-        if !forced && !self.need_refresh.load(Ordering::Acquire) && !is_different_block(&from, to) {
-            return None;
-        }
-        let mut handlers = self.handlers.write().expect("handlers");
-        for (_, handler) in handlers.iter_mut() {
-            if !handler.test_move_to(player, &from, to, to_set, move_type)
-                && move_type.is_cancellable()
-            {
-                return Some(from);
+        match self.check_move(player, to, to_set, move_type, forced) {
+            MoveDenial::Allowed => None,
+            MoveDenial::Denied => Some(from),
+            MoveDenial::Bypassable if bypass => None,
+            MoveDenial::Bypassable => {
+                self.announce_boundary_denial(player, to, to_set, move_type);
+                Some(from)
             }
         }
-        if !bypass && move_type.is_cancellable() {
-            for (_, handler) in handlers.iter_mut() {
-                if !handler.validate_boundary(player, &from, to, to_set, move_type, true) {
-                    return Some(from);
-                }
-            }
-        }
-        None
     }
 }
 
@@ -2023,6 +2062,31 @@ mod tests {
         let denied = session.test_move_to(&handle, &destination, &set, MoveType::Move, false);
         assert_eq!(denied, Some(session.last_valid()));
         assert!(!player.messages.read().expect("msgs").is_empty());
+    }
+
+    /// A boundary refusal is reported as bypassable on its own, and its message is sent
+    /// only by the explicit announcement pass.
+    #[test]
+    fn an_entry_denial_is_bypassable_and_announced_once() {
+        let region = cube("region");
+        region.set_flag(&builtin::ENTRY, Some(FlagValue::State(State::Deny)));
+        let inside = crate::protection::RegionResultSet::new(vec![region], None);
+        let outside = crate::protection::RegionResultSet::new(vec![], None);
+
+        let player = player("Alex");
+        let handle = handle(&player);
+        let session = Session::new();
+        session.initialize(&handle, &outside);
+
+        let destination = crate::util::locations::Location::new("world", 5.0, 5.0, 5.0);
+        assert_eq!(
+            session.check_move(&handle, &destination, &inside, MoveType::Move, false),
+            MoveDenial::Bypassable
+        );
+        assert!(player.messages.read().expect("msgs").is_empty());
+
+        session.announce_boundary_denial(&handle, &destination, &inside, MoveType::Move);
+        assert_eq!(player.messages.read().expect("msgs").len(), 1);
     }
 
     #[test]
