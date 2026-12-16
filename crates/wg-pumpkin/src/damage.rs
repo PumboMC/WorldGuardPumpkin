@@ -27,17 +27,9 @@
 use std::sync::Arc;
 
 use pumpkin_plugin_api::Server;
-use pumpkin_plugin_api::events::EventHandler;
-use pumpkin_plugin_api::events::EventPriority;
-use pumpkin_plugin_api::events::entity::{
-    entity_change_block::EntityChangeBlockEvent, entity_damage::EntityDamageEvent,
-    entity_damage_by_block::EntityDamageByBlockEvent,
-    entity_damage_by_entity::EntityDamageByEntityEvent,
-};
-use pumpkin_plugin_api::events::player::player_bed::PlayerBedEnterEvent;
-use pumpkin_plugin_api::events_wit::{
-    EntityChangeBlockEventData, EntityDamageByBlockEventData, EntityDamageByEntityEventData,
-    EntityDamageEventData, PlayerBedEnterEventData,
+use pumpkin_plugin_api::events::{
+    EntityChangeBlockEvent, EntityDamageByBlockEvent, EntityDamageByEntityEvent, EntityDamageEvent,
+    EventHandler, EventPriority, EventRef, FoodLevelChangeEvent, PlayerBedEnterEvent,
 };
 use wg_core::local_player::LocalPlayer;
 use wg_core::protection::ApplicableRegionSet;
@@ -49,33 +41,76 @@ use crate::player::PumpkinPlayer;
 /// Register additional listeners; the existing damage and bed handlers remain
 /// registered by the caller and must not be registered a second time.
 pub fn register(context: &pumpkin_plugin_api::Context) {
-    let _ = context.register_event_handler::<EntityChangeBlockEvent, _>(
+    context.register_event_handler::<EntityChangeBlockEvent, _>(
         OnEntityChangeBlock,
         EventPriority::High,
         true,
     );
+    context.register_event_handler::<FoodLevelChangeEvent, _>(
+        OnFoodLevelChange,
+        EventPriority::Normal,
+        true,
+    );
+}
+
+/// Port of `WorldGuardEntityListener#onFoodChange`: `natural-hunger-drain` stops a
+/// player's food level from falling.
+///
+/// Java skips changes caused by eating; the host does not say what caused the change,
+/// but eating only ever raises the level, which is never refused.
+struct OnFoodLevelChange;
+
+impl EventHandler<FoodLevelChangeEvent> for OnFoodLevelChange {
+    async fn handle(&self, server: Server, event: EventRef<'_, FoodLevelChangeEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let Some(player) = participant(&server, data.entity_id) else {
+            return;
+        };
+        if i32::from(data.food_level) >= player.food_level() {
+            return;
+        }
+        let location = player.location();
+        if crate::platform()
+            .configuration()
+            .get(&location.extent)
+            .use_regions
+            && !Guard::new(&crate::platform())
+                .regions(&location)
+                .test_state(
+                    Some(&wg_core::protection::association::subject(player.as_ref())),
+                    std::slice::from_ref(&*builtin::HUNGER_DRAIN),
+                )
+        {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
+    }
 }
 
 pub struct OnEntityChangeBlock;
 
 impl EventHandler<EntityChangeBlockEvent> for OnEntityChangeBlock {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EntityChangeBlockEventData,
-    ) -> EntityChangeBlockEventData {
-        if event.cancelled {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityChangeBlockEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
         }
         let mut found = None;
         for world in server.get_all_worlds() {
             if let Some(entity) = world
                 .get_entities()
                 .into_iter()
-                .find(|e| i64::from(e.get_id()) == i64::from(event.entity_id))
+                .find(|e| i64::from(e.get_id()) == i64::from(data.entity_id))
             {
                 if found.is_some() {
-                    return event;
+                    return;
                 }
                 found = Some((
                     crate::player::world_resource_name(&world),
@@ -88,14 +123,15 @@ impl EventHandler<EntityChangeBlockEvent> for OnEntityChangeBlock {
             let config = platform.configuration().get(&world);
             let at = crate::events::block_location(
                 &world,
-                event.block_pos.x,
-                event.block_pos.y,
-                event.block_pos.z,
+                data.block_pos.x,
+                data.block_pos.y,
+                data.block_pos.z,
             );
-            event.cancelled =
-                enderman_pickup_denied(&config, || Guard::new(&platform).regions(&at));
+            if enderman_pickup_denied(&config, || Guard::new(&platform).regions(&at)) {
+                data.cancelled = true;
+                let _ = event.set(data);
+            }
         }
-        event
     }
 }
 
@@ -111,9 +147,12 @@ fn enderman_pickup_denied(
 pub struct OnEntityDamage;
 
 impl EventHandler<EntityDamageEvent> for OnEntityDamage {
-    fn handle(&self, server: Server, mut event: EntityDamageEventData) -> EntityDamageEventData {
-        let Some(player) = participant(&server, event.entity_id) else {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        let Some(player) = participant(&server, data.entity_id) else {
+            return;
         };
         let player: Arc<dyn LocalPlayer> = player;
         let guard = Guard::new(&crate::platform());
@@ -121,21 +160,22 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
         let location = player.location();
         let set = guard.regions(&location);
         let config = crate::platform().configuration().get(&location.extent);
-        if global_damage_disabled(&event.damage_type, &config) {
-            event.cancelled = true;
-            if matches!(event.damage_type, pumpkin_plugin_api::DamageType::Lava) {
+        let mut cancel = false;
+        if global_damage_disabled(&data.damage_type, &config) {
+            cancel = true;
+            if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Lava) {
                 player.set_fire_ticks(0);
             }
-            if matches!(event.damage_type, pumpkin_plugin_api::DamageType::Drown)
+            if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Drown)
                 && let Some(handle) = server.get_all_players().into_iter().find(|candidate| {
-                    i64::from(candidate.as_entity().get_id()) == i64::from(event.entity_id)
+                    i64::from(candidate.as_entity().get_id()) == i64::from(data.entity_id)
                 })
             {
                 let entity = handle.as_entity();
                 entity.set_remaining_air(entity.get_max_air());
             }
         }
-        if matches!(event.damage_type, pumpkin_plugin_api::DamageType::Wither)
+        if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Wither)
             && (config.disable_mob_damage
                 || (config.use_regions
                     && !set.test_state(
@@ -143,23 +183,26 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
                         std::slice::from_ref(&*builtin::MOB_DAMAGE),
                     )))
         {
-            event.cancelled = true;
+            cancel = true;
         }
-        if is_fall_damage(&event.damage_type)
+        if is_fall_damage(&data.damage_type)
             && set.query_state(
                 Some(&wg_core::protection::association::subject(player.as_ref())),
                 std::slice::from_ref(&*builtin::FALL_DAMAGE),
             ) == Some(wg_core::protection::flags::value::State::Deny)
         {
-            event.cancelled = true;
+            cancel = true;
         }
         if !session.is_initialized() {
             session.initialize(&player, set.as_ref());
         }
         if session.is_invincible() {
-            event.cancelled = true;
+            cancel = true;
         }
-        event
+        if cancel && !data.cancelled {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
@@ -232,52 +275,86 @@ fn is_non_hostile_animal(kind: &pumpkin_plugin_api::EntityType) -> bool {
     )
 }
 
-// A deliberately limited set of known non-tameable living attackers. The WIT
-// entity resource exposes neither a living-entity predicate nor tame state.
-fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {
+/// Bukkit's `Enemy`: the hostile mobs `Entities#isHostile` matches.
+pub(crate) fn is_hostile(kind: &pumpkin_plugin_api::EntityType) -> bool {
     use pumpkin_plugin_api::EntityType as E;
     matches!(
         kind,
-        E::Zombie
-            | E::Husk
-            | E::Drowned
-            | E::ZombieVillager
-            | E::Skeleton
-            | E::Stray
-            | E::WitherSkeleton
-            | E::Creeper
-            | E::Spider
+        E::Blaze
+            | E::Bogged
+            | E::Breeze
             | E::CaveSpider
-            | E::Enderman
-            | E::Blaze
-            | E::Ghast
-            | E::Slime
-            | E::MagmaCube
-            | E::Witch
-            | E::Pillager
-            | E::Vindicator
-            | E::Evoker
-            | E::Ravager
-            | E::Guardian
+            | E::Creaking
+            | E::Creeper
+            | E::Drowned
             | E::ElderGuardian
-            | E::Shulker
-            | E::Silverfish
+            | E::EnderDragon
+            | E::Enderman
             | E::Endermite
+            | E::Evoker
+            | E::Ghast
+            | E::Giant
+            | E::Guardian
+            | E::Hoglin
+            | E::Husk
+            | E::Illusioner
+            | E::MagmaCube
             | E::Phantom
             | E::Piglin
             | E::PiglinBrute
-            | E::ZombifiedPiglin
-            | E::Hoglin
-            | E::Zoglin
-            | E::Warden
-            | E::Wither
-            | E::EnderDragon
-            | E::Breeze
-            | E::Bogged
+            | E::Pillager
+            | E::Ravager
+            | E::Shulker
+            | E::Silverfish
+            | E::Skeleton
+            | E::Slime
+            | E::Spider
+            | E::Stray
             | E::Vex
-            | E::IronGolem
-            | E::SnowGolem
+            | E::Vindicator
+            | E::Warden
+            | E::Witch
+            | E::Wither
+            | E::WitherSkeleton
+            | E::Zoglin
+            | E::Zombie
+            | E::ZombieVillager
+            | E::ZombifiedPiglin
     )
+}
+
+// Concrete Bukkit Tameable types for the pinned Minecraft generation.
+fn is_tameable(kind: &pumpkin_plugin_api::EntityType) -> bool {
+    use pumpkin_plugin_api::EntityType as E;
+    matches!(
+        kind,
+        E::Camel
+            | E::CamelHusk
+            | E::Cat
+            | E::Donkey
+            | E::Horse
+            | E::Llama
+            | E::Mule
+            | E::Nautilus
+            | E::Parrot
+            | E::SkeletonHorse
+            | E::TraderLlama
+            | E::Wolf
+            | E::ZombieHorse
+            | E::ZombieNautilus
+    )
+}
+
+fn direct_mob_damage_denied(
+    config: &wg_core::config::WorldConfiguration,
+    source: &pumpkin_plugin_api::EntityType,
+    living: bool,
+    region_denies: impl FnOnce() -> bool,
+) -> bool {
+    living
+        && *source != pumpkin_plugin_api::EntityType::Player
+        && (config.disable_mob_damage
+            || (config.use_regions && !is_tameable(source) && region_denies()))
 }
 
 /// A player, found by the numeric entity id a damage event carries.
@@ -285,13 +362,87 @@ fn is_non_tameable_mob(kind: &pumpkin_plugin_api::EntityType) -> bool {
 ///
 /// The numeric id comes from `player.as-entity().get-id()`, which is the only route from a
 /// `player` to the id the events carry: `player.get-id()` is a uuid.
-fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
+pub(crate) fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
     let shared = crate::platform().server();
     let handle = server
         .get_all_players()
         .into_iter()
         .find(|candidate| i64::from(candidate.as_entity().get_id()) == i64::from(id))?;
     Some(Arc::new(PumpkinPlayer::new(handle, shared)))
+}
+
+/// Refuse damage from a firework or creeper where its source-specific flag denies it.
+fn explosive_damage_denied(
+    server: &Server,
+    event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
+    shooter: Option<&PumpkinPlayer>,
+) -> bool {
+    let Some(explosive) = event.target_world.get_entity_by_id(event.damager_id) else {
+        return false;
+    };
+    let (flag, creeper_target) = match explosive.get_type() {
+        pumpkin_plugin_api::EntityType::FireworkRocket => (&builtin::FIREWORK_DAMAGE, None),
+        pumpkin_plugin_api::EntityType::Creeper => (
+            &builtin::CREEPER_EXPLOSION,
+            crate::explosion::creeper_target(server, &explosive),
+        ),
+        _ => return false,
+    };
+    let Some(target) = crate::entities::entity_location(server, event.entity_id) else {
+        return false;
+    };
+    let guard = Guard::new(&crate::platform());
+    let flags = std::slice::from_ref(&**flag);
+    let regions = guard.regions(&target);
+    let state = match shooter.or(creeper_target.as_ref()) {
+        Some(player) => regions.query_state(
+            Some(&wg_core::protection::association::subject(player)),
+            flags,
+        ),
+        None => {
+            let (x, y, z) = explosive.get_position();
+            let cause = guard.overlap_at(&wg_core::util::locations::Location::new(
+                target.extent.clone(),
+                x,
+                y,
+                z,
+            ));
+            regions.query_state(Some(&cause), flags)
+        }
+    };
+    state == Some(wg_core::protection::flags::value::State::Deny)
+}
+
+/// Port of `WorldGuardEntityListener#onEntityDamageByProjectile` for a projectile a mob
+/// shot at a player. `denied` answers whether a flag is denied for the player where they
+/// stand.
+fn mob_projectile_denied(
+    config: &wg_core::config::WorldConfiguration,
+    projectile: Option<crate::explosion::Source>,
+    denied: impl Fn(&Arc<dyn wg_core::protection::flags::Flag>) -> bool,
+) -> bool {
+    use crate::explosion::Source;
+    if config.disable_mob_damage || (config.use_regions && denied(&builtin::MOB_DAMAGE)) {
+        return true;
+    }
+    let Some(
+        source @ (Source::Fireball
+        | Source::WitherSkull
+        | Source::WindCharge
+        | Source::BreezeWindCharge),
+    ) = projectile
+    else {
+        return false;
+    };
+    let blocked = match source {
+        Source::WitherSkull => config.block_wither_skull_explosions,
+        Source::WindCharge | Source::BreezeWindCharge => config.block_wind_charge_explosions,
+        _ => config.block_fireball_explosions,
+    };
+    blocked
+        || (config.use_regions
+            && config.explosion_flag_cancellation
+            && denied(source.explosion_flag()))
 }
 
 /// Port of `RegionProtectionListener#onDamageEntity`, the PvP branch.
@@ -316,83 +467,137 @@ fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
 pub struct OnEntityDamageByEntity;
 
 impl EventHandler<EntityDamageByEntityEvent> for OnEntityDamageByEntity {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EntityDamageByEntityEventData,
-    ) -> EntityDamageByEntityEventData {
-        let attacker = participant(&server, event.damager_id);
-        let defender = participant(&server, event.entity_id);
-        if let (None, Some(defender)) = (&attacker, &defender) {
-            let at = defender.location();
-            let platform = crate::platform();
-            let config = platform.configuration().get(&at.extent);
-            if let Some(world) = crate::player::world_by_name(&server, &at.extent)
-                && let Some(source) = world
-                    .get_entities()
-                    .into_iter()
-                    .find(|entity| i64::from(entity.get_id()) == i64::from(event.damager_id))
-                && is_non_tameable_mob(&source.get_type())
-            {
-                let guard = Guard::new(&platform);
-                if config.disable_mob_damage
-                    || (config.use_regions && guard.denied_at(&at, defender, &builtin::MOB_DAMAGE))
-                {
-                    event.cancelled = true;
-                }
-            }
-        }
-        if let (Some(attacker), None) = (&attacker, &defender) {
-            // Only classify entity types known to be non-hostile. Unknown entities and
-            // projectiles are left untouched rather than guessed from numeric IDs.
-            if let Some(world) = crate::player::world_by_name(&server, &attacker.world_name())
-                && let Some(entity) = world
-                    .get_entities()
-                    .into_iter()
-                    .find(|entity| i64::from(entity.get_id()) == i64::from(event.entity_id))
-                && is_non_hostile_animal(&entity.get_type())
-            {
-                let (x, y, z) = entity.get_position();
-                let at = wg_core::util::locations::Location::new(
-                    crate::player::world_resource_name(&world),
-                    x,
-                    y,
-                    z,
-                );
-                let platform = crate::platform();
-                let guard = Guard::new(&platform);
-                if platform.configuration().get(&at.extent).use_regions
-                    && !guard.allows(&at, attacker, &builtin::DAMAGE_ANIMALS)
-                {
-                    guard.deny_with(&at, attacker, "harm that");
-                    event.cancelled = true;
-                }
-            }
-        }
-        let (Some(attacker), Some(defender)) = (attacker, defender) else {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageByEntityEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
         };
-        // `!playerAttacker.equals(event.getEntity())`. A player cannot PvP themselves, which
-        // arrives this way from a scoreboard team or a plugin reporting self-damage.
-        if attacker.unique_id() == defender.unique_id() {
-            return event;
+        if data.cancelled {
+            return;
         }
-
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let attacker_at = attacker.location();
-        let defender_at = defender.location();
-
-        let permitted = guard.allows(&defender_at, &attacker, &builtin::PVP)
-            && !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
-            && !guard.denied_at(&defender_at, &attacker, &builtin::PVP);
-
-        if !permitted {
-            guard.deny_with(&defender_at, &attacker, "PvP");
-            event.cancelled = true;
+        if damage_by_entity_denied(&server, &data).await {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
-        event
     }
+}
+
+async fn damage_by_entity_denied(
+    server: &Server,
+    event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
+) -> bool {
+    let mut denied = false;
+    // A projectile's shooter is the attacker, as Java's cause chain makes it.
+    let attacker = participant(server, event.damager_id).or_else(|| {
+        let handle = server.get_player_by_uuid(event.shooter_uuid?)?;
+        Some(Arc::new(PumpkinPlayer::new(
+            handle,
+            crate::platform().server(),
+        )))
+    });
+    let defender = participant(server, event.entity_id);
+    if explosive_damage_denied(server, event, attacker.as_deref()) {
+        return true;
+    }
+    if let (None, Some(defender), Some(shooter)) = (&attacker, &defender, event.shooter_uuid) {
+        let at = defender.location();
+        let config = crate::platform().configuration().get(&at.extent);
+        let projectile = event
+            .target_world
+            .get_entity_by_id(event.damager_id)
+            .map(|entity| crate::explosion::Source::of(Some(entity.get_type())));
+        if event
+            .target_world
+            .get_entity_by_uuid(shooter)
+            .is_some_and(|entity| entity.is_living())
+            && mob_projectile_denied(&config, projectile, |flag| {
+                Guard::new(&crate::platform()).denied_at(&at, defender, flag)
+            })
+        {
+            denied = true;
+        }
+    } else if let (None, Some(defender)) = (&attacker, &defender) {
+        let at = defender.location();
+        let platform = crate::platform();
+        let config = platform.configuration().get(&at.extent);
+        if let Some(source) = event.target_world.get_entity_by_id(event.damager_id) {
+            let guard = Guard::new(&platform);
+            denied |=
+                direct_mob_damage_denied(&config, &source.get_type(), source.is_living(), || {
+                    guard.denied_at(&at, defender, &builtin::MOB_DAMAGE)
+                });
+        }
+    }
+    if let (Some(attacker), None) = (&attacker, &defender) {
+        // Only classify entity types known to be non-hostile. Unknown entities and
+        // projectiles are left untouched rather than guessed from numeric IDs.
+        if let Some(world) = crate::player::world_by_name(server, &attacker.world_name())
+            && let Some(entity) = world
+                .get_entities()
+                .into_iter()
+                .find(|entity| i64::from(entity.get_id()) == i64::from(event.entity_id))
+            && is_non_hostile_animal(&entity.get_type())
+        {
+            let (x, y, z) = entity.get_position();
+            let at = wg_core::util::locations::Location::new(
+                crate::player::world_resource_name(&world),
+                x,
+                y,
+                z,
+            );
+            let platform = crate::platform();
+            let guard = Guard::new(&platform);
+            if platform.configuration().get(&at.extent).use_regions
+                && !guard
+                    .allows(
+                        &at,
+                        attacker,
+                        std::slice::from_ref(&*builtin::DAMAGE_ANIMALS),
+                    )
+                    .await
+            {
+                guard.deny_with(&at, attacker, "harm that");
+                denied = true;
+            }
+        }
+    }
+    let (Some(attacker), Some(defender)) = (attacker, defender) else {
+        return denied;
+    };
+    // `!playerAttacker.equals(event.getEntity())`. A player cannot PvP themselves, which
+    // arrives this way from a scoreboard team or a plugin reporting self-damage.
+    if attacker.unique_id() == defender.unique_id() {
+        return denied;
+    }
+
+    let platform = crate::platform();
+    let guard = Guard::new(&platform);
+    let attacker_at = attacker.location();
+    let defender_at = defender.location();
+
+    let permitted = !guard.denied_at(&attacker_at, &attacker, &builtin::PVP)
+        && !guard.denied_at(&defender_at, &attacker, &builtin::PVP)
+        && guard.allows_without_bypass(
+            &defender_at,
+            &attacker,
+            std::slice::from_ref(&*builtin::PVP),
+        );
+
+    if !permitted {
+        guard.deny_with(&defender_at, &attacker, "PvP");
+        denied = true;
+    }
+    denied
+}
+
+/// Whether the host's damage-cause debug string names `message_id`.
+///
+/// `EntityDamageByBlockEvent.cause` is `format!("{damage_type:?}")` of a
+/// `pumpkin_data::damage::DamageType`, whose derived `Debug` prints the whole struct, e.g.
+/// `DamageType { death_message_type: FallVariants, ..., message_id: "fall", ... }`. The
+/// variant name is not in the string at all, so the `message_id` field is the only stable
+/// part to match on.
+fn damage_cause_is(cause: &str, message_id: &str) -> bool {
+    cause.contains(&format!("message_id: \"{message_id}\""))
 }
 
 /// Port of `RegionFlagsListener#onEntityDamage`, the fall-damage branch.
@@ -405,27 +610,26 @@ impl EventHandler<EntityDamageByEntityEvent> for OnEntityDamageByEntity {
 pub struct OnEntityDamageByBlock;
 
 impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
-    fn handle(
-        &self,
-        server: Server,
-        mut event: EntityDamageByBlockEventData,
-    ) -> EntityDamageByBlockEventData {
-        if !event.cause.eq_ignore_ascii_case("fall") {
-            return event;
+    async fn handle(&self, server: Server, event: EventRef<'_, EntityDamageByBlockEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled || !damage_cause_is(&data.cause, "fall") {
+            return;
         }
-        let Some(victim) = participant(&server, event.entity_id) else {
-            return event;
+        let Some(victim) = participant(&server, data.entity_id) else {
+            return;
         };
 
         let platform = crate::platform();
         let guard = Guard::new(&platform);
         let at = victim.location();
         if !guard.denied_at(&at, &victim, &builtin::FALL_DAMAGE) {
-            return event;
+            return;
         }
         guard.deny_with(&at, &victim, "take that kind of damage");
-        event.cancelled = true;
-        event
+        data.cancelled = true;
+        let _ = event.set(data);
     }
 }
 
@@ -437,27 +641,28 @@ impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
 pub struct OnPlayerBedEnter;
 
 impl EventHandler<PlayerBedEnterEvent> for OnPlayerBedEnter {
-    fn handle(&self, _server: Server, event: PlayerBedEnterEventData) -> PlayerBedEnterEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let PlayerBedEnterEventData {
-            player: handle,
-            bed_pos,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerBedEnterEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
         let location = wg_core::util::locations::Location::new(
             player.world_name(),
-            f64::from(bed_pos.x),
-            f64::from(bed_pos.y),
-            f64::from(bed_pos.z),
+            f64::from(data.bed_pos.x),
+            f64::from(data.bed_pos.y),
+            f64::from(data.bed_pos.z),
         );
-
-        let cancelled = cancelled || !guard.allows(&location, &player, &builtin::SLEEP);
-        PlayerBedEnterEventData {
-            player: player.into_handle(),
-            bed_pos,
-            cancelled,
+        let allowed = guard
+            .allows(&location, &player, std::slice::from_ref(&*builtin::SLEEP))
+            .await;
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
@@ -465,6 +670,20 @@ impl EventHandler<PlayerBedEnterEvent> for OnPlayerBedEnter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host's by-block cause is a `DamageType` debug dump, not the variant name.
+    #[test]
+    fn the_fall_cause_is_matched_by_its_message_id() {
+        let fall = "DamageType { death_message_type: FallVariants, exhaustion: 0.0, \
+                    effects: None, message_id: \"fall\", scaling: \
+                    WhenCausedByLivingNonPlayer, id: 10 }";
+        assert!(damage_cause_is(fall, "fall"));
+        let anvil = "DamageType { death_message_type: Default, exhaustion: 0.1, \
+                     effects: None, message_id: \"anvil\", scaling: \
+                     WhenCausedByLivingNonPlayer, id: 11 }";
+        assert!(!damage_cause_is(anvil, "fall"));
+        assert!(!damage_cause_is("FALL", "fall"));
+    }
 
     #[test]
     fn fall_damage_types_are_distinct() {
@@ -491,13 +710,96 @@ mod tests {
     }
 
     #[test]
+    fn mob_projectiles_follow_mob_damage_and_the_fireball_switches() {
+        use crate::explosion::Source;
+        let mut config =
+            wg_core::config::WorldConfiguration::new("test", std::path::Path::new("."));
+        config.use_regions = true;
+        config.explosion_flag_cancellation = true;
+        let none = |_: &Arc<dyn wg_core::protection::flags::Flag>| false;
+        let mob_damage =
+            |flag: &Arc<dyn wg_core::protection::flags::Flag>| flag.name() == "mob-damage";
+        let fireball =
+            |flag: &Arc<dyn wg_core::protection::flags::Flag>| flag.name() == "ghast-fireball";
+        assert!(!mob_projectile_denied(&config, Some(Source::Other), none));
+        assert!(mob_projectile_denied(
+            &config,
+            Some(Source::Other),
+            mob_damage
+        ));
+        assert!(!mob_projectile_denied(
+            &config,
+            Some(Source::Other),
+            fireball
+        ));
+        assert!(mob_projectile_denied(
+            &config,
+            Some(Source::Fireball),
+            fireball
+        ));
+        config.explosion_flag_cancellation = false;
+        assert!(!mob_projectile_denied(
+            &config,
+            Some(Source::Fireball),
+            fireball
+        ));
+        config.block_wither_skull_explosions = true;
+        assert!(mob_projectile_denied(
+            &config,
+            Some(Source::WitherSkull),
+            none
+        ));
+        config.use_regions = false;
+        assert!(!mob_projectile_denied(&config, None, mob_damage));
+    }
+
+    #[test]
     fn classification_does_not_confuse_projectiles_with_mobs_or_animals() {
         use pumpkin_plugin_api::EntityType as E;
         assert!(is_non_hostile_animal(&E::Cow));
         assert!(!is_non_hostile_animal(&E::Zombie));
-        assert!(is_non_tameable_mob(&E::Zombie));
-        assert!(!is_non_tameable_mob(&E::Wolf));
-        assert!(!is_non_tameable_mob(&E::Arrow));
+        let mut config =
+            wg_core::config::WorldConfiguration::new("world", std::path::Path::new("."));
+        config.use_regions = true;
+        assert!(direct_mob_damage_denied(&config, &E::Zombie, true, || true));
+        assert!(direct_mob_damage_denied(
+            &config,
+            &E::Pufferfish,
+            true,
+            || true
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Wolf,
+            true,
+            || unreachable!()
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Nautilus,
+            true,
+            || unreachable!()
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Arrow,
+            false,
+            || unreachable!()
+        ));
+        assert!(!direct_mob_damage_denied(
+            &config,
+            &E::Player,
+            true,
+            || unreachable!()
+        ));
+        config.disable_mob_damage = true;
+        assert!(direct_mob_damage_denied(
+            &config,
+            &E::Wolf,
+            true,
+            || unreachable!()
+        ));
+
         assert!(!is_non_hostile_animal(&E::Arrow));
         // Java treats allays as building-like, not damage-animals targets.
         assert!(!is_non_hostile_animal(&E::Allay));

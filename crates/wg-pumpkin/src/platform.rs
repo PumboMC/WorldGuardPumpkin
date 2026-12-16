@@ -3,9 +3,7 @@
 //! This is the single seam between `wg-core` and the server: worlds, players,
 //! configuration storage and region persistence are all reached through it.
 //!
-//! Everything here is synchronous. That is not a simplification — Pumpkin runs
-//! plugin code under a single global admission lock, so there is no safe way to
-//! park work on a task and have the rest of the plugin observe it.
+//! The synchronous core delegates asynchronous host work through callback adapters.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -19,12 +17,11 @@ use wg_core::protection::managers::{
 use wg_core::protection::regions::ProtectedRegion;
 use wg_core::text::TextComponent;
 
+use crate::capabilities::{OptionalFlags, RIDE_OPTION, SNOWMAN_TRAILS_OPTION};
 use crate::player::online_players;
 use crate::text as wg_text;
 
-/// Minecraft's overworld build bounds.
-///
-/// Used for an unresolved world; maximum Y is not exposed by the live-world API.
+/// Minecraft's overworld build bounds, used for a world that is not loaded.
 const DEFAULT_MIN_Y: i32 = -64;
 const DEFAULT_MAX_Y: i32 = 319;
 
@@ -80,6 +77,7 @@ pub struct PumpkinPlatform {
     regions: Arc<RegionContainer>,
     /// Loaded once during `new`; each world's file is then read on first use.
     config: Arc<wg_core::config::ConfigurationManager>,
+    optional_flags: OptionalFlags,
 }
 
 impl PumpkinPlatform {
@@ -101,6 +99,10 @@ impl PumpkinPlatform {
         if let Err(error) = config.load(&worlds) {
             wg_core::world_guard::log_warning(&format!("failed to load configuration: {error}"));
         }
+        let optional_flags = OptionalFlags {
+            ride: config.global().read_boolean(RIDE_OPTION, false),
+            snowman_trails: config.global().read_boolean(SNOWMAN_TRAILS_OPTION, false),
+        };
         let config = Arc::new(config);
 
         // Load a `regions.yml` for every world the server knows about.
@@ -126,7 +128,7 @@ impl PumpkinPlatform {
                 Ok(manager) => {
                     for region in manager.all() {
                         for flag in region.flags().keys() {
-                            if let Some(limitation) = crate::capabilities::limitation(flag) {
+                            if let Some(limitation) = optional_flags.limitation(flag) {
                                 wg_core::world_guard::log_warning(&format!(
                                     "Region '{name}/{}', flag '{flag}': {limitation}",
                                     region.id()
@@ -150,6 +152,7 @@ impl PumpkinPlatform {
             config_dir,
             regions,
             config,
+            optional_flags,
         })
     }
 
@@ -161,6 +164,11 @@ impl PumpkinPlatform {
     /// The loaded configuration, keyed by world.
     pub fn configuration(&self) -> Arc<wg_core::config::ConfigurationManager> {
         self.config.clone()
+    }
+
+    /// Optional listeners and flag availability are fixed at startup.
+    pub fn optional_flags(&self) -> OptionalFlags {
+        self.optional_flags
     }
 
     fn ensure_regions_clean(&self) -> Result<(), String> {
@@ -292,25 +300,13 @@ impl WorldGuardPlatform for PumpkinPlatform {
     }
 
     fn broadcast_notification_raw(&self, message: &str) {
-        for player in self
-            .server
-            .get_all_players()
-            .into_iter()
-            .filter(crate::player::receives_notifications)
-        {
-            player.send_system_message(crate::player::legacy(message), false);
-        }
+        let message = message.to_string();
+        crate::player::notify_players(&self.server, move || crate::player::legacy(&message));
     }
 
     fn broadcast_notification_component(&self, component: &TextComponent) {
-        for player in self
-            .server
-            .get_all_players()
-            .into_iter()
-            .filter(crate::player::receives_notifications)
-        {
-            player.send_system_message(wg_text::to_pumpkin(component), false);
-        }
+        let component = component.clone();
+        crate::player::notify_players(&self.server, move || wg_text::to_pumpkin(&component));
     }
 
     fn world_names(&self) -> Vec<String> {
@@ -327,15 +323,24 @@ impl WorldGuardPlatform for PumpkinPlatform {
             .unwrap_or(DEFAULT_MIN_Y)
     }
 
-    fn world_max_y(&self, _world: &str) -> i32 {
-        DEFAULT_MAX_Y
+    fn world_max_y(&self, world: &str) -> i32 {
+        // The host reports the exclusive build limit; WorldEdit's maximum is inclusive.
+        crate::player::world_by_name(&self.server, world)
+            .map(|world| world.get_max_y() - 1)
+            .unwrap_or(DEFAULT_MAX_Y)
     }
 
-    fn spawn_protection_bounds(&self, _world: &str) -> Option<((i32, i32), (i32, i32))> {
-        // Pumpkin exposes no server-level spawn-protection radius, and the
-        // vanilla `spawn-protection` gamerule is not reachable from a plugin.
-        // Without a radius WorldGuard protects nothing, so this reports none.
-        None
+    fn spawn_protection_bounds(&self, world: &str) -> Option<((i32, i32), (i32, i32))> {
+        // `BukkitWorldGuardPlatform#getSpawnProtection`: only the server's first world has
+        // spawn protection, a square of the configured radius around its spawn.
+        let first = self.server.get_all_worlds().into_iter().next()?;
+        if !crate::player::world_resource_name(&first).eq_ignore_ascii_case(world) {
+            return None;
+        }
+        spawn_square(
+            self.server.get_spawn_protection_radius(),
+            first.get_spawn_location().pos,
+        )
     }
 
     fn check_bypass(&self, player: &dyn LocalPlayer, _world: &str) -> bool {
@@ -377,6 +382,41 @@ impl WorldGuardPlatform for PumpkinPlatform {
 
     fn region_container(&self) -> Arc<RegionContainer> {
         self.regions.clone()
+    }
+}
+
+/// The square `radius` blocks around `spawn`, or none for a radius of zero.
+fn spawn_square(
+    radius: u32,
+    spawn: pumpkin_plugin_api::common::BlockPos,
+) -> Option<((i32, i32), (i32, i32))> {
+    let radius = i32::try_from(radius).ok().filter(|radius| *radius > 0)?;
+    Some((
+        (
+            spawn.x.saturating_sub(radius),
+            spawn.z.saturating_sub(radius),
+        ),
+        (
+            spawn.x.saturating_add(radius),
+            spawn.z.saturating_add(radius),
+        ),
+    ))
+}
+
+#[cfg(test)]
+mod spawn_tests {
+    use super::spawn_square;
+    use pumpkin_plugin_api::common::BlockPos;
+
+    #[test]
+    fn spawn_protection_is_a_square_of_the_radius_and_off_at_zero() {
+        let spawn = BlockPos {
+            x: 10,
+            y: 64,
+            z: -5,
+        };
+        assert_eq!(spawn_square(0, spawn), None);
+        assert_eq!(spawn_square(16, spawn), Some(((-6, -21), (26, 11))));
     }
 }
 

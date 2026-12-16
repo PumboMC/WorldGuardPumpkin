@@ -50,7 +50,7 @@ fn require_player(sender: &CommandSender) -> Result<Arc<PumpkinPlayer>, CommandE
 pub struct Select;
 
 impl CommandHandler for Select {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -68,7 +68,7 @@ impl CommandHandler for Select {
         // Java checks this *after* the lookup, so a region you cannot see is reported as
         // missing rather than as forbidden. The order is kept.
         let server = crate::platform().server();
-        if !crate::perms::has_pattern_permission(&sender, &server, "select", &region) {
+        if !crate::perms::has_pattern_permission(&sender, &server, "select", &region).await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -79,7 +79,9 @@ impl CommandHandler for Select {
             &player.world_name(),
             (min.x, min.y, min.z),
             (max.x, max.y, max.z),
-        ) {
+        )
+        .await
+        {
             // A failed exchange is the server's problem rather than the player's, so it is
             // logged as well as reported.
             pumpkin_plugin_api::logging::log(
@@ -170,7 +172,7 @@ impl Teleport {
 }
 
 impl CommandHandler for Teleport {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -191,13 +193,14 @@ impl CommandHandler for Teleport {
         // (`RegionCommands.java:1169-1171`). Checking only `teleportcenter` for `-c` meant
         // `worldguard.region.teleportcenter.<id>` on its own was enough to move a player
         // into a region they held no `teleport` right on at all.
-        if !crate::perms::has_pattern_permission(&sender, &server, "teleport", &region) {
+        if !crate::perms::has_pattern_permission(&sender, &server, "teleport", &region).await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
         // `mayTeleportToCenter` is checked *in addition*, and only for `-c`
         // (`RegionCommands.java:1182-1185`).
         if self.mode == Mode::Center
             && !crate::perms::has_pattern_permission(&sender, &server, "teleportcenter", &region)
+                .await
         {
             return fail(crate::region_ops::NO_PERMISSION);
         }
@@ -313,7 +316,7 @@ fn requested_bypass(text: Option<&str>) -> Result<Option<bool>, &'static str> {
 pub struct ToggleBypass;
 
 impl CommandHandler for ToggleBypass {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: Server,
@@ -324,11 +327,7 @@ impl CommandHandler for ToggleBypass {
         // Java checks a plain plugin node here rather than a per-region pattern, and spells
         // it with a dot, so it is checked through `has_plugin_permission` rather than
         // taken from `crate::nodes`.
-        if !crate::perms::has_plugin_permission(
-            &sender,
-            &crate::platform().server(),
-            "region.toggle-bypass",
-        ) {
+        if !crate::perms::has_plugin_permission(&sender, "region.toggle-bypass").await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 

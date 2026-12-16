@@ -24,11 +24,9 @@
 //!
 //! * the id is **lowercased**, so `worldguard.region.select.spawn` grants on a region named
 //!   `Spawn`;
-//! * a **non-player sender is granted everything**, because the console has no region of its
-//!   own and refusing it would make `/rg` unusable from a command block;
-//! * the node is spelled with **dots**. `nodes.rs` registers fixed nodes with a colon because
-//!   that is how Pumpkin namespaces them, but these are built at call time from a region id
-//!   and have to be spelled the way an operator writes them in a permissions file.
+//! * a **non-player sender** uses the ordinary per-region node;
+//! * the node is namespaced with a **colon**, `worldguard:region.<perm>.<id>`, because the
+//!   host only resolves wildcards and defaults for colon-namespaced nodes. See [`PREFIX`].
 
 use pumpkin_plugin_api::Server;
 use pumpkin_plugin_api::command::CommandSender;
@@ -60,76 +58,13 @@ const REGION: &str = "region";
 /// is the form used by the checks that are not about one region — claiming, switching
 /// sessions, editing a blacklist.
 #[must_use]
-pub(crate) fn has_plugin_permission(
-    sender: &CommandSender,
-    server: &Arc<Server>,
-    perm: &str,
-) -> bool {
-    granted(sender, server, &format!("{PREFIX}{perm}"))
+pub(crate) async fn has_plugin_permission(sender: &CommandSender, perm: &str) -> bool {
+    granted(sender, &format!("{PREFIX}{perm}")).await
 }
 
-/// Whether `sender` holds op level 3 or above, which is Bukkit's `isOp()`.
-///
-/// Java's `Actor#isAdmin` is exactly this.
-fn is_op(sender: &CommandSender) -> bool {
-    sender.permission_level() >= pumpkin_plugin_api::command_wit::PermissionLevel::Three
-}
-
-/// The host's answer for `node`, with Java's answer for an undeclared node added.
-///
-/// WorldGuard declares no `worldguard.region.<perm>.<id>` anywhere — the id comes from
-/// the region and regions are created and deleted at runtime — so on Bukkit those nodes
-/// are *undeclared*, and `PermissibleBase#hasPermission` answers an undeclared node from
-/// `Permission.DEFAULT_PERMISSION`, which is `OP`: an operator is allowed, everyone else
-/// is not.
-///
-/// Pumpkin has no equivalent. `PermissionRegistry#has_permission` ends at
-/// `registry.get_permission(node).is_some_and(..)`, so a node nobody registered is
-/// `false` at every op level, and these nodes cannot be registered either because they
-/// are built at call time from a region id. Left alone that refuses every `/rg`
-/// subcommand for every player, console excepted because the console short-circuits in
-/// `has_pattern_permission`. The `OP` default is what Java does, so it is applied here.
-///
-/// An explicit grant still wins, and the owner/member split still applies to it: a
-/// non-operator granted `worldguard:region.flag.regions.member.spawn` passes the member
-/// check and fails the owner check exactly as in Java.
-fn granted(sender: &CommandSender, server: &Arc<Server>, node: &str) -> bool {
-    if let Some(player) = sender.as_player()
-        && let Some(value) =
-            explicit_permission(node, |candidate| player.has_permission_set(candidate))
-    {
-        return value;
-    }
-    sender.has_permission(server, node) || is_op(sender)
-}
-
-// Match the release host's exact, namespace wildcard, then parent traversal order.
-fn explicit_permission(node: &str, lookup: impl Fn(&str) -> Option<bool>) -> Option<bool> {
-    if let Some(value) = lookup(node) {
-        return Some(value);
-    }
-    let (namespace, path) = node.split_once(':')?;
-    if path.contains(':') {
-        return None;
-    }
-    if let Some(value) = lookup(&format!("{namespace}:*")) {
-        return Some(value);
-    }
-    let parts: Vec<_> = path.split('.').collect();
-    let mut current = format!("{namespace}:");
-    for (i, part) in parts.iter().enumerate() {
-        current.push_str(part);
-        if let Some(value) = lookup(&current) {
-            return Some(value);
-        }
-        if i + 1 < parts.len() {
-            if let Some(value) = lookup(&format!("{current}.*")) {
-                return Some(value);
-            }
-            current.push('.');
-        }
-    }
-    None
+async fn granted(sender: &CommandSender, node: &str) -> bool {
+    crate::nodes::register_command_node(node);
+    sender.has_permission(node.to_string()).await
 }
 
 /// Where the sender stands with respect to a region.
@@ -176,14 +111,29 @@ fn sender_role(
 ///
 /// The three arms are Java's (`RegionPermissionModel.java:195-204`) and the order is
 /// observable: an owner is offered the `.own.` node before the `.member.` one.
+#[cfg(test)]
 fn pattern_permission(perm: &str, id: &str, role: Role, held: impl Fn(&str) -> bool) -> bool {
+    pattern_nodes(perm, id, role).iter().any(|node| held(node))
+}
+
+/// The nodes `hasPatternPermission` offers, in the order it offers them.
+fn pattern_nodes(perm: &str, id: &str, role: Role) -> Vec<String> {
     let node = |suffix: &str| format!("{PREFIX}{REGION}.{perm}{suffix}{id}");
-    let nodes: Vec<String> = match role {
+    match role {
         Role::Owner => vec![node(".own."), node(".member.")],
         Role::Member => vec![node(".member.")],
         Role::Stranger => vec![node(".")],
-    };
-    nodes.iter().any(|node| held(node))
+    }
+}
+
+/// Whether `sender` holds any of `nodes`, asked in order.
+async fn any_granted(sender: &CommandSender, nodes: Vec<String>) -> bool {
+    for node in nodes {
+        if granted(sender, &node).await {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `sender` may do `perm` to `region`, port of
@@ -192,20 +142,18 @@ fn pattern_permission(perm: &str, id: &str, role: Role, held: impl Fn(&str) -> b
 /// `perm` is the bare verb Java passes: `select`, `remove`, `addmember`, `flag.regions`.
 /// See the module docs for why the node is built from the id.
 #[must_use]
-pub(crate) fn has_pattern_permission(
+pub(crate) async fn has_pattern_permission(
     sender: &CommandSender,
     server: &Arc<Server>,
     perm: &str,
     region: &Arc<ProtectedRegion>,
 ) -> bool {
-    // Non-players have full power. This is first in Java too, and it short-circuits before
-    // the ownership questions, which the console could not answer.
-    let Some(role) = sender_role(sender, server, region) else {
-        return true;
-    };
-    pattern_permission(perm, &region.id().to_lowercase(), role, |node| {
-        granted(sender, server, node)
-    })
+    let role = sender_role(sender, server, region).unwrap_or(Role::Stranger);
+    any_granted(
+        sender,
+        pattern_nodes(perm, &region.id().to_lowercase(), role),
+    )
+    .await
 }
 
 /// `maySetFlag`: `hasPatternPermission` over `flag.regions`.
@@ -216,12 +164,12 @@ pub(crate) fn has_pattern_permission(
 /// `worldguard.region.flag.<flag>.<id>`. Reproduced as-is: an operator's existing
 /// permissions file has to keep working.
 #[must_use]
-pub(crate) fn may_set_flag(
+pub(crate) async fn may_set_flag(
     sender: &CommandSender,
     server: &Arc<Server>,
     region: &Arc<ProtectedRegion>,
 ) -> bool {
-    has_pattern_permission(sender, server, "flag.regions", region)
+    has_pattern_permission(sender, server, "flag.regions", region).await
 }
 
 /// The value-specific `maySetFlag` with the node lookup handed in, i.e. [`pattern_permission`]
@@ -230,6 +178,7 @@ pub(crate) fn may_set_flag(
 /// There is **no** fallback here to the bare flag node or to `flag.regions`: a sender
 /// holding only `flag.regions.<id>` cannot set a flag to a value at all, which is the entire
 /// difference between this overload and [`may_set_flag`].
+#[cfg(test)]
 fn flag_value_permission(
     flag_name: &str,
     value: Option<&str>,
@@ -308,31 +257,31 @@ const UNSET: &str = "unset";
 /// It is a *second* permission, not a refinement of [`may_set_flag`], and Java asks for both
 /// in that order (`RegionCommands.java:538` then `:572`). On Bukkit the node is undeclared —
 /// `plugin.yml` has no `permissions:` block at all — so it answers from
-/// `Permission.DEFAULT_PERMISSION`, which is `OP`; [`granted`] supplies that same default
-/// here, which is what makes the check worth making rather than merely tidy.
+/// `Permission.DEFAULT_PERMISSION`, which is `OP`. Pumpkin applies that default
+/// through its permission registry.
 ///
 /// `flag_name` is the flag's **canonical** name, because Java asks with `foundFlag.getName()`
 /// and not with what the player typed, and `value` is the value **as typed**, because Java
 /// checks the permission at `:572` before `setFlag` has parsed it into a `FlagValue` at
 /// `:600`. `None` is both "remove this flag" and Java's `-e`.
 #[must_use]
-pub(crate) fn may_set_flag_with_value(
+pub(crate) async fn may_set_flag_with_value(
     sender: &CommandSender,
     server: &Arc<Server>,
     region: &Arc<ProtectedRegion>,
     flag_name: &str,
     value: Option<&str>,
 ) -> bool {
-    let Some(role) = sender_role(sender, server, region) else {
-        return true;
-    };
-    flag_value_permission(
-        flag_name,
-        value,
-        &region.id().to_lowercase(),
-        role,
-        |node| granted(sender, server, node),
+    let role = sender_role(sender, server, region).unwrap_or(Role::Stranger);
+    any_granted(
+        sender,
+        pattern_nodes(
+            &flag_value_node(flag_name, value),
+            &region.id().to_lowercase(),
+            role,
+        ),
     )
+    .await
 }
 
 /// `maySetParent`: the permission has to hold for the child *and* for the parent.
@@ -340,45 +289,24 @@ pub(crate) fn may_set_flag_with_value(
 /// Java spells it as two separate checks and lets the parent be absent, which is how
 /// `/rg setparent <id>` with no parent detaches.
 #[must_use]
-pub(crate) fn may_set_parent(
+pub(crate) async fn may_set_parent(
     sender: &CommandSender,
     server: &Arc<Server>,
     child: &Arc<ProtectedRegion>,
     parent: Option<&Arc<ProtectedRegion>>,
 ) -> bool {
-    has_pattern_permission(sender, server, "setparent", child)
-        && parent.is_none_or(|parent| has_pattern_permission(sender, server, "setparent", parent))
+    if !has_pattern_permission(sender, server, "setparent", child).await {
+        return false;
+    }
+    match parent {
+        Some(parent) => has_pattern_permission(sender, server, "setparent", parent).await,
+        None => true,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn explicit_exact_and_wildcard_denials_precede_operator_fallback() {
-        let node = "worldguard:region.flag.spawn";
-        for denied in [
-            node,
-            "worldguard:*",
-            "worldguard:region",
-            "worldguard:region.*",
-            "worldguard:region.flag.*",
-        ] {
-            assert_eq!(
-                explicit_permission(node, |candidate| (candidate == denied).then_some(false)),
-                Some(false)
-            );
-        }
-        assert_eq!(explicit_permission(node, |_| None), None);
-        assert_eq!(
-            explicit_permission(node, |candidate| match candidate {
-                "worldguard:region.flag.spawn" => Some(true),
-                "worldguard:*" => Some(false),
-                _ => None,
-            }),
-            Some(true)
-        );
-    }
 
     /// The three nodes for one verb and one region, spelled out by hand rather than by the
     /// function under test.

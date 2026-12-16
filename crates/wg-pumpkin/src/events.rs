@@ -12,45 +12,26 @@
 //!
 //! ## Blocking handlers
 //!
-//! Every handler registers with `blocking = true`. Pumpkin discards the return
-//! value of a non-blocking handler, so a non-blocking registration would
-//! silently let every protected action through.
+//! Every handler registers with `blocking = true`. Only a blocking handler may
+//! write the event back, so a non-blocking registration would silently let
+//! every protected action through.
 //!
-//! ## Ordering
+//! ## Reading and writing events
 //!
-//! Pumpkin records `EventPriority` but does not use it to order handlers; they
-//! run in registration order. Registration order is therefore the Java listener
-//! declaration order, which is what `HIGH` asks for everywhere.
+//! A handler reads the record once with [`EventRef::get`], wraps the player
+//! handle it carries for the duration of the check, and writes the record back
+//! with [`EventRef::set`] only when it cancels the event. A Pumpkin `player`
+//! owns its target and is not `Clone`, so the handle is moved out of the record
+//! and put back before the record is written.
 //!
-//! ## Taking the player handle out of a record
-//!
-//! A Pumpkin `player` is a WIT resource handle: it owns its target and is not
-//! `Clone`. A handler that needs a `LocalPlayer` therefore moves the handle out
-//! of the record, wraps it for the duration of the check, and hands it back
-//! before returning. Each handler destructures its record for that reason, which
-//! also makes the return path explicit about which fields survive.
-//!
-//! Event coverage and remaining host limitations are recorded in `API-AUDIT.md`.
+//! Event coverage and remaining host limitations are recorded in `CAPABILITIES.md`.
 
 use std::sync::Arc;
 
-use pumpkin_plugin_api::events::block::{
-    block_break::BlockBreakEvent, block_burn::BlockBurnEvent, block_place::BlockPlaceEvent,
-    sign_change::SignChangeEvent,
-};
-use pumpkin_plugin_api::events::entity::{
-    creature_spawn::CreatureSpawnEvent, entity_damage_by_entity::EntityDamageByEntityEvent,
-    entity_spawn::EntitySpawnEvent,
-};
-use pumpkin_plugin_api::events::player::{
-    player_chat::PlayerChatEvent, player_command_send::PlayerCommandSendEvent,
-    player_drop_item::PlayerDropItemEvent, player_interact::PlayerInteractEvent,
-};
-use pumpkin_plugin_api::events::{EventHandler, EventPriority};
-use pumpkin_plugin_api::events_wit::{
-    BlockBreakEventData, BlockPlaceEventData, CreatureSpawnEventData, EntitySpawnEventData,
-    PlayerChatEventData, PlayerCommandSendEventData, PlayerDropItemEventData,
-    PlayerInteractEventData, SignChangeEventData,
+use pumpkin_plugin_api::events::{
+    BlockBreakEvent, BlockPlaceEvent, CreatureSpawnEvent, EntitySpawnEvent, EventHandler,
+    EventPriority, EventRef, InventoryOpenEvent, PlayerChatEvent, PlayerCommandPreprocessEvent,
+    PlayerDropItemEvent, PlayerInteractEvent, SignChangeEvent,
 };
 use pumpkin_plugin_api::{Context, Server};
 use wg_core::blacklist::{BlacklistEvent, EventType as BlacklistEventType, Target};
@@ -58,7 +39,7 @@ use wg_core::config::ConfigurationManager;
 use wg_core::local_player::{Actor, LocalPlayer};
 use wg_core::platform::WorldGuardPlatform;
 use wg_core::protection::ApplicableRegionSet;
-use wg_core::protection::association::{RegionAssociable, subject};
+use wg_core::protection::association::{RegionAssociable, RegionOverlapAssociation, subject};
 use wg_core::protection::flags::value::FlagValue;
 use wg_core::protection::flags::{Flag, builtin};
 use wg_core::protection::managers::{QueryOption, RegionQuery};
@@ -85,6 +66,29 @@ fn command_list(value: Option<FlagValue>) -> Option<Vec<String>> {
     })
 }
 
+/// `RegionProtectionListener.LAST_MESSAGE_DELAY`.
+const LAST_MESSAGE_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a deny message may be shown to `player` at `now`, recording it if so.
+fn deny_message_due(player: uuid::Uuid, now: std::time::Instant) -> bool {
+    static LAST: std::sync::Mutex<
+        Option<std::collections::HashMap<uuid::Uuid, std::time::Instant>>,
+    > = std::sync::Mutex::new(None);
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let last = last.get_or_insert_with(std::collections::HashMap::new);
+    if last
+        .get(&player)
+        .is_some_and(|shown| now.saturating_duration_since(*shown) < LAST_MESSAGE_DELAY)
+    {
+        return false;
+    }
+    last.retain(|_, shown| now.saturating_duration_since(*shown) < LAST_MESSAGE_DELAY);
+    last.insert(player, now);
+    true
+}
+
 /// Everything a listener needs, resolved once per event.
 ///
 /// Holds `Arc`s rather than borrowing, because the platform and the
@@ -105,7 +109,6 @@ impl Guard {
         }
     }
 
-    /// Wrap a Pumpkin player handle.
     pub(crate) fn player(&self, handle: pumpkin_plugin_api::player::Player) -> PumpkinPlayer {
         PumpkinPlayer::new(handle, self.platform.server())
     }
@@ -116,70 +119,59 @@ impl Guard {
     /// which is how Java composes them: `build` alone is the region-wide gate,
     /// and each listener adds the one flag it cares about so a region can deny
     /// just that action while leaving the rest alone.
-    pub(crate) fn allows(
-        &self,
-        location: &Location,
-        player: &PumpkinPlayer,
-        flag: &Arc<dyn Flag>,
-    ) -> bool {
-        // Through the session manager rather than straight to `check_bypass`, because the
-        // session manager is where a player's own `/rg bypass off` is honoured: it
-        // short-circuits on `Session#hasBypassDisabled` and caches the permission answer
-        // for the two seconds `AbstractSessionManager` caches it for. Asking the platform
-        // directly would ignore the toggle entirely, making the command inert.
-        if self.has_bypass(player, &location.extent) {
-            return true;
-        }
-        let world_config = self.config.get(&location.extent);
-        self.query
-            .test_build(location, player, std::slice::from_ref(flag), &world_config)
-    }
-
-    /// Refuse an action, using the configured `build-deny-message`.
-    pub(crate) fn deny(&self, player: &PumpkinPlayer, location: &Location) {
-        let world_config = self.config.get(&location.extent);
-        // A named actor rather than a borrow of the adapter: `Actor::as_player`
-        // has to return a `'static` handle, and a Pumpkin `player` owns its
-        // target and cannot be cloned out of the adapter. Macro expansion only
-        // needs the name and the world.
-        let actor: Arc<dyn Actor> = Arc::new(PumpkinActor::named(
-            player.name(),
-            Some(location.extent.clone()),
-            false,
-        ));
-        let message = self
-            .platform
-            .replace_macros(&actor, &world_config.build_permission_deny_message);
-        player.print_raw(&message);
-    }
-
-    /// Allow the action, or deny it and report false.
-    fn check(&self, location: &Location, player: &PumpkinPlayer, flag: &Arc<dyn Flag>) -> bool {
-        if self.allows(location, player, flag) {
-            return true;
-        }
-        self.deny(player, location);
-        false
-    }
-
-    fn check_flags(
+    pub(crate) async fn allows(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
         flags: &[Arc<dyn Flag>],
     ) -> bool {
-        if self.has_bypass(player, &location.extent)
-            || self
-                .query
-                .test_build(location, player, flags, &self.config.get(&location.extent))
-        {
+        self.query
+            .test_build(location, player, flags, &self.config.get(&location.extent))
+            || self.has_bypass(player).await
+    }
+
+    /// Whether the region rules allow the action, ignoring bypass.
+    ///
+    /// PvP asks this rather than [`Self::allows`]: Java deliberately blocks PvP "even if
+    /// the player has an override permission" (`RegionProtectionListener#onDamageEntity`),
+    /// which is why bypass is checked by the listener and not by `testBuild`.
+    pub(crate) fn allows_without_bypass(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        flags: &[Arc<dyn Flag>],
+    ) -> bool {
+        self.query
+            .test_build(location, player, flags, &self.config.get(&location.extent))
+    }
+
+    /// Allow the action, or tell the player what was refused and report false.
+    async fn check(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        flag: &Arc<dyn Flag>,
+        what: &str,
+    ) -> bool {
+        self.check_flags(location, player, std::slice::from_ref(flag), what)
+            .await
+    }
+
+    pub(crate) async fn check_flags(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        flags: &[Arc<dyn Flag>],
+        what: &str,
+    ) -> bool {
+        if self.allows(location, player, flags).await {
             return true;
         }
-        self.deny(player, location);
+        self.deny_with(location, player, what);
         false
     }
 
-    fn blacklist_allows(
+    async fn blacklist_allows(
         &self,
         location: &Location,
         player: &PumpkinPlayer,
@@ -187,10 +179,12 @@ impl Guard {
         target: Target,
     ) -> bool {
         let event = BlacklistEvent::new(kind, target, location.to_block_point(), Some(player));
-        self.config
-            .get(&location.extent)
-            .blacklist
-            .check_for_player(&event, Some(player), false, false)
+        let config = self.config.get(&location.extent);
+        let blacklist = &config.blacklist;
+        player
+            .resolve_permissions(&blacklist.exemption_permissions(&event))
+            .await;
+        blacklist.check_for_player(&event, Some(player), false, false)
     }
 
     /// Whether `flag` is explicitly **denied** at `location`, for `player`.
@@ -211,16 +205,27 @@ impl Guard {
             == Some(wg_core::protection::flags::value::State::Deny)
     }
 
-    /// Refuse an action with the `deny-message` flag rather than `build-deny-message`.
+    /// Refuse an action with the `deny-message` flag.
     ///
     /// Port of `RegionProtectionListener#tellErrorMessage`, which reads `Flags.DENY_MESSAGE`
-    /// and substitutes `%what%` — "PvP", "sleep here" — for the thing that was refused. The
-    /// two are separate settings, and a player who sets one does not expect the other's
-    /// wording.
+    /// and substitutes `%what%` ? "PvP", "sleep here" ? for the thing that was refused, at
+    /// most once every 500 milliseconds per player.
+    pub(crate) fn deny_with(&self, location: &Location, player: &PumpkinPlayer, what: &str) {
+        if deny_message_due(player.unique_id(), std::time::Instant::now()) {
+            self.send_deny_message(location, player, what);
+        }
+    }
+
+    /// Port of `RegionProtectionListener#formatAndSendDenyMessage`, without the rate limit.
     ///
     /// An empty `deny-message` prints nothing, as Java does: the flag exists so an operator
     /// can silence a denial entirely.
-    pub(crate) fn deny_with(&self, location: &Location, player: &PumpkinPlayer, what: &str) {
+    pub(crate) fn send_deny_message(
+        &self,
+        location: &Location,
+        player: &PumpkinPlayer,
+        what: &str,
+    ) {
         let actor: Arc<dyn Actor> = Arc::new(PumpkinActor::named(
             player.name(),
             Some(location.extent.clone()),
@@ -237,14 +242,52 @@ impl Guard {
         if raw.is_empty() {
             return;
         }
-        let expanded = self.platform.replace_macros(&actor, raw);
+        let expanded =
+            wg_core::util::format::replace_color_macros(&self.platform.replace_macros(&actor, raw));
         player.print_raw(&expanded.replace("%what%", what));
     }
 
-    fn has_bypass(&self, player: &PumpkinPlayer, world: &str) -> bool {
-        crate::sessions().has_bypass_for(player.unique_id(), world, || {
-            self.platform.check_bypass(player, world)
-        })
+    pub(crate) async fn has_bypass(&self, player: &PumpkinPlayer) -> bool {
+        if crate::sessions()
+            .session_for(player.unique_id())
+            .is_none_or(|session| session.has_bypass_disabled())
+        {
+            return false;
+        }
+        player.check_permission(crate::nodes::BYPASS).await
+    }
+
+    /// The configuration of `world`.
+    pub(crate) fn world_config(&self, world: &str) -> Arc<wg_core::config::WorldConfiguration> {
+        self.config.get(world)
+    }
+
+    /// A non-player cause at `location`, associated with the regions it stands in.
+    ///
+    /// Java's `DelayedRegionOverlapAssociation` for an entity or block cause.
+    pub(crate) fn overlap_at(&self, location: &Location) -> RegionOverlapAssociation {
+        let config = self.config.get(&location.extent);
+        let source = self
+            .query
+            .applicable_regions(location, QueryOption::None, &config);
+        RegionOverlapAssociation::new(source.regions(), config.use_max_priority_association)
+    }
+
+    /// `RegionQuery#testBuild` for any cause.
+    pub(crate) fn build_allowed_for(
+        &self,
+        location: &Location,
+        subject: &dyn RegionAssociable,
+        flags: &[Arc<dyn Flag>],
+    ) -> bool {
+        self.query
+            .test_build_with(location, subject, flags, &self.config.get(&location.extent))
+    }
+
+    /// `testState(location, null, flag)`, for autonomous events.
+    pub(crate) fn state_allows(&self, location: &Location, flag: &Arc<dyn Flag>) -> bool {
+        self.regions(location)
+            .test_state(None, std::slice::from_ref(flag))
     }
 
     /// The applicable region set at `location`, with parent chains resolved.
@@ -256,47 +299,54 @@ impl Guard {
         self.query
             .applicable_regions(location, QueryOption::ComputeParents, &world_config)
     }
-
-    /// The primary world name, for events that carry no actor to ask.
-    pub(crate) fn default_world(&self) -> Option<String> {
-        let worlds = self.platform.world_names();
-        (worlds.len() == 1).then(|| worlds[0].clone())
-    }
 }
 
 /// Port of `RegionEventsListener#onBlockBreak`.
 struct OnBlockBreak;
 
 impl EventHandler<BlockBreakEvent> for OnBlockBreak {
-    fn handle(&self, _server: Server, mut event: BlockBreakEventData) -> BlockBreakEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let handle = event.player.take();
-        // Without an actor the break is not subject to region protection.
-        let Some(handle) = handle else {
-            return event;
+    async fn handle(&self, _server: Server, event: EventRef<'_, BlockBreakEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
         };
+        // Without an actor the break is not subject to region protection.
+        let Some(handle) = data.player.take() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
         let player = guard.player(handle);
         let location = block_location(
-            &player.world_name(),
-            event.block_pos.x,
-            event.block_pos.y,
-            event.block_pos.z,
+            &crate::player::world_resource_name(&data.target_world),
+            data.block_pos.x,
+            data.block_pos.y,
+            data.block_pos.z,
         );
-        if !event.cancelled
-            && (!guard.blacklist_allows(
+        if !guard
+            .blacklist_allows(
                 &location,
                 &player,
                 BlacklistEventType::Break,
                 Target::Block {
-                    type_id: event.block.clone(),
+                    type_id: data.block.clone(),
                 },
-            ) || !guard.check(&location, &player, &builtin::BLOCK_BREAK))
+            )
+            .await
+            || !guard
+                .check(
+                    &location,
+                    &player,
+                    &builtin::BLOCK_BREAK,
+                    "break that block",
+                )
+                .await
         {
-            event.cancelled = true;
+            data.player = Some(player.into_handle());
+            data.cancelled = true;
+            let _ = event.set(data);
         }
-        event.player = Some(player.into_handle());
-        event
     }
 }
 
@@ -305,36 +355,43 @@ impl EventHandler<BlockBreakEvent> for OnBlockBreak {
 struct OnBlockPlace;
 
 impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
-    fn handle(&self, _server: Server, event: BlockPlaceEventData) -> BlockPlaceEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let BlockPlaceEventData {
-            player: handle,
-            block_placed,
-            block_placed_against,
-            block_pos,
-            can_build,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
-        let location = block_location(&player.world_name(), block_pos.x, block_pos.y, block_pos.z);
-        let cancelled = cancelled
-            || !guard.blacklist_allows(
+    async fn handle(&self, _server: Server, event: EventRef<'_, BlockPlaceEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
+        let location = block_location(
+            &player.world_name(),
+            data.block_pos.x,
+            data.block_pos.y,
+            data.block_pos.z,
+        );
+        let cancelled = !guard
+            .blacklist_allows(
                 &location,
                 &player,
                 BlacklistEventType::Place,
                 Target::Block {
-                    type_id: block_placed.clone(),
+                    type_id: data.block_placed.clone(),
                 },
             )
-            || !guard.check(&location, &player, &builtin::BLOCK_PLACE);
-        BlockPlaceEventData {
-            player: player.into_handle(),
-            block_placed,
-            block_placed_against,
-            block_pos,
-            can_build,
-            cancelled,
+            .await
+            || !guard
+                .check(
+                    &location,
+                    &player,
+                    &builtin::BLOCK_PLACE,
+                    "place that block",
+                )
+                .await;
+        data.player = player.into_handle();
+        if cancelled {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
@@ -343,97 +400,254 @@ impl EventHandler<BlockPlaceEvent> for OnBlockPlace {
 struct OnPlayerInteract;
 
 impl EventHandler<PlayerInteractEvent> for OnPlayerInteract {
-    fn handle(&self, _server: Server, event: PlayerInteractEventData) -> PlayerInteractEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let PlayerInteractEventData {
-            player: handle,
-            action,
-            clicked_pos,
-            block,
-            cancelled,
-        } = event;
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerInteractEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
         // Java handles spectators separately before the sneak/held-item branch.
-        let skip_region_use = if !cancelled
-            && matches!(
-                action,
-                pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock
-            )
-            && !matches!(
-                handle.get_gamemode(),
-                pumpkin_plugin_api::common::GameMode::Spectator
-            )
-            && handle.as_entity().is_sneaking()
-        {
-            skip_block_use_for_held_item(
+        let skip_region_use = matches!(
+            data.action,
+            pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock
+        ) && !matches!(
+            data.player.get_gamemode(),
+            pumpkin_plugin_api::common::GameMode::Spectator
+        ) && data.player.is_sneaking()
+            && skip_block_use_for_held_item(
                 true,
-                handle
+                data.player
                     .get_item_in_hand(pumpkin_plugin_api::common::Hand::Right)
                     .is_some(),
-                handle
+                data.player
                     .get_item_in_hand(pumpkin_plugin_api::common::Hand::Left)
                     .is_some(),
-            )
-        } else {
-            false
+            );
+        let held_item = match data.action {
+            pumpkin_plugin_api::events_wit::InteractAction::RightClickBlock
+                if !matches!(
+                    data.player.get_gamemode(),
+                    pumpkin_plugin_api::common::GameMode::Spectator
+                ) =>
+            {
+                match data.player.get_item_in_hand(data.hand) {
+                    Some(stack) => Some(stack.get_registry_key().await),
+                    None => None,
+                }
+            }
+            _ => None,
         };
-        let player = guard.player(handle);
+        let world = data.player.get_world();
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
         // Java uses the block that was clicked when the client sent one, and
         // falls back to the player's own position otherwise (air clicks).
-        let location = match clicked_pos {
+        let location = match data.clicked_pos {
             Some(pos) => block_location(&player.world_name(), pos.x, pos.y, pos.z),
             None => player.location(),
         };
-        let cancelled = cancelled
-            || !interaction_allowed(
-                &action,
-                &block,
-                skip_region_use,
-                || {
-                    guard.blacklist_allows(
+        let allowed = interaction_allowed(
+            &data.action,
+            &data.block,
+            skip_region_use,
+            async || {
+                guard
+                    .blacklist_allows(
                         &location,
                         &player,
                         BlacklistEventType::Interact,
                         Target::Block {
-                            type_id: block.clone(),
+                            type_id: data.block.clone(),
                         },
                     )
-                },
-                |flags| guard.check_flags(&location, &player, flags),
-            );
-        PlayerInteractEventData {
-            player: player.into_handle(),
-            action,
-            clicked_pos,
-            block,
-            cancelled,
+                    .await
+            },
+            async |flags| {
+                guard
+                    .check_flags(&location, &player, flags, use_what(flags))
+                    .await
+            },
+        )
+        .await
+            && match (
+                held_item
+                    .as_deref()
+                    .and_then(|item| held_item_use(item, &data.block)),
+                data.clicked_pos,
+                data.clicked_face,
+            ) {
+                (Some(usage), Some(clicked), Some(face)) => {
+                    let target = match usage.target {
+                        ItemTarget::Clicked => clicked,
+                        ItemTarget::PlacedUnlessWaterloggable if waterloggable(&world, clicked) => {
+                            clicked
+                        }
+                        ItemTarget::Placed | ItemTarget::PlacedUnlessWaterloggable => {
+                            relative(clicked, face)
+                        }
+                    };
+                    guard
+                        .check_flags(
+                            &block_location(&player.world_name(), target.x, target.y, target.z),
+                            &player,
+                            &usage.flags,
+                            usage.what,
+                        )
+                        .await
+                }
+                _ => true,
+            };
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
+    }
+}
+
+/// Where an item used on a block takes effect.
+#[derive(Debug, PartialEq, Eq)]
+enum ItemTarget {
+    Clicked,
+    /// The block against the clicked face.
+    Placed,
+    /// The clicked block if it can hold water, as for a bucket.
+    PlacedUnlessWaterloggable,
+}
+
+/// The region check for an item used on a block.
+struct ItemUse {
+    target: ItemTarget,
+    flags: Vec<Arc<dyn Flag>>,
+    what: &'static str,
+}
+
+/// Port of `EventAbstractionListener#handleBlockRightClick`, the bucket handler and the
+/// lighter path of `RegionProtectionListener#onPlaceBlock`, keyed by item.
+///
+/// Minecarts, boats, armor stands, end crystals and spawn eggs spawn an entity
+/// (`vehicle-place` for vehicles, `build` for the rest); filled buckets place their fluid;
+/// flint and steel and fire charges place fire, or light the clicked campfire or candle.
+fn held_item_use(item: &str, clicked: &str) -> Option<ItemUse> {
+    let item = item.strip_prefix("minecraft:").unwrap_or(item);
+    let clicked = clicked.strip_prefix("minecraft:").unwrap_or(clicked);
+    let (target, flags, what) = if item.ends_with("minecart") {
+        (
+            ItemTarget::Clicked,
+            vec![builtin::PLACE_VEHICLE.clone()],
+            "place vehicles",
+        )
+    } else if item.ends_with("_boat") || item.ends_with("_raft") {
+        (
+            ItemTarget::Placed,
+            vec![builtin::PLACE_VEHICLE.clone()],
+            "place vehicles",
+        )
+    } else if matches!(item, "armor_stand" | "end_crystal") || item.ends_with("_spawn_egg") {
+        (ItemTarget::Placed, Vec::new(), "place things")
+    } else if matches!(item, "flint_and_steel" | "fire_charge") {
+        if clicked == "tnt" {
+            return None;
+        }
+        let target = if clicked.contains("campfire") || clicked.contains("candle") {
+            ItemTarget::Clicked
+        } else {
+            ItemTarget::Placed
+        };
+        (
+            target,
+            vec![builtin::BLOCK_PLACE.clone(), builtin::LIGHTER.clone()],
+            "place fire",
+        )
+    } else if item.ends_with("_bucket") && item != "milk_bucket" {
+        (
+            ItemTarget::PlacedUnlessWaterloggable,
+            vec![builtin::BLOCK_PLACE.clone()],
+            "place that block",
+        )
+    } else {
+        return None;
+    };
+    Some(ItemUse {
+        target,
+        flags,
+        what,
+    })
+}
+
+fn relative(
+    pos: pumpkin_plugin_api::common::BlockPos,
+    face: pumpkin_plugin_api::BlockDirection,
+) -> pumpkin_plugin_api::common::BlockPos {
+    use pumpkin_plugin_api::BlockDirection as D;
+    let (x, y, z) = match face {
+        D::Down => (0, -1, 0),
+        D::Up => (0, 1, 0),
+        D::North => (0, 0, -1),
+        D::South => (0, 0, 1),
+        D::West => (-1, 0, 0),
+        D::East => (1, 0, 0),
+    };
+    pumpkin_plugin_api::common::BlockPos {
+        x: pos.x + x,
+        y: pos.y + y,
+        z: pos.z + z,
+    }
+}
+
+/// Whether the block at `pos` has a `waterlogged` property.
+fn waterloggable(
+    world: &pumpkin_plugin_api::World,
+    pos: pumpkin_plugin_api::common::BlockPos,
+) -> bool {
+    pumpkin_plugin_api::world::block_state_to_info(world.get_block_state_id(pos)).is_some_and(
+        |info| {
+            info.properties
+                .iter()
+                .any(|(name, _)| name == "waterlogged")
+        },
+    )
+}
+
+/// What `RegionProtectionListener#onUseBlock` says was refused, from the flags it tested.
+fn use_what(flags: &[Arc<dyn Flag>]) -> &'static str {
+    match flags.last().map(|flag| flag.name()) {
+        Some("chest-access") => "open that",
+        Some("sleep") => "sleep",
+        Some("respawn-anchors") => "use anchors",
+        Some("tnt") => "use explosives",
+        _ => "use that",
     }
 }
 
 /// Blacklist checks apply to every right-clicked block, independently of the
 /// smaller set of blocks whose region-use semantics we can classify.
-fn interaction_allowed(
+async fn interaction_allowed(
     action: &pumpkin_plugin_api::events_wit::InteractAction,
     block: &str,
     skip_region_use: bool,
-    blacklist_check: impl FnOnce() -> bool,
-    region_check: impl FnOnce(&[Arc<dyn Flag>]) -> bool,
+    blacklist_check: impl AsyncFnOnce() -> bool,
+    region_check: impl AsyncFnOnce(&[Arc<dyn Flag>]) -> bool,
 ) -> bool {
     use pumpkin_plugin_api::events_wit::InteractAction;
     if !matches!(action, InteractAction::RightClickBlock) {
         return true;
     }
-    blacklist_check()
-        && (skip_region_use
-            || interaction_flags(action, block).is_none_or(|flags| region_check(&flags)))
+    if !blacklist_check().await {
+        return false;
+    }
+    if !skip_region_use && let Some(flags) = interaction_flags(action, block) {
+        return region_check(&flags).await;
+    }
+    true
 }
 
 fn skip_block_use_for_held_item(sneaking: bool, main_hand: bool, off_hand: bool) -> bool {
     sneaking && (main_hand || off_hand)
 }
 
-fn interaction_flags(
+pub(crate) fn interaction_flags(
     action: &pumpkin_plugin_api::events_wit::InteractAction,
     block: &str,
 ) -> Option<Vec<Arc<dyn Flag>>> {
@@ -442,73 +656,252 @@ fn interaction_flags(
         return None;
     }
     let name = block.strip_prefix("minecraft:").unwrap_or(block);
-    if matches!(
+    if !modified_on_right_click(name) {
+        return None;
+    }
+    Some(if considered_building_if_used(name) {
+        Vec::new()
+    } else if inventory_block(name) {
+        vec![builtin::CHEST_ACCESS.clone()]
+    } else if is_anvil(name) {
+        vec![builtin::USE_ANVIL.clone()]
+    } else if name.ends_with("_bed") {
+        vec![builtin::INTERACT.clone(), builtin::SLEEP.clone()]
+    } else if name == "respawn_anchor" {
+        vec![builtin::INTERACT.clone(), builtin::RESPAWN_ANCHORS.clone()]
+    } else if name == "tnt" {
+        vec![builtin::INTERACT.clone(), builtin::TNT.clone()]
+    } else if use_flag_applicable(name) {
+        vec![builtin::INTERACT.clone(), builtin::USE.clone()]
+    } else {
+        vec![builtin::INTERACT.clone()]
+    })
+}
+
+/// The blocks Java's `Materials` marks `MODIFIED_ON_RIGHT`, directly or by tag.
+///
+/// Java also treats a block missing from its material table as modified; the table is
+/// not ported, so only these blocks are checked when right-clicked.
+fn modified_on_right_click(name: &str) -> bool {
+    matches!(
+        name,
+        "dispenser"
+            | "note_block"
+            | "tnt"
+            | "bookshelf"
+            | "spawner"
+            | "chest"
+            | "redstone_wire"
+            | "furnace"
+            | "lever"
+            | "jukebox"
+            | "cake"
+            | "repeater"
+            | "enchanting_table"
+            | "brewing_stand"
+            | "dragon_egg"
+            | "command_block"
+            | "beacon"
+            | "anvil"
+            | "chipped_anvil"
+            | "damaged_anvil"
+            | "trapped_chest"
+            | "comparator"
+            | "daylight_detector"
+            | "hopper"
+            | "dropper"
+            | "structure_block"
+            | "repeating_command_block"
+            | "chain_command_block"
+            | "barrel"
+            | "bell"
+            | "blast_furnace"
+            | "campfire"
+            | "composter"
+            | "jigsaw"
+            | "smoker"
+            | "sweet_berry_bush"
+            | "beehive"
+            | "bee_nest"
+            | "respawn_anchor"
+            | "soul_campfire"
+            | "light"
+            | "cave_vines"
+            | "cave_vines_plant"
+            | "chiseled_bookshelf"
+            | "decorated_pot"
+            | "vault"
+            | "test_block"
+            | "test_instance_block"
+            | "flower_pot"
+            | "candle"
+            | "candle_cake"
+            | "cauldron"
+            | "water_cauldron"
+            | "lava_cauldron"
+            | "powder_snow_cauldron"
+    ) || name.ends_with("shulker_box")
+        || name.ends_with("_button")
+        || name.starts_with("potted_")
+        || name.ends_with("_bed")
+        || name.ends_with("_fence_gate")
+        || name.ends_with("_candle")
+        || name.ends_with("_candle_cake")
+        || name.ends_with("copper_chest")
+        || name.ends_with("copper_golem_statue")
+        || wooden_shelf(name)
+        || name.ends_with("_door")
+        || name.ends_with("_trapdoor")
+}
+
+/// `Tag.WOODEN_SHELVES`: the wood-type shelves, not the iron or copper ones.
+fn wooden_shelf(name: &str) -> bool {
+    name.strip_suffix("_shelf").is_some_and(|wood| {
+        matches!(
+            wood,
+            "oak"
+                | "spruce"
+                | "birch"
+                | "jungle"
+                | "acacia"
+                | "dark_oak"
+                | "mangrove"
+                | "cherry"
+                | "pale_oak"
+                | "bamboo"
+                | "crimson"
+                | "warped"
+        )
+    })
+}
+
+/// `Materials#isConsideredBuildingIfUsed`, for the blocks a right click can reach.
+fn considered_building_if_used(name: &str) -> bool {
+    matches!(
+        name,
+        "repeater" | "comparator" | "cake" | "dragon_egg" | "flower_pot" | "candle" | "candle_cake"
+    ) || name.starts_with("potted_")
+        || name.ends_with("_candle")
+        || name.ends_with("_candle_cake")
+}
+
+/// `Materials#isInventoryBlock`.
+fn is_anvil(name: &str) -> bool {
+    matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil")
+}
+
+fn inventory_block(name: &str) -> bool {
+    matches!(
         name,
         "chest"
-            | "trapped_chest"
-            | "ender_chest"
-            | "barrel"
-            | "hopper"
+            | "jukebox"
             | "dispenser"
-            | "dropper"
             | "furnace"
+            | "brewing_stand"
+            | "trapped_chest"
+            | "hopper"
+            | "dropper"
+            | "barrel"
             | "blast_furnace"
             | "smoker"
-            | "brewing_stand"
-    ) || name.ends_with("shulker_box")
-    {
-        Some(vec![builtin::CHEST_ACCESS.clone()])
-    } else if matches!(name, "anvil" | "chipped_anvil" | "damaged_anvil") {
-        Some(vec![builtin::USE_ANVIL.clone()])
-    } else if name == "respawn_anchor" {
-        Some(vec![
-            builtin::INTERACT.clone(),
-            builtin::RESPAWN_ANCHORS.clone(),
-        ])
-    } else if name == "tnt" {
-        Some(vec![builtin::INTERACT.clone(), builtin::TNT.clone()])
-    } else if matches!(
-        name,
-        "lever" | "stone_button" | "polished_blackstone_button" | "note_block" | "bell"
-    ) || name.ends_with("_button")
+            | "chiseled_bookshelf"
+            | "crafter"
+            | "decorated_pot"
+    ) || wooden_shelf(name)
+        || name.ends_with("copper_chest")
+        || name.ends_with("shulker_box")
+}
+
+/// `Materials#isUseFlagApplicable`.
+fn use_flag_applicable(name: &str) -> bool {
+    name.ends_with("_button")
         || name.ends_with("_door")
         || name.ends_with("_trapdoor")
         || name.ends_with("_fence_gate")
-    {
-        Some(vec![builtin::INTERACT.clone(), builtin::USE.clone()])
-    } else {
-        None
+        || name.ends_with("_pressure_plate")
+        || matches!(
+            name,
+            "lever"
+                | "lectern"
+                | "enchanting_table"
+                | "bell"
+                | "loom"
+                | "cartography_table"
+                | "stonecutter"
+                | "grindstone"
+                | "vault"
+        )
+}
+
+/// Both Java and Bedrock can open a container without a right-click callback.
+struct OnInventoryOpen;
+
+impl EventHandler<InventoryOpenEvent> for OnInventoryOpen {
+    async fn handle(&self, _server: Server, event: EventRef<'_, InventoryOpenEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        let Some(pos) = data.block_pos else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let block = data.target_world.get_block(pos).name;
+        let name = block.strip_prefix("minecraft:").unwrap_or(&block);
+        let flag = if is_anvil(name) {
+            &builtin::USE_ANVIL
+        } else if inventory_block(name) {
+            &builtin::CHEST_ACCESS
+        } else {
+            return;
+        };
+        let location = block_location(
+            &crate::player::world_resource_name(&data.target_world),
+            pos.x,
+            pos.y,
+            pos.z,
+        );
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
+        if !guard.check(&location, &player, flag, "open that").await {
+            data.player = player.into_handle();
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
 struct OnPlayerDropItem;
 
 impl EventHandler<PlayerDropItemEvent> for OnPlayerDropItem {
-    fn handle(&self, _server: Server, event: PlayerDropItemEventData) -> PlayerDropItemEventData {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerDropItemEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
         let guard = Guard::new(&crate::platform());
-        let PlayerDropItemEventData {
-            player: handle,
-            item_name,
-            count,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
+        let player = guard.player(data.player);
         let location = player.location();
-        let cancelled = cancelled
-            || !guard.blacklist_allows(
+        let cancelled = !guard
+            .blacklist_allows(
                 &location,
                 &player,
                 BlacklistEventType::Drop,
                 Target::Item {
-                    type_id: item_name.clone(),
+                    type_id: data.item_name.clone(),
                 },
             )
-            || !guard.check(&location, &player, &builtin::ITEM_DROP);
-        PlayerDropItemEventData {
-            player: player.into_handle(),
-            item_name,
-            count,
-            cancelled,
+            .await
+            || !guard
+                .check(&location, &player, &builtin::ITEM_DROP, "drop items")
+                .await;
+        data.player = player.into_handle();
+        if cancelled {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
@@ -517,31 +910,25 @@ impl EventHandler<PlayerDropItemEvent> for OnPlayerDropItem {
 struct OnPlayerChat;
 
 impl EventHandler<PlayerChatEvent> for OnPlayerChat {
-    fn handle(&self, _server: Server, event: PlayerChatEventData) -> PlayerChatEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let PlayerChatEventData {
-            player: handle,
-            message,
-            recipients,
-            signature,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerChatEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
         let location = player.location();
         let regions = guard.regions(&location);
-        let cancelled = if !cancelled && !chat_allowed(regions.as_ref(), Some(&subject(&player))) {
-            guard.deny_with(&location, &player, "chat");
-            true
-        } else {
-            cancelled
-        };
-        PlayerChatEventData {
-            player: player.into_handle(),
-            message,
-            recipients,
-            signature,
-            cancelled,
+        let allowed = chat_allowed(regions.as_ref(), Some(&subject(&player)));
+        if !allowed {
+            guard.send_deny_message(&location, &player, "chat");
+        }
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
@@ -560,22 +947,18 @@ fn command_allowed(filter: &CommandFilter, command: &str, bypass: bool) -> bool 
 /// Not a plain flag test: WorldGuard resolves `allowed-commands` and
 /// `blocked-commands` into a [`CommandFilter`] and asks whether the command
 /// survives. A permitted command short-circuits before any other check.
-struct OnPlayerCommandSend;
+struct OnPlayerCommandPreprocess;
 
-impl EventHandler<PlayerCommandSendEvent> for OnPlayerCommandSend {
-    fn handle(
-        &self,
-        _server: Server,
-        event: PlayerCommandSendEventData,
-    ) -> PlayerCommandSendEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let PlayerCommandSendEventData {
-            player: handle,
-            command,
-            mut cancelled,
-        } = event;
-        let player = guard.player(handle);
+impl EventHandler<PlayerCommandPreprocessEvent> for OnPlayerCommandPreprocess {
+    async fn handle(&self, _server: Server, event: EventRef<'_, PlayerCommandPreprocessEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
         let location = player.location();
         let set = guard.regions(&location);
         let subject = subject(&player as &dyn LocalPlayer);
@@ -586,67 +969,67 @@ impl EventHandler<PlayerCommandSendEvent> for OnPlayerCommandSend {
         );
 
         // `CommandFilter#test` returns true when the command is allowed.
-        if !cancelled
-            && !command_allowed(
-                &filter,
-                &command,
-                guard.has_bypass(&player, &location.extent),
-            )
-        {
-            guard.deny(&player, &location);
-            cancelled = true;
+        let allowed =
+            command_allowed(&filter, &data.command, false) || guard.has_bypass(&player).await;
+        if !allowed {
+            // Java's `"use " + event.getMessage()`, whose message keeps the slash.
+            guard.send_deny_message(&location, &player, &format!("use /{}", data.command));
         }
-        PlayerCommandSendEventData {
-            player: player.into_handle(),
-            command,
-            cancelled,
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
 
-/// Port of `RegionEventsListener#onSignChange`.
-///
-/// A sign is governed by `use`, not by a dedicated flag: the player is
-/// interacting with the block.
+/// Port of `EventAbstractionListener#onSignChange`, which Java treats as placing the sign
+/// block again: `block-place`, not `use`.
 struct OnSignChange;
 
 impl EventHandler<SignChangeEvent> for OnSignChange {
-    fn handle(&self, _server: Server, event: SignChangeEventData) -> SignChangeEventData {
-        let platform = crate::platform();
-        let guard = Guard::new(&platform);
-        let SignChangeEventData {
-            player: handle,
-            block_pos,
-            lines,
-            cancelled,
-        } = event;
-        let player = guard.player(handle);
-        let location = block_location(&player.world_name(), block_pos.x, block_pos.y, block_pos.z);
-        let cancelled = cancelled || !guard.check(&location, &player, &builtin::USE);
-        SignChangeEventData {
-            player: player.into_handle(),
-            block_pos,
-            lines,
-            cancelled,
+    async fn handle(&self, _server: Server, event: EventRef<'_, SignChangeEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let player = guard.player(data.player);
+        let location = block_location(
+            &crate::player::world_resource_name(&data.target_world),
+            data.block_pos.x,
+            data.block_pos.y,
+            data.block_pos.z,
+        );
+        let allowed = guard
+            .check(
+                &location,
+                &player,
+                &builtin::BLOCK_PLACE,
+                "place that block",
+            )
+            .await;
+        data.player = player.into_handle();
+        if !allowed {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
     }
 }
 
-/// Port of `EntitySpawnListener#onEntitySpawn`.
-///
-/// The type is a numeric ID, and there is no creature classification or reason.
-struct OnEntitySpawn;
-
-impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
-    fn handle(&self, _server: Server, event: EntitySpawnEventData) -> EntitySpawnEventData {
-        event
-    }
+/// Whether `entity_type` is in a configured list such as `mobs.block-creature-spawn`.
+fn spawn_denied_by_names(names: &[String], entity_type: &str) -> bool {
+    let entity_type = entity_type
+        .strip_prefix("minecraft:")
+        .unwrap_or(entity_type);
+    names.iter().any(|name| {
+        name.strip_prefix("minecraft:")
+            .unwrap_or(name)
+            .eq_ignore_ascii_case(entity_type)
+    })
 }
-
-// The generic spawn event supplies a numeric type ID, not a registry name or
-// creature classification. The separate creature event supplies both a name
-// and world, although on this host it only fires for egg/bucket spawn paths.
-struct OnCreatureSpawn;
 
 fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
     let entity_type = entity_type
@@ -665,163 +1048,462 @@ fn spawn_denied_by_list(value: Option<FlagValue>, entity_type: &str) -> bool {
         .unwrap_or(false)
 }
 
-impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
-    fn handle(&self, _server: Server, mut event: CreatureSpawnEventData) -> CreatureSpawnEventData {
+/// Mobs the host also inserts through the generic spawn callback after it has
+/// already committed a change it does not undo on cancellation.
+///
+/// Pumpkin 6f6321a's `convert_to` removes the original mob whether or not the
+/// converted one was inserted, and golem and wither patterns are cleared before
+/// their spawn. The callback carries no reason, so cancelling one of these types
+/// there would delete a mob or consume the materials. Spawn eggs and buckets of
+/// these types are still checked through `CreatureSpawnEvent`.
+fn cancelling_spawn_loses_data(kind: &str) -> bool {
+    matches!(
+        kind,
+        // Conversion results.
+        "witch"
+            | "frog"
+            | "zombified_piglin"
+            | "cow"
+            | "villager"
+            | "zombie_villager"
+            | "stray"
+            | "drowned"
+            | "zombie"
+            | "frostbite"
+            // Built from block patterns.
+            | "iron_golem"
+            | "snow_golem"
+            | "copper_golem"
+            | "wither"
+    )
+}
+
+/// Mob IDs from Pumpkin 6f6321a's assets/entities.json, where `mob` is true.
+/// The generic spawn callback serializes the numeric registry ID as text.
+fn spawned_mob_name(host_type: &str) -> Option<&'static str> {
+    Some(match host_type.parse::<u16>().ok()? {
+        2 => "allay",
+        4 => "armadillo",
+        7 => "axolotl",
+        10 => "bat",
+        11 => "bee",
+        14 => "blaze",
+        16 => "bogged",
+        17 => "breeze",
+        19 => "camel",
+        20 => "camel_husk",
+        21 => "cat",
+        22 => "cave_spider",
+        26 => "chicken",
+        27 => "cod",
+        28 => "copper_golem",
+        30 => "cow",
+        31 => "creaking",
+        32 => "creeper",
+        36 => "dolphin",
+        37 => "donkey",
+        39 => "drowned",
+        41 => "elder_guardian",
+        42 => "enderman",
+        43 => "endermite",
+        44 => "ender_dragon",
+        47 => "evoker",
+        55 => "fox",
+        56 => "frog",
+        57 => "frostbite",
+        59 => "ghast",
+        60 => "happy_ghast",
+        61 => "giant",
+        63 => "glow_squid",
+        64 => "goat",
+        65 => "guardian",
+        66 => "hoglin",
+        68 => "horse",
+        69 => "husk",
+        71 => "illusioner",
+        73 => "iron_golem",
+        81 => "llama",
+        83 => "magma_cube",
+        89 => "mooshroom",
+        90 => "mule",
+        91 => "nautilus",
+        94 => "ocelot",
+        99 => "panda",
+        100 => "parched",
+        101 => "parrot",
+        102 => "phantom",
+        103 => "pig",
+        104 => "piglin",
+        105 => "piglin_brute",
+        106 => "pillager",
+        107 => "polar_bear",
+        112 => "pufferfish",
+        113 => "rabbit",
+        114 => "ravager",
+        115 => "salmon",
+        116 => "sheep",
+        117 => "shulker",
+        119 => "silverfish",
+        120 => "skeleton",
+        121 => "skeleton_horse",
+        122 => "slime",
+        124 => "sniffer",
+        126 => "snow_golem",
+        129 => "spider",
+        132 => "squid",
+        133 => "stray",
+        134 => "strider",
+        135 => "sulfur_cube",
+        136 => "tadpole",
+        140 => "trader_llama",
+        142 => "tropical_fish",
+        143 => "turtle",
+        144 => "vex",
+        145 => "villager",
+        146 => "vindicator",
+        147 => "wandering_trader",
+        148 => "warden",
+        150 => "witch",
+        151 => "wither",
+        152 => "wither_skeleton",
+        154 => "wolf",
+        155 => "zoglin",
+        156 => "zombie",
+        157 => "zombie_horse",
+        158 => "zombie_nautilus",
+        159 => "zombie_villager",
+        160 => "zombified_piglin",
+        _ => return None,
+    })
+}
+
+fn creature_spawn_denied(guard: &Guard, location: &Location, entity_type: &str) -> bool {
+    let config = guard.world_config(&location.extent);
+    let use_spawn_event = guard
+        .config
+        .global()
+        .read_boolean("regions.use-creature-spawn-event", true);
+    spawn_denied_by_names(&config.block_creature_spawn, entity_type)
+        || (config.use_regions && use_spawn_event && {
+            let regions = guard.regions(location);
+            !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
+                || spawn_denied_by_list(
+                    regions.query_value(None, &builtin::DENY_SPAWN),
+                    entity_type,
+                )
+        })
+}
+
+fn lightning_spawn_denied(
+    guard: &Guard,
+    world: &pumpkin_plugin_api::World,
+    location: &Location,
+) -> bool {
+    let config = guard.world_config(&location.extent);
+    if !config.disallowed_lightning_blocks.is_empty() {
+        use pumpkin_plugin_api::common::BlockPos;
+        let point = location.to_block_point();
+        let mut pos = BlockPos {
+            x: point.x(),
+            y: point.y(),
+            z: point.z(),
+        };
+        let mut block = world.get_block(pos).name;
+        if block == "air" || block == "minecraft:air" {
+            pos.y = pos.y.saturating_sub(1);
+            block = world.get_block(pos).name;
+        }
+        if spawn_denied_by_names(&config.disallowed_lightning_blocks, &block) {
+            return true;
+        }
+    }
+    config.use_regions && !guard.state_allows(location, &builtin::LIGHTNING)
+}
+
+struct OnEntitySpawn;
+
+impl EventHandler<EntitySpawnEvent> for OnEntitySpawn {
+    async fn handle(&self, _server: Server, event: EventRef<'_, EntitySpawnEvent>) {
+        // Both scripted and weather-driven lightning pass through this world-aware hook.
+        const LIGHTNING_TYPE_ID: &str = "80";
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled {
+            return;
+        }
+        crate::explosion::remember_spawned_tnt(&data.entity_type, data.entity_id);
+        let mob = spawned_mob_name(&data.entity_type);
+        if data.entity_type != LIGHTNING_TYPE_ID && mob.is_none() {
+            return;
+        }
+
         let guard = Guard::new(&crate::platform());
-        let (x, y, z) = event.position;
+        let (x, y, z) = data.position;
         let location = Location::new(
-            crate::player::world_resource_name(&event.target_world),
+            crate::player::world_resource_name(&data.target_world),
             x,
             y,
             z,
         );
-        let regions = guard.regions(&location);
-        if !regions.test_state(None, std::slice::from_ref(&*builtin::MOB_SPAWNING))
-            || spawn_denied_by_list(
-                regions.query_value(None, &builtin::DENY_SPAWN),
-                &event.entity_type,
-            )
-        {
-            event.cancelled = true;
+        let denied = match mob {
+            Some(kind) if cancelling_spawn_loses_data(kind) => false,
+            Some(kind) => creature_spawn_denied(&guard, &location, kind),
+            None => lightning_spawn_denied(&guard, &data.target_world, &location),
+        };
+        if denied {
+            data.cancelled = true;
+            let _ = event.set(data);
         }
-        event
+    }
+}
+
+// The creature event covers eggs and buckets before they reach the generic spawn callback.
+struct OnCreatureSpawn;
+
+impl EventHandler<CreatureSpawnEvent> for OnCreatureSpawn {
+    async fn handle(&self, _server: Server, event: EventRef<'_, CreatureSpawnEvent>) {
+        let Ok(mut data) = event.get() else {
+            return;
+        };
+        if data.cancelled || data.entity_type.ends_with("armor_stand") {
+            return;
+        }
+        let guard = Guard::new(&crate::platform());
+        let (x, y, z) = data.position;
+        let location = Location::new(
+            crate::player::world_resource_name(&data.target_world),
+            x,
+            y,
+            z,
+        );
+        if creature_spawn_denied(&guard, &location, &data.entity_type) {
+            data.cancelled = true;
+            let _ = event.set(data);
+        }
     }
 }
 
 /// Register every listener, in the Java declaration order.
 pub fn register_all(context: &Context) {
+    let optional_flags = crate::platform().optional_flags();
     crate::damage::register(context);
-    let _ = context.register_event_handler::<PlayerDropItemEvent, _>(
+    crate::explosion::register(context);
+    crate::pistons::register(context);
+    crate::entities::register(context, optional_flags.ride);
+    context.register_event_handler::<InventoryOpenEvent, _>(
+        OnInventoryOpen,
+        EventPriority::High,
+        true,
+    );
+    context.register_event_handler::<PlayerDropItemEvent, _>(
         OnPlayerDropItem,
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::entity::entity_damage::EntityDamageEvent,
-        _,
-    >(crate::damage::OnEntityDamage, EventPriority::High, true);
-    let _ = context.register_event_handler::<BlockBreakEvent, _>(
-        OnBlockBreak,
+    context.register_event_handler::<pumpkin_plugin_api::events::EntityDamageEvent, _>(
+        crate::damage::OnEntityDamage,
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<BlockPlaceEvent, _>(
-        OnBlockPlace,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<PlayerInteractEvent, _>(
+    context.register_event_handler::<BlockBreakEvent, _>(OnBlockBreak, EventPriority::High, true);
+    context.register_event_handler::<BlockPlaceEvent, _>(OnBlockPlace, EventPriority::High, true);
+    context.register_event_handler::<PlayerInteractEvent, _>(
         OnPlayerInteract,
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<PlayerChatEvent, _>(
-        OnPlayerChat,
+    context.register_event_handler::<PlayerChatEvent, _>(OnPlayerChat, EventPriority::High, true);
+    context.register_event_handler::<PlayerCommandPreprocessEvent, _>(
+        OnPlayerCommandPreprocess,
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<PlayerCommandSendEvent, _>(
-        OnPlayerCommandSend,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<BlockBurnEvent, _>(
-        crate::nature::OnBlockBurn,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<SignChangeEvent, _>(
-        OnSignChange,
-        EventPriority::High,
-        true,
-    );
+    context.register_event_handler::<SignChangeEvent, _>(OnSignChange, EventPriority::High, true);
 
     // Spawn exceptions still need information absent from this event's payload.
-    let _ = context.register_event_handler::<EntitySpawnEvent, _>(
-        OnEntitySpawn,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<CreatureSpawnEvent, _>(
+    context.register_event_handler::<EntitySpawnEvent, _>(OnEntitySpawn, EventPriority::High, true);
+    context.register_event_handler::<CreatureSpawnEvent, _>(
         OnCreatureSpawn,
         EventPriority::High,
         true,
     );
 
-    // `pvp`. The old comment here claimed the host exposes no way to reach a player by
-    // entity id, which was wrong: `player.as-entity()` carries the numeric id the event
-    // holds. See [`crate::damage`].
-    let _ = context.register_event_handler::<EntityDamageByEntityEvent, _>(
+    // `pvp`. `player.as-entity()` carries the numeric id the event holds.
+    // See [`crate::damage`].
+    context.register_event_handler::<pumpkin_plugin_api::events::EntityDamageByEntityEvent, _>(
         crate::damage::OnEntityDamageByEntity,
         EventPriority::High,
         true,
     );
 
     // `fall-damage`, and the bed branch of the interact listener as `sleep`.
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::entity::entity_damage_by_block::EntityDamageByBlockEvent,
-        _,
-    >(
+    context.register_event_handler::<pumpkin_plugin_api::events::EntityDamageByBlockEvent, _>(
         crate::damage::OnEntityDamageByBlock,
         EventPriority::High,
         true,
     );
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::player::player_bed::PlayerBedEnterEvent,
-        _,
-    >(
+    context.register_event_handler::<pumpkin_plugin_api::events::PlayerBedEnterEvent, _>(
         crate::damage::OnPlayerBedEnter,
         EventPriority::High,
         true,
     );
 
-    // Only register nature paths with usable world and cause information.
-    let _ = context
-        .register_event_handler::<pumpkin_plugin_api::events::block::block_form::BlockFormEvent, _>(
-            crate::nature::OnBlockForm,
-            EventPriority::High,
-            true,
-        );
-    let _ = context
-        .register_event_handler::<pumpkin_plugin_api::events::block::block_grow::BlockGrowEvent, _>(
-            crate::nature::OnBlockGrow,
-            EventPriority::High,
-            true,
-        );
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::block::block_spread::BlockSpreadEvent,
-        _,
-    >(
-        crate::nature::OnBlockSpread,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::block::leaves_decay::LeavesDecayEvent,
-        _,
-    >(
-        crate::nature::OnLeavesDecay,
-        EventPriority::High,
-        true,
-    );
-    let _ = context.register_event_handler::<
-        pumpkin_plugin_api::events::block::moisture_change::MoistureChangeEvent,
-        _,
-    >(
-        crate::nature::OnMoistureChange,
-        EventPriority::High,
-        true,
-    );
+    crate::nature::register(context, optional_flags.snowman_trails);
 }
 
 #[cfg(test)]
 mod event_tests {
+    fn interaction_allowed(
+        action: &pumpkin_plugin_api::events_wit::InteractAction,
+        block: &str,
+        skip_region_use: bool,
+        blacklist_check: impl FnOnce() -> bool,
+        region_check: impl FnOnce(&[Arc<dyn wg_core::protection::flags::Flag>]) -> bool,
+    ) -> bool {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+        let mut check = std::pin::pin!(super::interaction_allowed(
+            action,
+            block,
+            skip_region_use,
+            async move || blacklist_check(),
+            async move |flags| region_check(flags),
+        ));
+        match check.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(allowed) => allowed,
+            Poll::Pending => panic!("test interaction checks should complete immediately"),
+        }
+    }
+
     use super::*;
     use pumpkin_plugin_api::events_wit::InteractAction::*;
     use wg_core::protection::RegionResultSet;
     use wg_core::protection::flags::value::State;
     use wg_core::protection::regions::ProtectedRegion;
     use wg_core::util::vector::BlockVector3;
+
+    #[test]
+    fn generic_spawn_ids_identify_mobs_without_catching_non_creatures() {
+        assert_eq!(spawned_mob_name("103"), Some("pig"));
+        assert_eq!(spawned_mob_name("156"), Some("zombie"));
+        assert_eq!(spawned_mob_name("5"), None);
+        assert_eq!(spawned_mob_name("80"), None);
+        assert_eq!(spawned_mob_name("138"), None);
+        assert_eq!(spawned_mob_name("minecraft:pig"), None);
+    }
+
+    #[test]
+    fn generic_spawns_that_follow_a_committed_change_are_never_cancelled() {
+        for id in [
+            "150", "56", "160", "30", "145", "159", "133", "39", "156", "57",
+        ] {
+            let kind = spawned_mob_name(id).unwrap();
+            assert!(
+                cancelling_spawn_loses_data(kind),
+                "conversion result {kind}"
+            );
+        }
+        for id in ["73", "126", "28", "151"] {
+            let kind = spawned_mob_name(id).unwrap();
+            assert!(cancelling_spawn_loses_data(kind), "built mob {kind}");
+        }
+        assert!(!cancelling_spawn_loses_data("pig"));
+        assert!(!cancelling_spawn_loses_data("creeper"));
+        assert!(!cancelling_spawn_loses_data("skeleton"));
+    }
+
+    #[test]
+    fn right_clicked_blocks_follow_javas_material_classes() {
+        let names = |block| {
+            interaction_flags(&RightClickBlock, block).map(|flags| {
+                flags
+                    .iter()
+                    .map(|flag| flag.name().to_string())
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert_eq!(names("minecraft:repeater"), Some(vec![]));
+        assert_eq!(names("potted_poppy"), Some(vec![]));
+        assert_eq!(names("oak_shelf"), Some(vec!["chest-access".into()]));
+        assert_eq!(
+            names("waxed_copper_chest"),
+            Some(vec!["chest-access".into()])
+        );
+        assert_eq!(
+            names("red_bed"),
+            Some(vec!["interact".into(), "sleep".into()])
+        );
+        assert_eq!(names("bell"), Some(vec!["interact".into(), "use".into()]));
+        assert_eq!(names("note_block"), Some(vec!["interact".into()]));
+        assert_eq!(names("water_cauldron"), Some(vec!["interact".into()]));
+        // Java's material table marks these as unchanged by a right click.
+        for block in [
+            "ender_chest",
+            "crafting_table",
+            "lectern",
+            "crafter",
+            "stone",
+        ] {
+            assert_eq!(names(block), None, "{block}");
+        }
+    }
+
+    #[test]
+    fn held_items_check_the_block_they_act_on() {
+        let flags = |usage: ItemUse| {
+            usage
+                .flags
+                .iter()
+                .map(|flag| flag.name().to_string())
+                .collect::<Vec<_>>()
+        };
+        let minecart = held_item_use("minecraft:hopper_minecart", "rail").unwrap();
+        assert_eq!(minecart.target, ItemTarget::Clicked);
+        assert_eq!(flags(minecart), ["vehicle-place"]);
+        let boat = held_item_use("minecraft:oak_boat", "stone").unwrap();
+        assert_eq!(boat.target, ItemTarget::Placed);
+        assert_eq!(flags(boat), ["vehicle-place"]);
+        assert!(flags(held_item_use("zombie_spawn_egg", "stone").unwrap()).is_empty());
+        let fire = held_item_use("flint_and_steel", "stone").unwrap();
+        assert_eq!(fire.target, ItemTarget::Placed);
+        assert_eq!(flags(fire), ["block-place", "lighter"]);
+        assert_eq!(
+            held_item_use("fire_charge", "soul_campfire")
+                .unwrap()
+                .target,
+            ItemTarget::Clicked
+        );
+        assert!(held_item_use("flint_and_steel", "tnt").is_none());
+        assert_eq!(
+            held_item_use("minecraft:lava_bucket", "stone")
+                .unwrap()
+                .target,
+            ItemTarget::PlacedUnlessWaterloggable
+        );
+        assert!(held_item_use("milk_bucket", "stone").is_none());
+        assert!(held_item_use("bucket", "water").is_none());
+        assert!(held_item_use("diamond_sword", "stone").is_none());
+    }
+
+    #[test]
+    fn deny_messages_are_rate_limited_per_player() {
+        let start = std::time::Instant::now();
+        let (alice, bob) = (uuid::Uuid::from_u128(1), uuid::Uuid::from_u128(2));
+        assert!(deny_message_due(alice, start));
+        assert!(!deny_message_due(alice, start + LAST_MESSAGE_DELAY / 2));
+        assert!(deny_message_due(bob, start + LAST_MESSAGE_DELAY / 2));
+        assert!(deny_message_due(alice, start + LAST_MESSAGE_DELAY));
+    }
+
+    #[test]
+    fn use_denials_name_what_was_refused_as_java_does() {
+        let what = |block| use_what(&interaction_flags(&RightClickBlock, block).unwrap());
+        assert_eq!(what("chest"), "open that");
+        assert_eq!(what("respawn_anchor"), "use anchors");
+        assert_eq!(what("tnt"), "use explosives");
+        assert_eq!(what("oak_door"), "use that");
+    }
 
     #[test]
     fn command_filter_uses_client_payload_with_one_restored_slash() {
@@ -981,6 +1663,15 @@ mod event_tests {
         assert!(set.test_state(None, &door));
         region.set_flag(&builtin::USE_ANVIL, Some(FlagValue::State(State::Deny)));
         assert!(!set.test_state(None, &anvil));
+    }
+
+    #[test]
+    fn configured_spawn_blocks_match_with_or_without_a_namespace() {
+        let names = vec!["minecraft:creeper".to_string(), "Zombie".to_string()];
+        assert!(spawn_denied_by_names(&names, "creeper"));
+        assert!(spawn_denied_by_names(&names, "minecraft:zombie"));
+        assert!(!spawn_denied_by_names(&names, "pig"));
+        assert!(!spawn_denied_by_names(&[], "pig"));
     }
 
     #[test]

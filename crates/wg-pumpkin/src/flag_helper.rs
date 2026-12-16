@@ -16,6 +16,7 @@ pub struct FlagHelper<'a> {
     pub registry: &'a dyn FlagRegistry,
     pub mono_space: bool,
     pub spawn_overlap: bool,
+    pub optional_flags: crate::capabilities::OptionalFlags,
     pub may_set: &'a dyn Fn(&dyn Flag) -> bool,
     pub may_set_value: &'a dyn Fn(&dyn Flag, Option<&str>) -> bool,
 }
@@ -118,8 +119,8 @@ impl FlagHelper<'_> {
         } else {
             Color::Gold
         };
-        let coverage = crate::capabilities::coverage(flag.name());
-        let unsupported = crate::capabilities::unsupported_reason(flag.name());
+        let coverage = self.optional_flags.coverage(flag.name());
+        let unsupported = self.optional_flags.unsupported_reason(flag.name());
         let label = match &coverage {
             Some(coverage) => format!("{} [{}]", flag.name(), coverage.label()),
             None => flag.name().to_string(),
@@ -206,9 +207,7 @@ impl FlagHelper<'_> {
                 );
                 let mut hover = Vec::new();
                 if let Some(reason) = unsupported {
-                    hover.push(format!(
-                        "§cCannot change: unsupported by the current Pumpkin API. {reason}"
-                    ));
+                    hover.push(format!("§cCannot change. {reason}"));
                 }
                 if allowed {
                     hover.push(if selected { "§6Click to unset".to_string() }
@@ -269,9 +268,7 @@ impl FlagHelper<'_> {
         let allowed = !unknown && unsupported.is_none() && (self.may_set)(flag);
         let mut hover = Vec::new();
         if let Some(reason) = unsupported {
-            hover.push(format!(
-                "§cCannot change: unsupported by the current Pumpkin API. {reason}"
-            ));
+            hover.push(format!("§cCannot change. {reason}"));
         }
         if allowed {
             hover.push(if explicit {
@@ -524,6 +521,7 @@ mod tests {
             registry,
             mono_space: false,
             spawn_overlap: false,
+            optional_flags: crate::capabilities::OptionalFlags::default(),
             may_set: &|_| true,
             may_set_value: &|_, _| true,
         }
@@ -560,12 +558,12 @@ mod tests {
                     .hover_event()
                     .unwrap()
                     .value
-                    .contains("unsupported by the current Pumpkin API")
+                    .contains("same block as source and destination")
             );
         }
-        let fire = renderer.line(builtin::FIRE_SPREAD.as_ref(), false, 3);
-        assert!(plain(&fire).contains("fire-spread [partial]"));
-        assert!(find(&fire, "Allow").unwrap().click_event().is_some());
+        let ice = renderer.line(builtin::ICE_FORM.as_ref(), false, 3);
+        assert!(plain(&ice).contains("ice-form [partial]"));
+        assert!(find(&ice, "Allow").unwrap().click_event().is_some());
         let build = renderer.line(builtin::BUILD.as_ref(), false, 1);
         assert!(!plain(&build).contains("[partial]"));
         assert!(!plain(&build).contains("[not enforced]"));

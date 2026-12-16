@@ -592,6 +592,22 @@ impl Blacklist {
         self.check_for_player(event, None, force_repeat, silent)
     }
 
+    /// Permission exemptions that can affect the matching rules for this action.
+    pub fn exemption_permissions(&self, event: &BlacklistEvent) -> Vec<String> {
+        let entries = self.entries.read().expect("blacklist");
+        let mut nodes: Vec<_> = entries
+            .iter()
+            .filter(|(matcher, entry)| {
+                matcher.test(event.target())
+                    && (self.use_as_whitelist || !entry.actions(event.event_type()).is_empty())
+            })
+            .flat_map(|(_, entry)| entry.ignore_permissions().iter().cloned())
+            .collect();
+        nodes.sort_unstable();
+        nodes.dedup();
+        nodes
+    }
+
     /// Check with the actual actor so configured group and permission exemptions apply.
     pub fn check_for_player(
         &self,

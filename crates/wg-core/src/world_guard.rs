@@ -92,8 +92,13 @@ impl WorldGuard {
             .store(true, std::sync::atomic::Ordering::Release);
         // The notification and session hooks read the installed platform, so
         // the weak handle is published after `load()` succeeds.
-        INSTALLED_PLATFORM.with(|cell| *cell.borrow_mut() = Some(weak));
-        FLAG_REGISTRY.with(|cell| *cell.borrow_mut() = Some(Arc::downgrade(&self.flag_registry)));
+        *INSTALLED_PLATFORM
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(weak);
+        *FLAG_REGISTRY
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(Arc::downgrade(&self.flag_registry));
     }
 
     /// The platform, or `None` when `setup` has not run.
@@ -182,20 +187,29 @@ pub fn broadcast_component(component: &crate::text::TextComponent) {
 /// The flag registry installed by [`WorldGuard::setup`], for the persistence
 /// layer.
 pub fn installed_flag_registry() -> Option<Arc<SimpleFlagRegistry>> {
-    FLAG_REGISTRY.with(|cell| cell.borrow().as_ref().and_then(|r| r.upgrade()))
+    FLAG_REGISTRY
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|r| r.upgrade())
 }
 
 /// The platform installed by [`WorldGuard::setup`], if any.
 pub fn installed_platform() -> Option<std::sync::Arc<dyn WorldGuardPlatform>> {
-    INSTALLED_PLATFORM.with(|cell| cell.borrow().as_ref().and_then(|p| p.upgrade()))
+    INSTALLED_PLATFORM
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .as_ref()
+        .and_then(|p| p.upgrade())
 }
 
-thread_local! {
-    static INSTALLED_PLATFORM: std::cell::RefCell<Option<std::sync::Weak<dyn WorldGuardPlatform>>> =
-        const { std::cell::RefCell::new(None) };
-    static FLAG_REGISTRY: std::cell::RefCell<Option<std::sync::Weak<SimpleFlagRegistry>>> =
-        const { std::cell::RefCell::new(None) };
-}
+// Process-wide rather than thread-local: under WASIp3 each async host callback runs as
+// its own task with its own thread-local storage, so a value installed while loading
+// would be invisible to every later command and event.
+static INSTALLED_PLATFORM: std::sync::RwLock<Option<std::sync::Weak<dyn WorldGuardPlatform>>> =
+    std::sync::RwLock::new(None);
+static FLAG_REGISTRY: std::sync::RwLock<Option<std::sync::Weak<SimpleFlagRegistry>>> =
+    std::sync::RwLock::new(None);
 
 /// The session of `player`, if one exists, so the shared-state helpers can
 /// reach it without threading a manager through every call site.

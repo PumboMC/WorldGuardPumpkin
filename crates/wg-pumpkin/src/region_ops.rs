@@ -33,7 +33,7 @@ use crate::regions::fail;
 pub struct RegionSuggestions;
 
 impl CommandSuggestionHandler for RegionSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: pumpkin_plugin_api::command::CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -65,7 +65,7 @@ pub struct FlagSuggestions {
 }
 
 impl CommandSuggestionHandler for FlagSuggestions {
-    fn suggest(
+    async fn suggest(
         &self,
         _sender: pumpkin_plugin_api::command::CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -88,9 +88,16 @@ impl CommandSuggestionHandler for FlagSuggestions {
                         .collect::<Vec<_>>()
                 })
                 .collect(),
+            // Flags this host cannot enforce are refused by `/rg flag`, so they are not offered.
             Completion::Flag => registry
                 .as_ref()
-                .map(|r| r.get_all().iter().map(|f| f.name().to_string()).collect())
+                .map(|r| {
+                    r.get_all()
+                        .iter()
+                        .map(|f| f.name().to_string())
+                        .filter(|name| platform.optional_flags().unsupported_reason(name).is_none())
+                        .collect()
+                })
                 .unwrap_or_default(),
             Completion::World => platform
                 .world_names()
@@ -283,7 +290,7 @@ pub(crate) fn region_here(
     let here = location_of(sender)?;
     // `Sort`, not `ComputeParents`: Java asks for the regions that contain the point,
     // ordered by priority, and does not walk up to ancestors.
-    let mut found = manager.query_contains(&here, QueryOption::Sort);
+    let mut found = standing_regions(manager.query_contains(&here, QueryOption::Sort));
 
     match found.len() {
         0 if allow_global => {
@@ -305,6 +312,19 @@ pub(crate) fn region_here(
             )))
         }
     }
+}
+
+/// The regions the sender is standing in, without the world-wide region.
+///
+/// `RegionManager::query_contains` appends `__global__` to every result, but Java's
+/// `ApplicableRegionSet` keeps it aside: `size()` and the iterator count only the regions
+/// that actually contain the point, and the global region is a separate fallback. Counting
+/// it here made a player inside one region look like they were inside several, and made
+/// `/rg select` with no id select the global region instead of reporting that they are in
+/// none.
+fn standing_regions(mut regions: Vec<Arc<ProtectedRegion>>) -> Vec<Arc<ProtectedRegion>> {
+    regions.retain(|region| !region.id().eq_ignore_ascii_case(crate::regions::GLOBAL_ID));
+    regions
 }
 
 /// Save the manager, reporting a failure the way every branch here does.
@@ -428,22 +448,23 @@ struct PrintoutContext<'a> {
 /// `addmember`, `removemember`, `teleport` and `teleportcenter`. `may_set_flag` is
 /// `maySetFlag(region)`, the coarse `flag.regions` node rather than the per-flag one —
 /// `appendFlagsList` asks the coarse one for its `[Flags]` (`RegionPrintoutBuilder.java:181`).
-fn printout_perms(
+async fn printout_perms(
     sender: &CommandSender,
     server: &Arc<pumpkin_plugin_api::Server>,
     region: &Arc<ProtectedRegion>,
 ) -> Option<PrintoutPerms> {
     // Java's `actor.isPlayer()`, and the reason the whole `Option` exists.
     sender.as_player()?;
-    let may = |verb: &str| crate::perms::has_pattern_permission(sender, server, verb, region);
+    let may =
+        |verb: &'static str| crate::perms::has_pattern_permission(sender, server, verb, region);
     Some(PrintoutPerms {
-        may_set_flag: crate::perms::may_set_flag(sender, server, region),
-        may_add_owners: may("addowner"),
-        may_remove_owners: may("removeowner"),
-        may_add_members: may("addmember"),
-        may_remove_members: may("removemember"),
-        may_teleport_to: may("teleport"),
-        may_teleport_to_center: may("teleportcenter"),
+        may_set_flag: crate::perms::may_set_flag(sender, server, region).await,
+        may_add_owners: may("addowner").await,
+        may_remove_owners: may("removeowner").await,
+        may_add_members: may("addmember").await,
+        may_remove_members: may("removemember").await,
+        may_teleport_to: may("teleport").await,
+        may_teleport_to_center: may("teleportcenter").await,
     })
 }
 
@@ -694,7 +715,7 @@ fn is_folded_group(name: &str, registry: Option<&dyn FlagRegistry>) -> bool {
 pub struct Info;
 
 impl CommandHandler for Info {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -709,7 +730,7 @@ impl CommandHandler for Info {
         // `mayLookup`. Java checks it after the lookup, so a region the sender cannot see
         // is reported as missing rather than forbidden.
         let server = crate::platform().server();
-        if !crate::perms::has_pattern_permission(&sender, &server, "info", &region) {
+        if !crate::perms::has_pattern_permission(&sender, &server, "info", &region).await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -719,7 +740,7 @@ impl CommandHandler for Info {
                 .as_deref()
                 .map(|registry| registry as &dyn FlagRegistry),
             teleport_location: has_teleport_location(&sender, &server, &region),
-            perms: printout_perms(&sender, &server, &region),
+            perms: printout_perms(&sender, &server, &region).await,
         };
         sender.send_message(legacy(&region_printout(&region, &context)));
         // `RegionCommands.java:433`: Java's `onSuccess` prints the spawn-overlap
@@ -755,7 +776,7 @@ pub(crate) fn flag_world(
     Ok((name, manager))
 }
 
-fn flag_region_here(
+async fn flag_region_here(
     sender: &CommandSender,
     world: &str,
     manager: &RegionManager,
@@ -766,7 +787,7 @@ fn flag_region_here(
         )));
     }
     let here = location_of(sender)?;
-    let regions = manager.query_contains(&here, QueryOption::Sort);
+    let regions = standing_regions(manager.query_contains(&here, QueryOption::Sort));
     if regions.len() < 2 {
         return match regions.into_iter().next() {
             Some(region) => Ok(region),
@@ -781,7 +802,7 @@ fn flag_region_here(
     let mut hidden = 0;
     let mut shown = 0;
     for region in regions {
-        if !crate::perms::has_pattern_permission(sender, &server, "info", &region) {
+        if !crate::perms::has_pattern_permission(sender, &server, "info", &region).await {
             hidden += 1;
             continue;
         }
@@ -814,13 +835,13 @@ fn flag_region_here(
 pub struct Flags;
 
 impl CommandHandler for Flags {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        let result = (|| {
+        let result: Result<i32, CommandError> = async {
             let options = crate::flag_args::FlagArgs::parse(
                 &word(&args, "arguments").unwrap_or_default(),
                 true,
@@ -829,14 +850,14 @@ impl CommandHandler for Flags {
             let (world, manager) = flag_world(&sender, options.world.as_deref())?;
             let region = match options.id {
                 Some(id) => existing_region(&manager, &id, true)?,
-                None => flag_region_here(&sender, &world, &manager)?,
+                None => flag_region_here(&sender, &world, &manager).await?,
             };
 
             let registry = wg_core::world_guard::installed_flag_registry()
                 .ok_or_else(|| CommandError::CommandFailed(legacy("WorldGuard is not loaded.")))?;
             // `mayLookup` again: `/rg flags` and `/rg info -s` share the same node in Java.
             let server = crate::platform().server();
-            if !crate::perms::has_pattern_permission(&sender, &server, "info", &region) {
+            if !crate::perms::has_pattern_permission(&sender, &server, "info", &region).await {
                 return fail(crate::region_ops::NO_PERMISSION);
             }
 
@@ -846,9 +867,11 @@ impl CommandHandler for Flags {
                 &region,
                 registry.as_ref(),
                 options.page.unwrap_or(1),
-            )?;
+            )
+            .await?;
             Ok(0)
-        })();
+        }
+        .await;
         flag_feedback(&sender, result)
     }
 }
@@ -869,35 +892,88 @@ fn flag_feedback(
     }
 }
 
-fn send_flag_helper(
+/// A permission the flag helper asks about: a flag, and the value for a value check.
+type HelperQuestion = (String, Option<Option<String>>);
+
+async fn send_flag_helper(
     sender: &CommandSender,
     world: &str,
     region: &Arc<ProtectedRegion>,
     registry: &dyn FlagRegistry,
     requested: i64,
 ) -> Result<(), CommandError> {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+
     let server = crate::platform().server();
-    let helper = crate::flag_helper::FlagHelper {
-        world,
-        region,
-        registry,
-        mono_space: sender.as_player().is_none(),
-        spawn_overlap: crate::regions::check_spawn_overlap_in(sender, world, region),
-        may_set: &|flag| {
-            crate::perms::has_pattern_permission(
-                sender,
-                &server,
-                &crate::perms::flag_node(flag.name()),
-                region,
-            )
-        },
-        may_set_value: &|flag, value| {
-            crate::perms::may_set_flag_with_value(sender, &server, region, flag.name(), value)
-        },
-    };
-    let page = helper
+    let spawn_overlap = crate::regions::check_spawn_overlap_in(sender, world, region);
+    // Permissions are async on the host and the renderer is not, so the page is rendered
+    // once to learn which permissions it shows, and again with the answers.
+    let asked: RefCell<Vec<HelperQuestion>> = RefCell::new(Vec::new());
+    let render = |may_set: &dyn Fn(&dyn wg_core::protection::flags::Flag) -> bool,
+                  may_set_value: &dyn Fn(
+        &dyn wg_core::protection::flags::Flag,
+        Option<&str>,
+    ) -> bool| {
+        crate::flag_helper::FlagHelper {
+            world,
+            region,
+            registry,
+            mono_space: sender.as_player().is_none(),
+            spawn_overlap,
+            optional_flags: crate::platform().optional_flags(),
+            may_set,
+            may_set_value,
+        }
         .page(requested)
-        .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
+        .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))
+    };
+    render(
+        &|flag| {
+            asked.borrow_mut().push((flag.name().to_string(), None));
+            false
+        },
+        &|flag, value| {
+            asked
+                .borrow_mut()
+                .push((flag.name().to_string(), Some(value.map(String::from))));
+            false
+        },
+    )?;
+    let mut answers: HashMap<HelperQuestion, bool> = HashMap::new();
+    for question in asked.take() {
+        if answers.contains_key(&question) {
+            continue;
+        }
+        let granted = match &question {
+            (flag, None) => {
+                crate::perms::has_pattern_permission(
+                    sender,
+                    &server,
+                    &crate::perms::flag_node(flag),
+                    region,
+                )
+                .await
+            }
+            (flag, Some(value)) => {
+                crate::perms::may_set_flag_with_value(
+                    sender,
+                    &server,
+                    region,
+                    flag,
+                    value.as_deref(),
+                )
+                .await
+            }
+        };
+        answers.insert(question, granted);
+    }
+    let page = render(
+        &|flag| answers.get(&(flag.name().to_string(), None)) == Some(&true),
+        &|flag, value| {
+            answers.get(&(flag.name().to_string(), Some(value.map(String::from)))) == Some(&true)
+        },
+    )?;
     sender.send_message(crate::text::to_pumpkin(&page));
     Ok(())
 }
@@ -1025,13 +1101,13 @@ const FLAG_USAGE: &str = "<id> <flag> [-w world] [-g group] [value]";
 pub struct Flag;
 
 impl CommandHandler for Flag {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        let result = (|| {
+        let result: Result<i32, CommandError> = async {
             crate::regions::warn_about_save_failures(&sender);
             let options = crate::flag_args::FlagArgs::parse(
                 &word(&args, "arguments").unwrap_or_default(),
@@ -1047,7 +1123,7 @@ impl CommandHandler for Flag {
             let (world, manager) = flag_world(&sender, options.world.as_deref())?;
             let region = existing_region(&manager, &id, true)?;
 
-            if !crate::perms::may_set_flag(&sender, &crate::platform().server(), &region) {
+            if !crate::perms::may_set_flag(&sender, &crate::platform().server(), &region).await {
                 return fail(crate::region_ops::NO_PERMISSION);
             }
 
@@ -1060,7 +1136,7 @@ impl CommandHandler for Flag {
             let Some(flag) = registry.get(&flag_name).or_else(|| {
                 wg_core::protection::flags::builtin::fuzzy_match_flag(registry.as_ref(), &flag_name)
             }) else {
-                return unknown_flag(&sender, &*registry, &region, &flag_name);
+                return unknown_flag(&sender, &*registry, &region, &flag_name).await;
             };
 
             // Java's *second* flag check, `maySetFlag(existing, foundFlag, value)` at
@@ -1109,20 +1185,23 @@ impl CommandHandler for Flag {
                 &region,
                 flag.name(),
                 value.as_deref(),
-            ) {
+            )
+            .await
+            {
                 return fail(crate::region_ops::NO_PERMISSION);
             }
 
-            if let Some(reason) = crate::capabilities::unsupported_reason(flag.name()) {
+            let optional_flags = crate::platform().optional_flags();
+            if let Some(reason) = optional_flags.unsupported_reason(flag.name()) {
                 return fail(&format!(
-                    "Flag '{}' cannot be changed: it is not supported by the current Pumpkin API. {reason}",
+                    "Flag '{}' cannot be changed. {reason}",
                     flag.name()
                 ));
             }
 
             // Parse the group before the value, and mutate neither if either is invalid.
             if value.is_some()
-                && let Some(limitation) = crate::capabilities::limitation(flag.name())
+                && let Some(limitation) = optional_flags.limitation(flag.name())
             {
                 sender.send_message(legacy(&format!("§eWarning: {}: {limitation}", flag.name())));
             }
@@ -1165,7 +1244,8 @@ impl CommandHandler for Flag {
                             &platform.server(),
                             "locationoverride",
                             &region,
-                        ),
+                        )
+                        .await,
                         world_max_y: Some(platform.world_max_y(&config_world)),
                     };
                     let mut builder = FlagContext::create()
@@ -1252,7 +1332,7 @@ impl CommandHandler for Flag {
             // `-h` returns to the helper page instead of printing the current flags.
             let registry = wg_core::world_guard::installed_flag_registry();
             if let (Some(page), Some(registry)) = (helper_page, registry.as_deref()) {
-                send_flag_helper(&sender, &world, &region, registry, page)?;
+                send_flag_helper(&sender, &world, &region, registry, page).await?;
                 return Ok(0);
             }
             let context = PrintoutContext {
@@ -1260,14 +1340,15 @@ impl CommandHandler for Flag {
                     .as_deref()
                     .map(|registry| registry as &dyn FlagRegistry),
                 teleport_location: false,
-                perms: printout_perms(&sender, &crate::platform().server(), &region),
+                perms: printout_perms(&sender, &crate::platform().server(), &region).await,
             };
             sender.send_message(legacy(&current_flags_line(&region, &context)));
             // `checkSpawnOverlap(sender, world, existing)`, the same helper `/rg info` and
             // `/rg define` end with.
             crate::regions::check_spawn_overlap_in(&sender, &world, &region);
             Ok(0)
-        })();
+        }
+        .await;
         flag_feedback(&sender, result)
     }
 }
@@ -1282,7 +1363,7 @@ impl CommandHandler for Flag {
 ///
 /// The text is one message with an embedded newline because Java sends one component with
 /// `TextComponent.newline()` in it, and `ErrorFormat.wrap` is red, which is `send_error`.
-fn unknown_flag(
+async fn unknown_flag(
     sender: &CommandSender,
     registry: &dyn FlagRegistry,
     region: &Arc<ProtectedRegion>,
@@ -1296,18 +1377,19 @@ fn unknown_flag(
     // `maySetFlag(existing, flag)` per flag (`:1274`), so the list is what this sender may
     // actually use on this region, and it is sorted as Java sorts it (`:1281`).
     let all = registry.get_all();
-    let mut names: Vec<&str> = all
-        .iter()
-        .filter(|flag| {
-            crate::perms::has_pattern_permission(
-                sender,
-                &server,
-                &crate::perms::flag_node(flag.name()),
-                region,
-            )
-        })
-        .map(|flag| flag.name())
-        .collect();
+    let mut names: Vec<&str> = Vec::new();
+    for flag in &all {
+        if crate::perms::has_pattern_permission(
+            sender,
+            &server,
+            &crate::perms::flag_node(flag.name()),
+            region,
+        )
+        .await
+        {
+            names.push(flag.name());
+        }
+    }
     names.sort_unstable();
     for name in names {
         // Java appends the separator after *every* flag, the last one included, because its
@@ -1331,8 +1413,22 @@ fn unknown_flag(
 /// Aliases `setpriority`, `priority` and `pri`.
 pub struct SetPriority;
 
+/// A typed priority, refused rather than clamped when it does not fit.
+///
+/// The argument node is a `Long`, so the host accepts any `i64`; a region's priority is an
+/// `i32`, and silently turning an out-of-range number into `i32::MAX` set a priority the
+/// sender never typed. Java's `args.getInteger(1)` rejects the same input with a usage
+/// error.
+///
+/// The refusal is a plain message rather than a [`CommandError`] so the decision can be
+/// tested: building one needs a host `TextComponent`, which only exists on the server.
+fn priority_of(value: i64) -> Result<i32, &'static str> {
+    i32::try_from(value)
+        .map_err(|_| "The priority must be a whole number between -2147483648 and 2147483647.")
+}
+
 impl CommandHandler for SetPriority {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -1342,7 +1438,8 @@ impl CommandHandler for SetPriority {
             return fail("<id> <priority>");
         };
         let priority = integer(&args, "priority")?;
-        let priority = i32::try_from(priority).unwrap_or(i32::MAX);
+        let priority = priority_of(priority)
+            .map_err(|problem| CommandError::CommandFailed(legacy(problem)))?;
 
         let manager = manager_of(&sender)?;
         let region = existing_region(&manager, &id, false)?;
@@ -1351,7 +1448,9 @@ impl CommandHandler for SetPriority {
             &crate::platform().server(),
             "setpriority",
             &region,
-        ) {
+        )
+        .await
+        {
             return fail(crate::region_ops::NO_PERMISSION);
         }
         region.set_priority(priority);
@@ -1379,7 +1478,7 @@ const SETPARENT_USAGE: &str = "<id> [parent-id]";
 pub struct SetParent;
 
 impl CommandHandler for SetParent {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -1399,7 +1498,7 @@ impl CommandHandler for SetParent {
                 // `maySetParent` with no parent, which is Java's detach branch: the
                 // permission has to hold for the region alone.
                 let server = crate::platform().server();
-                if !crate::perms::may_set_parent(&sender, &server, &region, None) {
+                if !crate::perms::may_set_parent(&sender, &server, &region, None).await {
                     return fail(crate::region_ops::NO_PERMISSION);
                 }
                 region.clear_parent();
@@ -1415,7 +1514,9 @@ impl CommandHandler for SetParent {
                 // stops a player who may reparent their own region from taking over a
                 // region they have no rights in.
                 let server = crate::platform().server();
-                if !crate::perms::may_set_parent(&sender, &server, &region, Some(&parent_region)) {
+                if !crate::perms::may_set_parent(&sender, &server, &region, Some(&parent_region))
+                    .await
+                {
                     return fail(crate::region_ops::NO_PERMISSION);
                 }
                 // Java has one refusal here and not three, and it is `setParent` that
@@ -1584,7 +1685,7 @@ fn is_descendant(manager: &RegionManager, candidate: &str, ancestor: &str) -> bo
 pub struct Redefine;
 
 impl CommandHandler for Redefine {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -1605,13 +1706,15 @@ impl CommandHandler for Redefine {
             &crate::platform().server(),
             "redefine",
             &region,
-        ) {
+        )
+        .await
+        {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
         // A fresh shape replaces the old geometry, including polygon points,
         // while the manager preserves metadata/parent links and reindexes it.
-        let (first, second) = crate::claims::selection_bounds(&sender)?;
+        let (first, second) = crate::claims::selection_bounds(&sender).await?;
         let replacement = ProtectedRegion::cuboid(region.id(), first, second)
             .map_err(|problem| CommandError::CommandFailed(legacy(&problem)))?;
         let region = manager
@@ -1636,7 +1739,7 @@ impl CommandHandler for Redefine {
 pub struct Delete;
 
 impl CommandHandler for Delete {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -1651,7 +1754,7 @@ impl CommandHandler for Delete {
         // Java checks this after the lookup, so a region the sender cannot even see is
         // reported as missing rather than forbidden. The order is kept.
         let server = crate::platform().server();
-        if !crate::perms::has_pattern_permission(&sender, &server, "remove", &region) {
+        if !crate::perms::has_pattern_permission(&sender, &server, "remove", &region).await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -1685,7 +1788,7 @@ impl CommandHandler for Delete {
 pub struct Save;
 
 impl CommandHandler for Save {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -1697,8 +1800,7 @@ impl CommandHandler for Save {
         // and nothing else (`plugin/api/context.rs:212-215`) - the root is
         // `worldguard:use`, which every sender holds, because Java declares no permission
         // on `/rg` either. So without this line `/rg save` is a button any player can press.
-        if !crate::perms::has_plugin_permission(&sender, &crate::platform().server(), "region.save")
-        {
+        if !crate::perms::has_plugin_permission(&sender, "region.save").await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -1741,7 +1843,7 @@ impl CommandHandler for Save {
 pub struct Load;
 
 impl CommandHandler for Load {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -1752,8 +1854,7 @@ impl CommandHandler for Load {
         // the host can only hang a permission off the registered root, and that root is
         // the node every sender holds. A reload discards every unsaved region edit, so an
         // ungated one is the most destructive button in the command.
-        if !crate::perms::has_plugin_permission(&sender, &crate::platform().server(), "region.load")
-        {
+        if !crate::perms::has_plugin_permission(&sender, "region.load").await {
             return fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -1878,6 +1979,31 @@ mod tests {
                 .expect("a parent that is not a descendant");
         }
         region
+    }
+
+    /// The world-wide region is a fallback, not a region the player stands in.
+    ///
+    /// `RegionManager::query_contains` appends `__global__` to every result, so counting
+    /// the raw list made one region look like several and let `/rg select` pick the global
+    /// region when the player was in none.
+    #[test]
+    fn the_world_wide_region_is_not_a_region_you_stand_in() {
+        let standing = region("spawn", 0, None);
+        let global = ProtectedRegion::global(crate::regions::GLOBAL_ID).expect("a global region");
+        let filtered = standing_regions(vec![standing.clone(), global]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id(), standing.id());
+        assert!(standing_regions(Vec::new()).is_empty());
+    }
+
+    /// A priority outside `i32` is refused rather than clamped.
+    #[test]
+    fn a_priority_that_does_not_fit_is_refused() {
+        assert_eq!(priority_of(0).ok(), Some(0));
+        assert_eq!(priority_of(i64::from(i32::MAX)).ok(), Some(i32::MAX));
+        assert_eq!(priority_of(i64::from(i32::MIN)).ok(), Some(i32::MIN));
+        assert!(priority_of(i64::from(i32::MAX) + 1).is_err());
+        assert!(priority_of(i64::from(i32::MIN) - 1).is_err());
     }
 
     /// `/rg setparent <child> <parent>` has to show the whole chain it just built, in

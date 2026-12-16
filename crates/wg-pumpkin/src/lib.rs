@@ -16,14 +16,14 @@
 //! Pumpkin's plugin system shapes what is possible here, and these are
 //! properties of the host rather than choices made in this port:
 //!
-//! * Plugin code is **synchronous only**, and only one plugin root call runs
-//!   at a time server-wide. There is no safe way to hand work to a background
-//!   task and have the rest of the plugin observe the result.
-//! * **Non-blocking event handlers have their return value discarded.** Every
-//!   handler that needs to cancel an event registers with `blocking = true`.
-//! * **`EventPriority` is recorded but not used for ordering.** Handlers run in
-//!   registration order, so this port registers its listeners in the order the
-//!   Java listeners are declared rather than relying on priorities.
+//! * Callbacks are **async** and may overlap: a suspended callback can be
+//!   re-entered by another one. `wg-core` stays synchronous, so no lock is ever
+//!   held across an `.await`, and host calls that the API made async are either
+//!   awaited by the callback or started with [`spawn`] from synchronous code.
+//! * Permission checks are async on the host. [`player::PumpkinPlayer`]
+//!   resolves the nodes a callback needs before it enters `wg-core`; see there.
+//! * **Only blocking handlers may edit an event.** Every handler that needs to
+//!   cancel an event registers with `blocking = true`.
 //! * Declared events do not guarantee live coverage. Several are never fired,
 //!   and some lack enough world or cause information for independent flags.
 //! * Only the `data/` WASI preopen is reachable, which is the plugin's config
@@ -33,7 +33,9 @@ mod capabilities;
 mod claims;
 mod commands;
 mod damage;
+mod entities;
 mod events;
+mod explosion;
 mod flag_args;
 mod flag_helper;
 /// Selection-driven `/rg` subcommands.
@@ -41,6 +43,7 @@ mod members;
 mod nature;
 mod nodes;
 mod perms;
+mod pistons;
 mod platform;
 mod player;
 mod region_ops;
@@ -88,6 +91,14 @@ pub fn sessions() -> Arc<wg_core::session::SessionManager> {
         .clone()
 }
 
+/// Start a host call from synchronous code without waiting for it.
+///
+/// The future runs on the current callback's task and may finish after the
+/// callback has returned its result to the host.
+pub(crate) fn spawn(future: impl std::future::Future<Output = ()> + 'static) {
+    drop(wit_bindgen::spawn_local(future));
+}
+
 struct WorldGuardPumpkin;
 
 impl Plugin for WorldGuardPumpkin {
@@ -95,7 +106,7 @@ impl Plugin for WorldGuardPumpkin {
         Self
     }
 
-    fn handle_ipc_message(
+    async fn handle_ipc_message(
         &self,
         sender: pumpkin_plugin_api::ipc::PluginId,
         message: pumpkin_plugin_api::ipc::IpcMessage,
@@ -106,7 +117,7 @@ impl Plugin for WorldGuardPumpkin {
         if PLATFORM.get().is_none() || SESSIONS.get().is_none() {
             return Err("WorldGuard is not initialized; edit refused".into());
         }
-        worldedit::authorize_edit(&message)
+        worldedit::authorize_edit(&message).await
     }
 
     fn metadata(&self) -> PluginMetadata {
@@ -130,13 +141,16 @@ impl Plugin for WorldGuardPumpkin {
         }
     }
 
-    fn on_load(&self, context: Context) -> Result<()> {
+    async fn on_load(&self, context: Context) -> Result<()> {
         // Activate before storage loading. The write guard stays required if this
         // plugin later fails/unloads, and IPC errors then refuse edits.
-        let activated = pumpkin_plugin_api::ipc::send_ipc_message(worldedit::WORLDEDIT, &[1, 3]);
+        let activated =
+            pumpkin_plugin_api::ipc::send_ipc_message(worldedit::WORLDEDIT.to_string(), vec![1, 3])
+                .await;
         if !matches!(activated, Ok(Ok(answer)) if answer == [1, 2]) {
             return Err("WorldEdit's protection bridge is missing/incompatible. Install matching WorldEdit and WorldGuard builds.".into());
         }
+        let (context, node_count) = nodes::register_all(context);
         let data_folder = context.get_data_folder();
 
         // Warnings are routed to Pumpkin's logger rather than to stdout, which
@@ -150,13 +164,8 @@ impl Plugin for WorldGuardPumpkin {
         // Clone the handle out of `context` so the sink does not borrow it.
         let server = context.get_server();
         wg_core::world_guard::set_notification_sink(Box::new(move |component| {
-            for player in server
-                .get_all_players()
-                .into_iter()
-                .filter(player::receives_notifications)
-            {
-                player.send_system_message(text::to_pumpkin(component), false);
-            }
+            let component = component.clone();
+            player::notify_players(&server, move || text::to_pumpkin(&component));
         }));
 
         // Commands and persistence must use the same registry. A separate empty
@@ -188,14 +197,9 @@ impl Plugin for WorldGuardPumpkin {
         );
         let _ = SESSIONS.set(sessions);
 
-        // Permissions first: `register_command` attaches a `has_permission`
-        // requirement, and an unregistered node hides the command from
-        // everyone.
-        let node_count = nodes::register_all(&context);
-
-        events::register_all(&context);
-        commands::register_all(&context);
-        sessions::register(&context)?;
+        events::register_all(context);
+        commands::register_all(context).await;
+        sessions::register(context);
 
         pumpkin_plugin_api::logging::log(
             pumpkin_plugin_api::logging::LogLevel::Info,
@@ -209,7 +213,7 @@ impl Plugin for WorldGuardPumpkin {
         Ok(())
     }
 
-    fn on_unload(&self, _context: Context) -> Result<()> {
+    async fn on_unload(&self, _context: Context) -> Result<()> {
         sessions::stop();
         if let Some(platform) = PLATFORM.get() {
             use wg_core::platform::WorldGuardPlatform;

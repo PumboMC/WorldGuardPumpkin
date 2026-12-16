@@ -4,41 +4,47 @@ A Pumpkin port of [WorldGuard](https://github.com/EngineHub/WorldGuard), with re
 
 ## Installation
 
-Built for Pumpkin **0.2.1+26.3-26.51**. Install `wg_pumpkin.wasm` alongside a compatible WorldEdit for Pumpkin build.
+Built for Pumpkin **0.3.0+26.4-26.70** (plugin API v0.2). Install `wg_pumpkin.wasm` alongside a compatible WorldEdit for Pumpkin build.
 
 ## Features
 
 - Create cuboid, polygonal and global regions with owners, members, priorities and inheritance.
 - Manage regions using `/rg`, including `/rg claim`, `/rg define`, `/rg info`, `/rg addmember` and `/rg flag`.
-- Browse region flags with `/rg flags`; hover over a flag for details.
-- Protect supported block actions, interactions, chat, combat and other events. Blacklists support block breaking, placement, recognized interactions and held-item drops.
+- Browse region flags with `/rg flags`; hover over a flag for details. `/rg flag` tab-completes every flag this port enforces.
+- Protect building, block and entity interactions, explosions, pistons, vehicles, item pickup and drops, combat, chat, commands, spawning and natural block changes.
+- Apply entry and exit rules, greetings and farewells (chat and title), game mode, healing, feeding and time locks while players move between regions.
+- Blacklists support block breaking, placement, recognized right-click block interactions and held-item drops.
 
-## Protection coverage
+## Supported flags
 
-**This port is not a complete protection boundary.** Not every Java WorldGuard flag or configuration option is enforced. Test the specific protections you need before using them on a live server.
+**This port is not a complete protection boundary.** Test the protections you need before relying on them on a live server.
 
-### Supported paths
+- **Enforced:** `passthrough`, `nonplayer-protection-domains`, `build`, `block-break`, `block-place`, `pistons`, `use-anvil`, `pvp`, `firework-damage`, `invincible`, `fall-damage`, `other-explosion`, `ghast-fireball`, `breeze-charge-explosion`, `wind-charge-burst`, `vehicle-destroy`, `sleep`, `snow-fall`, `fire-spread`, `leaf-decay`, `moisture-change`, `entry`, `exit`, `exit-override`, `exit-via-teleport`, `entry-deny-message`, `exit-deny-message`, `deny-message`, `greeting`, `farewell`, `greeting-title`, `farewell-title`, `notify-enter`, `notify-leave`, `game-mode`, `heal-*`, `feed-*`, `natural-hunger-drain`, `time-lock`, `send-chat`, `blocked-cmds`, `allowed-cmds`, `teleport`, `teleport-message`.
+- **Off by default:** `ride` and `snowman-trails`. Enable `regions.enable-ride` or `regions.enable-snowman-trails` in WorldGuard's `config.yml` and restart. Either listener makes Pumpkin tick entities serially.
+- **Partially enforced:** `interact`, `use`, `chest-access`, `respawn-anchors`, `tnt`, `creeper-explosion`, `wither-damage`, `vehicle-place`, `lighter`, `item-pickup`, `item-drop`, `exp-drops`, `damage-animals`, `mob-damage`, `enderman-grief`, `ice-form`, `lava-harden`, `lightning`, `mob-spawning`, `deny-spawn`, `crop-growth`, `spawn`.
+- **Not enforced:** `water-flow`, `lava-flow`, `lava-fire`, `snow-melt`, `ice-melt`, `frosted-ice-form`, `frosted-ice-melt`, `soil-dry`, `coral-fade`, `copper-fade`, `grass-growth`, `mycelium-spread`, `vine-growth`, `rock-growth`, `mushroom-growth`, `sculk-growth`, `enderdragon-block-damage`, `ravager-grief`, `entity-painting-destroy`, `entity-item-frame-destroy`, `item-frame-rotation`, `potion-splash`, `block-trampling`, `use-dripleaf`, `receive-chat`, `natural-health-regen`, `enderpearl`, `chorus-fruit-teleport`, `weather-lock`.
 
-- Region management, including owners, members, priorities and inheritance.
-- Normal block breaking and placement, and WorldEdit edits made through the compatible WorldEdit integration.
-- Blacklist rules for block breaking, placement, recognized right-click block interactions and held-item drops.
+Flags that are not enforced cannot be changed; partial flags remain configurable with a warning. See [CAPABILITIES.md](CAPABILITIES.md) for what each partial flag covers, why each unsupported flag is not enforced, the applied global configuration options and known limitations.
 
-### Partially supported
+## Permissions
 
-- Interactions and container access cover recognized right-click blocks, not entity interactions or every held-item action.
-- Animal and mob damage cover certain direct attacks, not all projectiles or entity types.
-- TNT protection covers right-click interaction, not redstone ignition or explosions.
-- Fire spread, spawning, crop growth and several other flags cover only specific event paths.
+Permissions use Pumpkin's colon namespace, so Java's `worldguard.region.claim` is `worldguard:region.claim`.
 
-### Not enforced
+| Node | Default | Grants |
+| --- | --- | --- |
+| `worldguard:use` | everyone | `/rg` and `/wg` |
+| `worldguard:reload` | operators | `/wg reload` |
+| `worldguard:bypass` | operators | bypassing region protection |
+| `worldguard:notify` | operators | receiving WorldGuard notifications |
+| `worldguard:region.list` | operators | `/rg list` |
+| `worldguard:region.save` | operators | `/rg save` |
+| `worldguard:region.load` | operators | `/rg load` |
+| `worldguard:region.claim` | operators | `/rg claim` |
+| `worldguard:region.define` | operators | `/rg define` |
+| `worldguard:region.unlimited` | operators | exemption from claim ownership limits |
+| `worldguard:region.toggle-bypass` | operators | `/rg toggle-bypass` |
 
-- Water and lava flow, explosion and blast-boundary protection.
-- Pistons, many block growth and fading events, item pickup and several entity interactions.
-- Permission-group domains and many Java-style global configuration options.
-
-The flag menu marks known gaps as `[partial]` or `[not enforced]`. Unsupported flags cannot be changed; partial flags remain configurable with a warning. Existing saved values for unsupported flags are not enforced.
-
-See [CAPABILITIES.md](CAPABILITIES.md) for the detailed flag-by-flag coverage, global configuration limitations and verification status.
+Per-region permissions follow WorldGuard's names, such as `worldguard:region.flag.regions.<id>` and `worldguard:region.addmember.own.<id>`, and default to operators (op level 3). Commands, protection listeners, blacklist exemptions and notifications use Pumpkin's permission checks.
 
 ## Build
 
@@ -48,8 +54,7 @@ cargo build --locked --offline --release --target wasm32-wasip3 -p wg-pumpkin
 ```
 
 The Rust 1.100.0 toolchain and WASIp3 target are pinned in `rust-toolchain.toml`.
-The server must support WASIp3 as well as the pinned plugin WIT.
 
 ## Compatibility
 
-The plugin reports version **0.1.0** and targets Java WorldGuard **7.0.20** behavior. Pumpkin API compatibility details are in [API-AUDIT.md](API-AUDIT.md).
+The plugin reports version **2.0.0** and targets Java WorldGuard **7.0.20** behavior. Pumpkin API compatibility details are in [CAPABILITIES.md](CAPABILITIES.md).

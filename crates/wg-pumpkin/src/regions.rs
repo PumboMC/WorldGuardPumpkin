@@ -97,8 +97,10 @@ pub(crate) fn manager_of(sender: &CommandSender) -> Result<Arc<RegionManager>, C
 ///
 /// The two failure modes are reported differently on purpose: "no selection" is
 /// the player's problem, "WorldEdit isn't answering" is the server's.
-pub(crate) fn selection_of(sender: &CommandSender) -> Result<worldedit::Selection, CommandError> {
-    match worldedit::player_selection(&sender_name(sender)) {
+pub(crate) async fn selection_of(
+    sender: &CommandSender,
+) -> Result<worldedit::Selection, CommandError> {
+    match worldedit::player_selection(&sender_name(sender)).await {
         Ok(Some(selection)) => Ok(selection),
         Ok(None) => Err(CommandError::CommandFailed(legacy(
             // Port of `RegionCommandsBase#checkSelection` (`:268-270`). The three pieces are
@@ -245,13 +247,13 @@ fn region_world(sender: &CommandSender) -> String {
 pub struct Expand;
 
 impl CommandHandler for Expand {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        resize(&sender, &args, true)
+        resize(&sender, &args, true).await
     }
 }
 
@@ -261,18 +263,22 @@ impl CommandHandler for Expand {
 pub struct Shrink;
 
 impl CommandHandler for Shrink {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
-        resize(&sender, &args, false)
+        resize(&sender, &args, false).await
     }
 }
 
 /// Grow or shrink the region containing the player.
-fn resize(sender: &CommandSender, args: &ConsumedArgs, out: bool) -> Result<i32, CommandError> {
+async fn resize(
+    sender: &CommandSender,
+    args: &ConsumedArgs,
+    out: bool,
+) -> Result<i32, CommandError> {
     let Some(text) = word(args, "amount") else {
         return fail("<amount>");
     };
@@ -321,7 +327,7 @@ fn resize(sender: &CommandSender, args: &ConsumedArgs, out: bool) -> Result<i32,
     // `resize` ends in `region.redefine(..)`, which is the same operation. There is no
     // `expand`/`shrink` command anywhere in WorldGuard 7.0.20 to take a verb from.
     let server = crate::platform().server();
-    if !crate::perms::has_pattern_permission(sender, &server, "redefine", &region) {
+    if !crate::perms::has_pattern_permission(sender, &server, "redefine", &region).await {
         return fail(crate::region_ops::NO_PERMISSION);
     }
 

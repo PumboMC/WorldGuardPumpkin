@@ -4,9 +4,10 @@
 //! Java version). Pumpkin's `player` resource is a WIT handle, so every method
 //! here is a forwarding call plus whatever conversion the two type systems need.
 //!
-//! Status and entity accessors use the Pumpkin v0.1 plugin API.
-
-use std::sync::Arc;
+//! Status and entity accessors use the Pumpkin v0.2 plugin API.
+//!
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use pumpkin_plugin_api::player::Player;
 use pumpkin_plugin_api::server::Server;
@@ -16,19 +17,27 @@ use wg_core::local_player::{Actor, GameMode, LocalPlayer, WeatherType};
 use wg_core::text::TextComponent;
 use wg_core::util::locations::Location;
 
-pub(crate) fn receives_notifications(player: &Player) -> bool {
-    player
-        .has_permission_set("worldguard:notify")
-        .or_else(|| player.has_permission_set("worldguard.notify"))
-        .unwrap_or_else(|| {
-            player.has_permission("worldguard:notify")
-                || player.has_permission("worldguard.notify")
-                || player.get_permission_level()
-                    >= pumpkin_plugin_api::permission::PermissionLevel::Three
-        })
-}
-
 use crate::text as wg_text;
+
+/// Send `message` to every online player the host grants [`crate::nodes::NOTIFY`].
+///
+/// Each player's check is awaited in its own task, so the caller does not wait.
+pub(crate) fn notify_players(
+    server: &Server,
+    message: impl Fn() -> pumpkin_plugin_api::text::TextComponent + Clone + 'static,
+) {
+    for player in server.get_all_players() {
+        let message = message.clone();
+        crate::spawn(async move {
+            if player
+                .has_permission(crate::nodes::NOTIFY.to_string())
+                .await
+            {
+                player.send_system_message(message(), false);
+            }
+        });
+    }
+}
 
 /// The world name Pumpkin reports for a player's current world.
 fn world_name(player: &Player) -> String {
@@ -93,12 +102,63 @@ pub struct PumpkinPlayer {
     player: Player,
     /// `Server` is a WIT handle and is not `Clone`, so it is shared by `Arc`.
     server: Arc<Server>,
+    /// Permission answers awaited from the host before entering `wg-core`.
+    permissions: Mutex<HashMap<String, bool>>,
 }
 
 impl PumpkinPlayer {
-    /// Wrap a Pumpkin player handle.
+    /// Wrap a Pumpkin player handle without awaiting any permission.
     pub fn new(player: Player, server: Arc<Server>) -> Self {
-        Self { player, server }
+        Self {
+            player,
+            server,
+            permissions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Check a node once for this callback's player handle.
+    pub async fn check_permission(&self, node: &str) -> bool {
+        if let Some(granted) = self.permission_answer(node) {
+            return granted;
+        }
+        let granted = self.player.has_permission(node.to_string()).await;
+        self.permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(node.to_string(), granted);
+        granted
+    }
+
+    fn permission_answer(&self, node: &str) -> Option<bool> {
+        self.permissions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(node)
+            .copied()
+    }
+
+    /// Resolve independent blacklist exemptions before evaluating the rules.
+    pub async fn resolve_permissions(&self, nodes: &[String]) {
+        let mut pending: Vec<_> = nodes
+            .iter()
+            .filter(|node| self.permission_answer(node).is_none())
+            .map(|node| Box::pin(self.check_permission(node)))
+            .collect();
+        std::future::poll_fn(|cx| {
+            use std::future::Future;
+            pending.retain_mut(|check| check.as_mut().poll(cx).is_pending());
+            if pending.is_empty() {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+
+    /// A second, owned handle to the same player, for a spawned host call.
+    fn owned_handle(&self) -> Option<Player> {
+        self.server.get_player_by_uuid(self.player.get_id())
     }
 
     /// Take the handle back.
@@ -149,7 +209,7 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn has_permission(&self, permission: &str) -> bool {
-        self.player.has_permission(permission)
+        self.permission_answer(permission).unwrap_or(false)
     }
 
     fn has_group(&self, group: &str) -> bool {
@@ -172,33 +232,38 @@ impl LocalPlayer for PumpkinPlayer {
             BedrockDisconnectReason, BedrockKickOptions, JavaKickOptions, SocketTeardownPolicy,
         };
         if let Some(java) = self.player.as_java() {
-            java.kick(JavaKickOptions {
+            let options = JavaKickOptions {
                 reason: legacy(message),
                 log_to_console: true,
                 teardown_policy: SocketTeardownPolicy::Graceful,
-            });
+            };
+            crate::spawn(async move { java.kick(options).await });
         } else if let Some(bedrock) = self.player.as_bedrock() {
-            bedrock.kick(&BedrockKickOptions {
+            let options = BedrockKickOptions {
                 reason: BedrockDisconnectReason::Kicked,
                 message: message.to_string(),
                 skip_message: false,
                 filtered_message: String::new(),
                 log_to_console: true,
                 teardown_policy: SocketTeardownPolicy::Graceful,
-            });
+            };
+            crate::spawn(async move { bedrock.kick(options).await });
         }
     }
 
     fn ban(&self, message: &str) {
-        self.player
-            .ban(pumpkin_plugin_api::player::BanPlayerOptions {
-                reason: Some(legacy(message)),
-                source: Some("WorldGuard".to_string()),
-                expires_at_utc: None,
-                duration_seconds: None,
-                kick_if_online: true,
-                log_to_console: true,
-            });
+        let Some(player) = self.owned_handle() else {
+            return;
+        };
+        let options = pumpkin_plugin_api::player::BanPlayerOptions {
+            reason: Some(legacy(message)),
+            source: Some("WorldGuard".to_string()),
+            expires_at_utc: None,
+            duration_seconds: None,
+            kick_if_online: true,
+            log_to_console: true,
+        };
+        crate::spawn(async move { player.ban(options).await });
     }
 
     fn health(&self) -> f64 {
@@ -218,7 +283,11 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn set_food_level(&self, level: i32) {
-        self.player.set_food_level(level.clamp(0, 20) as u8);
+        let Some(player) = self.owned_handle() else {
+            return;
+        };
+        let level = level.clamp(0, 20) as u8;
+        crate::spawn(async move { player.set_food_level(level).await });
     }
 
     fn saturation(&self) -> f64 {
@@ -304,25 +373,36 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn set_game_mode(&self, mode: GameMode) {
-        self.player.set_gamemode(to_pumpkin_gamemode(mode));
+        let Some(player) = self.owned_handle() else {
+            return;
+        };
+        let mode = to_pumpkin_gamemode(mode);
+        crate::spawn(async move {
+            player.set_gamemode(mode).await;
+        });
     }
 
     fn teleport(&self, location: &Location, success: Option<&str>, fail: Option<&str>) {
-        let Some(world) = world_by_name(&self.server, &location.extent) else {
+        let (Some(world), Some(player)) = (
+            world_by_name(&self.server, &location.extent),
+            self.owned_handle(),
+        ) else {
             if let Some(fail) = fail {
                 self.print_raw(fail);
             }
             return;
         };
-        self.player.teleport(
-            (location.x, location.y, location.z),
-            Some(location.yaw),
-            Some(location.pitch),
-            world,
-        );
-        if let Some(success) = success {
-            self.print_raw(success);
-        }
+        let position = (location.x, location.y, location.z);
+        let (yaw, pitch) = (location.yaw, location.pitch);
+        let success = success.map(legacy);
+        crate::spawn(async move {
+            player
+                .teleport(position, Some(yaw), Some(pitch), world)
+                .await;
+            if let Some(success) = success {
+                player.send_system_message(success, false);
+            }
+        });
     }
 
     fn print_raw(&self, message: &str) {

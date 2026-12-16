@@ -80,7 +80,7 @@ fn say(sender: &CommandSender, message: &str) {
 struct ListRegions;
 
 impl CommandHandler for ListRegions {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -93,8 +93,7 @@ impl CommandHandler for ListRegions {
         //
         // Checked before the region manager is fetched, which is what Java's order amounts
         // to: `checkWorld` and then the permission, with `checkRegionManager` after it.
-        let server = crate::platform().server();
-        if !crate::perms::has_plugin_permission(&sender, &server, "region.list") {
+        if !crate::perms::has_plugin_permission(&sender, "region.list").await {
             return crate::regions::fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -157,7 +156,7 @@ impl CommandHandler for ListRegions {
 struct Reload;
 
 impl CommandHandler for Reload {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -171,8 +170,7 @@ impl CommandHandler for Reload {
         // because it adds that itself, so this asks for `worldguard:reload` — which is
         // `nodes::RELOAD`, and is Java's spelling rather than the `worldguard:admin.reload`
         // this port used to register.
-        let server = crate::platform().server();
-        if !crate::perms::has_plugin_permission(&sender, &server, "reload") {
+        if !crate::perms::has_plugin_permission(&sender, "reload").await {
             return crate::regions::fail(crate::region_ops::NO_PERMISSION);
         }
 
@@ -202,7 +200,7 @@ impl CommandHandler for Reload {
 struct Version;
 
 impl CommandHandler for Version {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -223,7 +221,7 @@ struct Help {
 }
 
 impl CommandHandler for Help {
-    fn handle(
+    async fn handle(
         &self,
         sender: CommandSender,
         _server: pumpkin_plugin_api::Server,
@@ -241,7 +239,7 @@ impl CommandHandler for Help {
 /// `node` is the bare suffix: the host prefixes it with the plugin name. A node
 /// that already contains a colon is passed through unchanged, so `nodes::resolved`
 /// is the single place that decides which of the two it is.
-fn register(context: &Context, command: pumpkin_plugin_api::command::Command, node: &str) {
+async fn register(context: &Context, command: pumpkin_plugin_api::command::Command, node: &str) {
     // Infallible on this host, but the node is what decides whether the command
     // is visible at all, so the node is asserted against the namespace here
     // rather than left to be discovered in game.
@@ -251,7 +249,7 @@ fn register(context: &Context, command: pumpkin_plugin_api::command::Command, no
         "the command root '{node}' would resolve to '{resolved}', which is outside the {}: namespace",
         crate::nodes::NAMESPACE
     );
-    context.register_command(command, node);
+    context.register_command(command, node.to_string()).await;
 }
 
 /// Register both command roots.
@@ -268,13 +266,13 @@ fn register(context: &Context, command: pumpkin_plugin_api::command::Command, no
 /// [`crate::region_players`], and the two in this file — and
 /// `every_node_is_either_a_command_root_or_a_handler_check` below fails the build if a node
 /// is registered without one of them.
-pub fn register_all(context: &Context) {
-    register_regions(context);
-    register_wg(context);
+pub async fn register_all(context: &Context) {
+    register_regions(context).await;
+    register_wg(context).await;
 }
 
 /// Register `/rg`.
-fn register_regions(context: &Context) {
+async fn register_regions(context: &Context) {
     use pumpkin_plugin_api::command::Command;
 
     /// A `<id>` argument that carries the handler itself.
@@ -670,11 +668,11 @@ fn register_regions(context: &Context) {
             .execute(crate::regions::Shrink),
     );
 
-    register(context, command, crate::nodes::USE);
+    register(context, command, crate::nodes::USE).await;
 }
 
 /// Register `/wg`.
-fn register_wg(context: &Context) {
+async fn register_wg(context: &Context) {
     use pumpkin_plugin_api::command::Command;
 
     let command = Command::new(
@@ -691,7 +689,7 @@ fn register_wg(context: &Context) {
         ],
     }));
 
-    register(context, command, crate::nodes::USE);
+    register(context, command, crate::nodes::USE).await;
 }
 
 #[cfg(test)]
@@ -865,10 +863,7 @@ mod tests {
     /// * a node a handler asks for — the string argument of a `perms::has_plugin_permission`
     ///   call, which is how every other check in this crate is written.
     ///
-    /// The per-region nodes are not exempt from this and are the reason it matters: they
-    /// cannot be registered at all, so `perms::granted` supplies Java's `OP` default for
-    /// them, and the only thing standing between a player and somebody else's build is one
-    /// of these checks.
+    /// Commands register their per-region nodes when they resolve the region and action.
     #[test]
     fn every_node_is_either_a_command_root_or_a_handler_check() {
         let roots = root_nodes();
@@ -886,6 +881,7 @@ mod tests {
         for (node, description) in crate::nodes::ALL {
             assert!(
                 node == crate::nodes::BYPASS
+                    || node == crate::nodes::NOTIFY
                     || checked.iter().any(|asked| asked == node)
                     || roots.iter().any(|root| root == node),
                 "{node} ({description}) is registered but nothing reaches it. It is neither a \
