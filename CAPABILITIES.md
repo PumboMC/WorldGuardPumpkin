@@ -86,6 +86,10 @@ checked one step along the move.
 
 ## Not covered by any flag
 
+- Item frames, paintings, armor stands and end crystals: players placing, using or
+  hitting them are checked as `build`. Arrows, tridents and explosions can still break
+  them, because the host ignores a cancelled projectile hit and fires no damage event
+  for them.
 - Filling a bucket: the host removes the liquid before its event, so refusing it
   would delete the liquid. Emptying a bucket is checked as `block-place`.
 - Interactions are attributed to the exploding, pushing or spreading block or

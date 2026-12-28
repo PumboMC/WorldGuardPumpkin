@@ -526,8 +526,8 @@ struct ItemUse {
 /// Port of `EventAbstractionListener#handleBlockRightClick`, the bucket handler and the
 /// lighter path of `RegionProtectionListener#onPlaceBlock`, keyed by item.
 ///
-/// Minecarts, boats, armor stands, end crystals and spawn eggs spawn an entity
-/// (`vehicle-place` for vehicles, `build` for the rest); filled buckets place their fluid;
+/// Minecarts, boats, armor stands, end crystals, item frames, paintings and spawn eggs
+/// spawn an entity (`vehicle-place` for vehicles, `build` for the rest); filled buckets place their fluid;
 /// flint and steel and fire charges place fire, or light the clicked campfire or candle.
 fn held_item_use(item: &str, clicked: &str) -> Option<ItemUse> {
     let item = item.strip_prefix("minecraft:").unwrap_or(item);
@@ -544,7 +544,11 @@ fn held_item_use(item: &str, clicked: &str) -> Option<ItemUse> {
             vec![builtin::PLACE_VEHICLE.clone()],
             "place vehicles",
         )
-    } else if matches!(item, "armor_stand" | "end_crystal") || item.ends_with("_spawn_egg") {
+    } else if matches!(
+        item,
+        "armor_stand" | "end_crystal" | "item_frame" | "glow_item_frame" | "painting"
+    ) || item.ends_with("_spawn_egg")
+    {
         (ItemTarget::Placed, Vec::new(), "place things")
     } else if matches!(item, "flint_and_steel" | "fire_charge") {
         if clicked == "tnt" {
@@ -1465,6 +1469,11 @@ mod event_tests {
         assert_eq!(boat.target, ItemTarget::Placed);
         assert_eq!(flags(boat), ["vehicle-place"]);
         assert!(flags(held_item_use("zombie_spawn_egg", "stone").unwrap()).is_empty());
+        for item in ["minecraft:item_frame", "glow_item_frame", "painting"] {
+            let hanging = held_item_use(item, "stone").unwrap();
+            assert_eq!(hanging.target, ItemTarget::Placed);
+            assert!(flags(hanging).is_empty());
+        }
         let fire = held_item_use("flint_and_steel", "stone").unwrap();
         assert_eq!(fire.target, ItemTarget::Placed);
         assert_eq!(flags(fire), ["block-place", "lighter"]);
