@@ -332,7 +332,25 @@ fn is_boat(kind: &EntityType) -> bool {
     )
 }
 
-/// Port of `RegionProtectionListener#onUseEntity` for a player's right click.
+/// The flags and denial message for a player's click on an entity, or `None` when this
+/// listener does not decide it.
+///
+/// Attacks follow the building branch of `RegionProtectionListener#onDamageEntity`. They
+/// are refused here because the host fires no damage event for entities that are not
+/// living, such as item frames. Vehicles, animals and players have their own listeners.
+fn click_check(kind: EntityType, attack: bool) -> Option<(Vec<Arc<dyn Flag>>, &'static str)> {
+    if attack && matches!(kind, EntityType::ChestMinecart | EntityType::HopperMinecart) {
+        return None;
+    }
+    match entity_use(kind) {
+        EntityUse::Building => Some((Vec::new(), "change that")),
+        EntityUse::Interact if !attack => Some((vec![builtin::INTERACT.clone()], "use that")),
+        EntityUse::Free | EntityUse::Ridden | EntityUse::Interact => None,
+    }
+}
+
+/// Port of `RegionProtectionListener#onUseEntity` for a player's right click, and of the
+/// building branch of `#onDamageEntity` for a left click.
 struct OnPlayerInteractEntity;
 
 impl EventHandler<PlayerInteractEntityEvent> for OnPlayerInteractEntity {
@@ -340,16 +358,15 @@ impl EventHandler<PlayerInteractEntityEvent> for OnPlayerInteractEntity {
         let Ok(mut data) = event.get() else {
             return;
         };
-        if data.cancelled || matches!(data.action, EntityInteractionAction::Attack) {
+        if data.cancelled {
             return;
         }
         let Some(entity) = data.player.get_world().get_entity_by_id(data.entity_id) else {
             return;
         };
-        let (flags, what) = match entity_use(entity.get_type()) {
-            EntityUse::Free | EntityUse::Ridden => return,
-            EntityUse::Building => (Vec::new(), "change that"),
-            EntityUse::Interact => (vec![builtin::INTERACT.clone()], "use that"),
+        let attack = matches!(data.action, EntityInteractionAction::Attack);
+        let Some((flags, what)) = click_check(entity.get_type(), attack) else {
+            return;
         };
         let (x, y, z) = entity.get_position();
         let guard = Guard::new(&crate::platform());
@@ -414,5 +431,39 @@ mod tests {
         assert_eq!(entity_use(EntityType::BambooRaft), EntityUse::Ridden);
         assert_eq!(entity_use(EntityType::Villager), EntityUse::Interact);
         assert_eq!(entity_use(EntityType::Cow), EntityUse::Interact);
+    }
+
+    #[test]
+    fn attacks_on_building_entities_need_build() {
+        for kind in [
+            EntityType::ItemFrame,
+            EntityType::GlowItemFrame,
+            EntityType::Painting,
+            EntityType::LeashKnot,
+            EntityType::ArmorStand,
+            EntityType::EndCrystal,
+        ] {
+            let (flags, what) = click_check(kind, true).unwrap();
+            assert!(flags.is_empty());
+            assert_eq!(what, "change that");
+        }
+    }
+
+    #[test]
+    fn attacks_with_their_own_listener_are_left_alone() {
+        for kind in [
+            EntityType::Player,
+            EntityType::Zombie,
+            EntityType::Cow,
+            EntityType::Villager,
+            EntityType::Minecart,
+            EntityType::ChestMinecart,
+            EntityType::HopperMinecart,
+            EntityType::OakBoat,
+        ] {
+            assert!(click_check(kind, true).is_none());
+        }
+        assert!(click_check(EntityType::ChestMinecart, false).is_some());
+        assert!(click_check(EntityType::Cow, false).is_some());
     }
 }

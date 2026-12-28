@@ -463,15 +463,9 @@ fn display_text(
             ("unset location".to_string(), None)
         };
     }
-    // The fallback uses the explicit value, not its inherited/default display.
-    (
-        shorten(
-            &explicit
-                .map(ToString::to_string)
-                .unwrap_or_else(|| "null".to_string()),
-        ),
-        None,
-    )
+    // Keep fallback previews on one line, including saved values of unknown flags.
+    let display = explicit.map_or_else(|| "null".to_string(), ToString::to_string);
+    (shorten(&plain_legacy(&display).replace('\n', "\\n")), None)
 }
 
 fn text_length(text: &TextComponent) -> usize {
@@ -603,6 +597,16 @@ mod tests {
                 .unwrap();
         assert_eq!(parsed.page, Some(4));
         assert_eq!(parsed.value, None);
+    }
+
+    #[test]
+    fn fallback_values_are_previewed_without_legacy_colours_or_line_breaks() {
+        let flag = UnknownFlag::new("external");
+        let value = FlagValue::String("§6Gold\n§eYellow".to_string());
+        assert_eq!(
+            display_text(&flag, Some(&value), None, Some(&value)),
+            ("Gold\\nYellow".to_string(), None)
+        );
     }
 
     #[test]

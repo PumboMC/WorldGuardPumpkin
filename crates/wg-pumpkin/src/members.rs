@@ -30,10 +30,11 @@ struct MemberArgs {
 }
 
 /// Split quoted arguments without treating an unclosed quote as a player name.
-fn tokenize(input: &str) -> Result<Vec<String>, String> {
+fn tokenize(input: &str) -> Result<Vec<(String, bool)>, String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quote = None;
+    let mut quoted = false;
     let mut started = false;
     for ch in input.chars() {
         if let Some(delimiter) = quote {
@@ -44,10 +45,12 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
             }
         } else if ch == '"' || ch == '\'' {
             quote = Some(ch);
+            quoted |= !started;
             started = true;
         } else if ch.is_whitespace() {
             if started {
-                words.push(std::mem::take(&mut word));
+                words.push((std::mem::take(&mut word), quoted));
+                quoted = false;
                 started = false;
             }
         } else {
@@ -59,7 +62,7 @@ fn tokenize(input: &str) -> Result<Vec<String>, String> {
         return Err("Unclosed quote in command arguments.".into());
     }
     if started {
-        words.push(word);
+        words.push((word, quoted));
     }
     Ok(words)
 }
@@ -73,9 +76,9 @@ impl MemberArgs {
         let mut positional = Vec::new();
         let mut index = 0;
         while index < words.len() {
-            let word = &words[index];
+            let (word, quoted) = &words[index];
             index += 1;
-            if word.starts_with('-') && word.len() > 1 {
+            if !quoted && word.starts_with('-') && word.len() > 1 {
                 for flag in word[1..].chars() {
                     match flag {
                         'n' => name_only = true,
@@ -86,6 +89,7 @@ impl MemberArgs {
                             }
                             let value = words
                                 .get(index)
+                                .map(|(value, _)| value)
                                 .filter(|s| !s.is_empty() && !s.starts_with('-'))
                                 .ok_or("No value specified for the '-w' flag.")?;
                             world = Some(value.clone());
@@ -397,6 +401,14 @@ impl CommandHandler for RemoveOwner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_region_id_starting_with_a_dash_is_not_a_switch() {
+        let args = MemberArgs::parse("-w \"world\" \"-market\" Alex", false, true).unwrap();
+        assert_eq!(args.world.as_deref(), Some("world"));
+        assert_eq!(args.id, "-market");
+        assert_eq!(args.names, ["Alex"]);
+    }
 
     #[test]
     fn switches_work_before_between_and_after_positionals() {

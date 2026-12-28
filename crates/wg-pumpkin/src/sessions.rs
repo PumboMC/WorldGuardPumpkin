@@ -10,7 +10,7 @@ use pumpkin_plugin_api::{Context, Server};
 use wg_core::local_player::LocalPlayer;
 use wg_core::protection::association::subject;
 use wg_core::protection::flags::builtin;
-use wg_core::session::{MoveType, RUN_DELAY_TICKS};
+use wg_core::session::{MoveDenial, MoveType, RUN_DELAY_TICKS};
 use wg_core::util::locations::Location;
 
 use crate::events::Guard;
@@ -100,19 +100,18 @@ async fn test_move(
     );
     let set = guard.regions(&destination);
     let forced = move_type != MoveType::Move;
-    let bypass =
-        session.needs_boundary_bypass(&player, &destination, set.as_ref(), move_type, forced)
-            && guard.has_bypass(&wrapped).await;
-    session
-        .validate_move_with_bypass(
-            &player,
-            &destination,
-            set.as_ref(),
-            move_type,
-            forced,
-            bypass,
-        )
-        .is_none()
+    match session.check_move(&player, &destination, set.as_ref(), move_type, forced) {
+        MoveDenial::Allowed => true,
+        MoveDenial::Denied => false,
+        MoveDenial::Bypassable => {
+            if guard.has_bypass(&wrapped).await {
+                true
+            } else {
+                session.announce_boundary_denial(&player, &destination, set.as_ref(), move_type);
+                false
+            }
+        }
+    }
 }
 
 impl EventHandler<PlayerMoveEvent> for OnMove {

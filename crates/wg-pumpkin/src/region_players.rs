@@ -18,7 +18,7 @@ use wg_core::util::locations::Location;
 
 use crate::player::PumpkinPlayer;
 use crate::player::legacy;
-use crate::region_ops::{existing_region, manager_of, region_here, word};
+use crate::region_ops::{existing_region, flag_world, manager_of, region_here, word};
 use crate::regions::fail;
 
 /// The player behind a sender, or `None` for the console and the other non-players.
@@ -132,10 +132,9 @@ enum Mode {
     Center,
 }
 
-/// `/rg teleport <id>`
+/// `/rg teleport [-c|-s] [-w world] <id>`
 ///
-/// Aliases `teleport` and `tp`. Java's usage is `[-w world] [-c|s] <id>`; the world switch
-/// is not expressible, so `-c` and `-s` are literals standing immediately before the id.
+/// Aliases `teleport` and `tp`. Without `-w`, use the sender's world.
 #[derive(Clone, Copy)]
 pub struct Teleport {
     mode: Mode,
@@ -179,7 +178,10 @@ impl CommandHandler for Teleport {
         args: ConsumedArgs,
     ) -> Result<i32, CommandError> {
         let player = require_player(&sender)?;
-        let manager = manager_of(&sender)?;
+        let manager = match word(&args, "world") {
+            Some(world) => flag_world(&sender, Some(&world))?.1,
+            None => manager_of(&sender)?,
+        };
 
         let Some(id) = word(&args, "id") else {
             return fail("[-w world] [-c|s] <id>");
@@ -212,7 +214,7 @@ impl CommandHandler for Teleport {
                 if player.game_mode() != GameMode::Spectator {
                     return fail("Center teleport is only available in Spectator gamemode.");
                 }
-                centre_of(&player.world_name(), &region)
+                centre_of(manager.name(), &region)
             }
             _ => {
                 let (flag, missing) = self.location_flag();
@@ -222,12 +224,10 @@ impl CommandHandler for Teleport {
                 let Some(location) = value.as_location() else {
                     return fail(missing);
                 };
-                // The flag's own facing is kept, as Java's `Location` carries it. The world
-                // comes from the flag too, but the sender's is what the command acted on,
-                // and the two are the same unless the flag names another world.
+                // Keep the flag's facing and explicit world, if it names one.
                 let mut location = location.clone();
                 if location.extent.is_empty() {
-                    location.extent = player.world_name();
+                    location.extent = manager.name().to_owned();
                 }
                 location
             }

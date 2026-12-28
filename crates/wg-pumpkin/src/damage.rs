@@ -151,7 +151,8 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
         let Ok(mut data) = event.get() else {
             return;
         };
-        let Some(player) = participant(&server, data.entity_id) else {
+        let mut players = PlayerIndex::new(&server);
+        let Some(player) = players.get(&data.target_world, data.entity_id) else {
             return;
         };
         let player: Arc<dyn LocalPlayer> = player;
@@ -362,6 +363,9 @@ fn direct_mob_damage_denied(
 ///
 /// The numeric id comes from `player.as-entity().get-id()`, which is the only route from a
 /// `player` to the id the events carry: `player.get-id()` is a uuid.
+///
+/// Prefer [`PlayerIndex::get`] where the event carries a world: this scans every online
+/// player.
 pub(crate) fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>> {
     let shared = crate::platform().server();
     let handle = server
@@ -369,6 +373,51 @@ pub(crate) fn participant(server: &Server, id: i32) -> Option<Arc<PumpkinPlayer>
         .into_iter()
         .find(|candidate| i64::from(candidate.as_entity().get_id()) == i64::from(id))?;
     Some(Arc::new(PumpkinPlayer::new(handle, shared)))
+}
+
+/// Online players, fetched at most once per event, for resolving numeric entity ids.
+///
+/// The id has to be matched against every player because the host exposes no
+/// player-by-entity-id lookup. The world can say whether an id belongs to a player at all,
+/// though, so the scan only runs for ids that are players: a mob-versus-mob hit asks the
+/// world twice and touches no player list.
+struct PlayerIndex<'a> {
+    server: &'a Server,
+    handles: Option<Vec<Option<pumpkin_plugin_api::player::Player>>>,
+}
+
+impl<'a> PlayerIndex<'a> {
+    const fn new(server: &'a Server) -> Self {
+        Self {
+            server,
+            handles: None,
+        }
+    }
+
+    /// The player with this numeric entity id, if `world` reports that entity as a player.
+    fn get(&mut self, world: &pumpkin_plugin_api::World, id: i32) -> Option<Arc<PumpkinPlayer>> {
+        if world.get_entity_by_id(id)?.get_type() != pumpkin_plugin_api::EntityType::Player {
+            return None;
+        }
+        let handles = self.handles.get_or_insert_with(|| {
+            self.server
+                .get_all_players()
+                .into_iter()
+                .map(Some)
+                .collect()
+        });
+        for slot in handles.iter_mut() {
+            let Some(candidate) = slot else { continue };
+            if i64::from(candidate.as_entity().get_id()) == i64::from(id) {
+                let handle = slot.take().expect("matched above");
+                return Some(Arc::new(PumpkinPlayer::new(
+                    handle,
+                    crate::platform().server(),
+                )));
+            }
+        }
+        None
+    }
 }
 
 /// Refuse damage from a firework or creeper where its source-specific flag denies it.
@@ -486,15 +535,24 @@ async fn damage_by_entity_denied(
     event: &pumpkin_plugin_api::events::EntityDamageByEntityEvent,
 ) -> bool {
     let mut denied = false;
+    let mut players = PlayerIndex::new(server);
     // A projectile's shooter is the attacker, as Java's cause chain makes it.
-    let attacker = participant(server, event.damager_id).or_else(|| {
-        let handle = server.get_player_by_uuid(event.shooter_uuid?)?;
-        Some(Arc::new(PumpkinPlayer::new(
-            handle,
-            crate::platform().server(),
-        )))
-    });
-    let defender = participant(server, event.entity_id);
+    let attacker = players
+        .get(&event.target_world, event.damager_id)
+        .or_else(|| {
+            let handle = server.get_player_by_uuid(event.shooter_uuid?)?;
+            Some(Arc::new(PumpkinPlayer::new(
+                handle,
+                crate::platform().server(),
+            )))
+        });
+    // The index hands each player out once, so a player hurting themselves reuses the
+    // attacker rather than reading as a non-player victim.
+    let defender = if event.damager_id == event.entity_id {
+        attacker.clone()
+    } else {
+        players.get(&event.target_world, event.entity_id)
+    };
     if explosive_damage_denied(server, event, attacker.as_deref()) {
         return true;
     }
@@ -617,7 +675,8 @@ impl EventHandler<EntityDamageByBlockEvent> for OnEntityDamageByBlock {
         if data.cancelled || !damage_cause_is(&data.cause, "fall") {
             return;
         }
-        let Some(victim) = participant(&server, data.entity_id) else {
+        let mut players = PlayerIndex::new(&server);
+        let Some(victim) = players.get(&data.target_world, data.entity_id) else {
             return;
         };
 

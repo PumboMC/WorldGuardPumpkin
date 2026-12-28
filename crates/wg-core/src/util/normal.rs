@@ -9,7 +9,14 @@ use std::fmt;
 use unicode_normalization::UnicodeNormalization;
 
 /// Normalise a string: lowercase, then NFC.
+///
+/// ASCII is already NFC (no ASCII character decomposes or composes), and lowercasing it
+/// is a byte-local operation, so the whole normalisation machinery is skipped for the
+/// region ids and flag names that are almost always ASCII.
 pub fn normalize(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     name.to_lowercase().nfc().collect()
 }
 
@@ -79,6 +86,24 @@ mod tests {
     fn normalize_composes_nfc() {
         // "e" + COMBINING ACUTE ACCENT composes to the precomposed form.
         assert_eq!(normalize("Cafe\u{0301}"), "caf\u{00e9}");
+    }
+
+    /// The ASCII shortcut has to answer exactly what the NFC path answers.
+    #[test]
+    fn ascii_fast_path_agrees_with_nfc() {
+        use unicode_normalization::UnicodeNormalization;
+
+        for text in [
+            "",
+            "__GLOBAL__",
+            "MyRegion-1_2",
+            "abcXYZ0123",
+            " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~",
+        ] {
+            assert!(text.is_ascii());
+            let nfc: String = text.to_lowercase().nfc().collect();
+            assert_eq!(normalize(text), nfc, "{text:?}");
+        }
     }
 
     #[test]
