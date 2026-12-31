@@ -204,6 +204,9 @@ impl PumpkinPlatform {
         self.config.reload(&worlds).map_err(|error| format!(
             "Configuration reload failed: {error}. Previous configuration and regions remain active."
         ))?;
+        if let Some(sessions) = crate::try_sessions() {
+            sessions.set_disable_permission_cache(self.config.disable_permission_cache());
+        }
         self.reload_regions(flags)
             .map_err(|error| format!("Configuration reloaded, but {error}"))
     }

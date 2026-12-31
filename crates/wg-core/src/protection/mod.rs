@@ -51,7 +51,7 @@ impl FlagValueCalculator {
         global_region: Option<Arc<ProtectedRegion>>,
     ) -> Self {
         let mut applicable = regions;
-        applicable.sort_by(|a, b| crate::protection::regions::compare_regions(a, b));
+        crate::protection::regions::sort_regions(&mut applicable);
         if let Some(global) = &global_region {
             applicable.push(global.clone());
         }
@@ -118,14 +118,11 @@ impl FlagValueCalculator {
             }
         }
 
-        let mut current = Some(region.clone());
         let group_flag = flag.region_group_flag();
-        // `seen` accumulates the visited regions, exactly as Java does, because
-        // the association is computed against the whole visited prefix.
-        let mut seen: Vec<Arc<ProtectedRegion>> = Vec::new();
+        let mut current_owned: Option<Arc<ProtectedRegion>> = None;
 
-        while let Some(node) = current {
-            seen.push(node.clone());
+        loop {
+            let node = current_owned.as_ref().unwrap_or(region);
 
             if let Some(value) = node.flag(flag) {
                 let use_value = match &group_flag {
@@ -141,7 +138,19 @@ impl FlagValueCalculator {
                             None => false,
                             Some(group) => match subject {
                                 None => group_contains(group, Association::NonMember),
-                                Some(subject) => group_contains(group, subject.association(&seen)),
+                                Some(subject) => {
+                                    // `seen` accumulates the visited prefix lazily,
+                                    // only when a flag is actually set with a group
+                                    // and a subject.
+                                    let mut seen: Vec<Arc<ProtectedRegion>> = Vec::new();
+                                    let mut walk = Some(region.clone());
+                                    while let Some(visited) = walk {
+                                        let done = Arc::ptr_eq(&visited, node);
+                                        walk = if done { None } else { visited.parent() };
+                                        seen.push(visited);
+                                    }
+                                    group_contains(group, subject.association(&seen))
+                                }
                             },
                         }
                     }
@@ -152,7 +161,10 @@ impl FlagValueCalculator {
                 }
             }
 
-            current = node.parent();
+            match node.parent() {
+                Some(parent) => current_owned = Some(parent),
+                None => break,
+            }
         }
 
         None
@@ -168,11 +180,10 @@ impl FlagValueCalculator {
         subject: Option<&dyn RegionAssociable>,
     ) -> Option<FlagValue> {
         let group_flag = map_flag.region_group_flag();
-        let mut current = Some(region.clone());
-        let mut seen: Vec<Arc<ProtectedRegion>> = Vec::new();
+        let mut current_owned: Option<Arc<ProtectedRegion>> = None;
 
-        while let Some(node) = current {
-            seen.push(node.clone());
+        loop {
+            let node = current_owned.as_ref().unwrap_or(region);
 
             let value = node.flag(map_flag);
             if let Some(entries) = value.as_ref().and_then(|v| v.as_map())
@@ -189,7 +200,16 @@ impl FlagValueCalculator {
                             None => false,
                             Some(group) => match subject {
                                 None => group_contains(group, Association::NonMember),
-                                Some(subject) => group_contains(group, subject.association(&seen)),
+                                Some(subject) => {
+                                    let mut seen: Vec<Arc<ProtectedRegion>> = Vec::new();
+                                    let mut walk = Some(region.clone());
+                                    while let Some(visited) = walk {
+                                        let done = Arc::ptr_eq(&visited, node);
+                                        walk = if done { None } else { visited.parent() };
+                                        seen.push(visited);
+                                    }
+                                    group_contains(group, subject.association(&seen))
+                                }
                             },
                         }
                     }
@@ -200,7 +220,10 @@ impl FlagValueCalculator {
                 }
             }
 
-            current = node.parent();
+            match node.parent() {
+                Some(parent) => current_owned = Some(parent),
+                None => break,
+            }
         }
 
         None
@@ -211,21 +234,34 @@ impl FlagValueCalculator {
     /// Port of `getMembership`. A region is "counted" unless its effective
     /// `passthrough` is `ALLOW`, or a higher-priority counted region exists.
     pub fn membership(&self, subject: &dyn RegionAssociable) -> MembershipResult {
+        self.membership_with_cache(subject, &[])
+    }
+
+    fn membership_with_cache(
+        &self,
+        subject: &dyn RegionAssociable,
+        passthrough_allows: &[Option<bool>],
+    ) -> MembershipResult {
         let mut minimum_priority = i32::MIN;
         let mut result = MembershipResult::NoRegions;
         let mut ignored: Vec<Arc<ProtectedRegion>> = Vec::new();
 
-        for region in &self.applicable {
+        for (index, region) in self.applicable.iter().enumerate() {
             let priority = Self::priority_of(region);
 
             if priority < minimum_priority {
                 break;
             }
 
-            if Self::effective_flag_of(region, &PASSTHROUGH, Some(subject))
-                .and_then(|v| v.as_state())
-                == Some(State::Allow)
-            {
+            let passthrough_allow = match passthrough_allows.get(index).copied().flatten() {
+                Some(cached) => cached,
+                None => {
+                    Self::effective_flag_of(region, &PASSTHROUGH, Some(subject))
+                        .and_then(|v| v.as_state())
+                        == Some(State::Allow)
+                }
+            };
+            if passthrough_allow {
                 continue;
             }
 
@@ -287,8 +323,16 @@ impl FlagValueCalculator {
         let mut minimum_priority = i32::MIN;
         let mut considered: Vec<(Arc<ProtectedRegion>, FlagValue)> = Vec::new();
         let mut ignored_parents: Vec<Arc<ProtectedRegion>> = Vec::new();
+        let cache_passthrough = subject.is_some()
+            && flag.implicitly_set_with_membership()
+            && flag.uses_membership_as_default();
+        let mut passthrough_allows: Vec<Option<bool>> = if cache_passthrough {
+            vec![None; self.applicable.len()]
+        } else {
+            Vec::new()
+        };
 
-        for region in &self.applicable {
+        for (index, region) in self.applicable.iter().enumerate() {
             let priority = Self::priority_of(region);
 
             if priority < minimum_priority {
@@ -314,12 +358,16 @@ impl FlagValueCalculator {
             add_parents(&mut ignored_parents, region);
 
             // `build` is implicitly set wherever `passthrough` is not ALLOW.
-            if priority != minimum_priority
-                && flag.implicitly_set_with_membership()
-                && Self::effective_flag_of(region, &PASSTHROUGH, subject).and_then(|v| v.as_state())
-                    != Some(State::Allow)
-            {
-                minimum_priority = priority;
+            if priority != minimum_priority && flag.implicitly_set_with_membership() {
+                let allows = Self::effective_flag_of(region, &PASSTHROUGH, subject)
+                    .and_then(|v| v.as_state())
+                    == Some(State::Allow);
+                if let Some(slot) = passthrough_allows.get_mut(index) {
+                    *slot = Some(allows);
+                }
+                if !allows {
+                    minimum_priority = priority;
+                }
             }
         }
 
@@ -327,7 +375,7 @@ impl FlagValueCalculator {
             // Java throws a `NullPointerException` here because `build`
             // declares `requiresSubject`; the caller is expected to have caught
             // that before reaching this point.
-            match subject.map(|s| self.membership(s)) {
+            match subject.map(|s| self.membership_with_cache(s, &passthrough_allows)) {
                 Some(MembershipResult::Fail) => return Vec::new(),
                 Some(MembershipResult::Success) => return vec![FlagValue::State(State::Allow)],
                 Some(MembershipResult::NoRegions) | None => {}
@@ -557,9 +605,7 @@ impl RegionResultSet {
         regions: Vec<Arc<ProtectedRegion>>,
         global_region: Option<Arc<ProtectedRegion>>,
     ) -> Self {
-        let mut sorted = regions;
-        sorted.sort_by(|a, b| crate::protection::regions::compare_regions(a, b));
-        Self::from_sorted_list(sorted, global_region)
+        Self::from_sorted_list(regions, global_region)
     }
 
     /// The underlying calculator, for callers that need the walk.

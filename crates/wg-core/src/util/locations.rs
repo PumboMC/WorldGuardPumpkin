@@ -65,7 +65,7 @@ impl Location {
 /// Whether two locations sit in different blocks, matching
 /// `com.sk89q.worldguard.util.Locations.isDifferentBlock`.
 pub fn is_different_block(a: &Location, b: &Location) -> bool {
-    a.to_block_point() != b.to_block_point()
+    a.extent != b.extent || a.to_block_point() != b.to_block_point()
 }
 
 #[cfg(test)]
@@ -79,6 +79,8 @@ mod tests {
         let c = Location::new("world", 1.0, 64.0, 0.1);
         assert!(!is_different_block(&a, &b));
         assert!(is_different_block(&a, &c));
+        let other_world = Location::new("world_nether", 0.1, 64.0, 0.1);
+        assert!(is_different_block(&a, &other_world));
     }
 
     #[test]

@@ -31,7 +31,11 @@
 //! would make `/rg select spawn && /rg claim` grow the region by one block on every face,
 //! which is exactly what an earlier version of `cuboid_bounds` did.
 
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use pumpkin_plugin_api::ipc;
+use wg_core::protection::flags::Flag;
 
 #[derive(Debug, PartialEq)]
 struct EditRequest {
@@ -72,6 +76,112 @@ fn decode_edit(mut input: &[u8]) -> Result<EditRequest, String> {
     })
 }
 
+const WORLD_CACHE_TTL: Duration = Duration::from_secs(2);
+
+struct CachedWorld {
+    level: String,
+    dimension: String,
+    resource_name: String,
+    checked_at: Instant,
+}
+
+static WORLD_CACHE: Mutex<Vec<CachedWorld>> = Mutex::new(Vec::new());
+
+fn lookup_cached_world(
+    cache: &[CachedWorld],
+    level: &str,
+    dimension: &str,
+    now: Instant,
+) -> Option<String> {
+    cache
+        .iter()
+        .find(|entry| {
+            entry.level == level
+                && entry.dimension == dimension
+                && now.duration_since(entry.checked_at) < WORLD_CACHE_TTL
+        })
+        .map(|entry| entry.resource_name.clone())
+}
+
+fn store_cached_world(
+    cache: &mut Vec<CachedWorld>,
+    level: String,
+    dimension: String,
+    resource_name: String,
+    now: Instant,
+) {
+    cache.retain(|entry| now.duration_since(entry.checked_at) < WORLD_CACHE_TTL);
+    if let Some(existing) = cache
+        .iter_mut()
+        .find(|entry| entry.level == level && entry.dimension == dimension)
+    {
+        existing.resource_name = resource_name;
+        existing.checked_at = now;
+    } else {
+        cache.push(CachedWorld {
+            level,
+            dimension,
+            resource_name,
+            checked_at: now,
+        });
+    }
+}
+
+fn resolve_edit_world(
+    server: &pumpkin_plugin_api::Server,
+    level: &str,
+    dimension: &str,
+) -> Result<String, String> {
+    let now = Instant::now();
+    {
+        let cache = WORLD_CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(name) = lookup_cached_world(&cache, level, dimension, now) {
+            return Ok(name);
+        }
+    }
+    let world = server
+        .get_all_worlds()
+        .into_iter()
+        .find(|world| world.get_name() == level && world.get_dimension() == dimension)
+        .ok_or("Unknown edit world")?;
+    let resource_name = crate::player::world_resource_name(&world);
+    let mut cache = WORLD_CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    store_cached_world(
+        &mut cache,
+        level.to_string(),
+        dimension.to_string(),
+        resource_name.clone(),
+        now,
+    );
+    Ok(resource_name)
+}
+
+fn edit_flags(actions: u8) -> &'static [Arc<dyn Flag>] {
+    static BREAK_FLAGS: OnceLock<[Arc<dyn Flag>; 1]> = OnceLock::new();
+    static PLACE_FLAGS: OnceLock<[Arc<dyn Flag>; 1]> = OnceLock::new();
+    static BOTH_FLAGS: OnceLock<[Arc<dyn Flag>; 2]> = OnceLock::new();
+    match actions {
+        1 => BREAK_FLAGS
+            .get_or_init(|| [wg_core::protection::flags::builtin::BLOCK_BREAK.clone()])
+            .as_slice(),
+        2 => PLACE_FLAGS
+            .get_or_init(|| [wg_core::protection::flags::builtin::BLOCK_PLACE.clone()])
+            .as_slice(),
+        _ => BOTH_FLAGS
+            .get_or_init(|| {
+                [
+                    wg_core::protection::flags::builtin::BLOCK_BREAK.clone(),
+                    wg_core::protection::flags::builtin::BLOCK_PLACE.clone(),
+                ]
+            })
+            .as_slice(),
+    }
+}
+
 /// Authenticated WorldEdit-only IPC, checked again for every actual block write.
 pub async fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
     let request = decode_edit(message)?;
@@ -80,30 +190,18 @@ pub async fn authorize_edit(message: &[u8]) -> Result<Vec<u8>, String> {
     let handle = server
         .get_player_by_name(&request.player)
         .ok_or("Edit actor is offline or not a player")?;
-    let world = server
-        .get_all_worlds()
-        .into_iter()
-        .find(|world| {
-            world.get_name() == request.level && world.get_dimension() == request.dimension
-        })
-        .ok_or("Unknown edit world")?;
-    let world = crate::player::world_resource_name(&world);
+    let world = resolve_edit_world(&server, &request.level, &request.dimension)?;
     let guard = crate::events::Guard::new(&platform);
     let player = guard.player(handle);
     let location = wg_core::util::locations::Location::new(
-        &world,
+        world,
         f64::from(request.position.0),
         f64::from(request.position.1),
         f64::from(request.position.2),
     );
-    let mut flags = Vec::new();
-    if request.actions & 1 != 0 {
-        flags.push(wg_core::protection::flags::builtin::BLOCK_BREAK.clone());
-    }
-    if request.actions & 2 != 0 {
-        flags.push(wg_core::protection::flags::builtin::BLOCK_PLACE.clone());
-    }
-    let allowed = guard.allows(&location, &player, &flags).await;
+    let allowed = guard
+        .allows(&location, &player, edit_flags(request.actions))
+        .await;
     Ok(vec![1, u8::from(allowed)])
 }
 
@@ -615,5 +713,57 @@ mod tests {
         let len = u16::from_le_bytes([bytes[2], bytes[3]]) as usize;
         let name = std::str::from_utf8(&bytes[4..4 + len]).expect("a whole character");
         assert_eq!(name, "Ünicöde");
+    }
+
+    #[test]
+    fn world_cache_hits_separates_dimensions_and_expires() {
+        let mut cache = Vec::new();
+        let start = Instant::now();
+        store_cached_world(
+            &mut cache,
+            "world".into(),
+            "minecraft:overworld".into(),
+            "world".into(),
+            start,
+        );
+        store_cached_world(
+            &mut cache,
+            "world".into(),
+            "minecraft:the_nether".into(),
+            "world_nether".into(),
+            start,
+        );
+        assert_eq!(
+            lookup_cached_world(&cache, "world", "minecraft:overworld", start).as_deref(),
+            Some("world")
+        );
+        assert_eq!(
+            lookup_cached_world(&cache, "world", "minecraft:the_nether", start).as_deref(),
+            Some("world_nether")
+        );
+        assert_eq!(
+            lookup_cached_world(
+                &cache,
+                "world",
+                "minecraft:overworld",
+                start + WORLD_CACHE_TTL
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn edit_flags_returns_reused_static_slices() {
+        let brk = edit_flags(1);
+        let plc = edit_flags(2);
+        let both = edit_flags(3);
+        assert_eq!(brk.len(), 1);
+        assert_eq!(brk[0].name(), "block-break");
+        assert_eq!(plc.len(), 1);
+        assert_eq!(plc[0].name(), "block-place");
+        assert_eq!(both.len(), 2);
+        assert!(std::ptr::eq(brk, edit_flags(1)));
+        assert!(std::ptr::eq(plc, edit_flags(2)));
+        assert!(std::ptr::eq(both, edit_flags(3)));
     }
 }

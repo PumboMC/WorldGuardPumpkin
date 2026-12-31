@@ -11,7 +11,7 @@ use wg_core::local_player::LocalPlayer;
 use wg_core::protection::association::subject;
 use wg_core::protection::flags::builtin;
 use wg_core::session::{MoveDenial, MoveType, RUN_DELAY_TICKS};
-use wg_core::util::locations::Location;
+use wg_core::util::locations::{Location, is_different_block};
 
 use crate::events::Guard;
 use crate::player::PumpkinPlayer;
@@ -46,18 +46,39 @@ pub fn register(context: &Context) {
     ));
 }
 
+fn should_refresh_stationary(
+    initialized: bool,
+    last_valid: &Location,
+    location: &Location,
+    session_needs_refresh: bool,
+) -> bool {
+    !initialized || session_needs_refresh || is_different_block(last_valid, location)
+}
+
 async fn tick(server: Server) {
     let platform = crate::platform();
     let guard = Guard::new(&platform);
     let manager = crate::sessions();
+    let revision = wg_core::protection::regions::region_revision();
     for handle in server.get_all_players() {
         let player: Arc<dyn LocalPlayer> = Arc::new(PumpkinPlayer::new(handle, platform.server()));
         let session = manager.get(&player);
         let location = player.location();
-        let set = guard.regions(&location);
-        if !session.is_initialized() {
-            session.initialize(&player, set.as_ref());
+        let initialized = session.is_initialized();
+        let refresh = if initialized {
+            should_refresh_stationary(
+                initialized,
+                &session.last_valid(),
+                &location,
+                session.should_refresh_for_revision(revision),
+            )
         } else {
+            true
+        };
+        let set = guard.regions(&location);
+        if !initialized {
+            session.initialize(&player, set.as_ref());
+        } else if refresh {
             // Also refresh flags changed while the player is stationary.
             session.test_move_to(
                 &player,
@@ -86,25 +107,52 @@ async fn test_move(
     let guard = Guard::new(&crate::platform());
     let session = crate::sessions().get(&player);
     if !session.is_initialized() {
-        session.initialize(&player, guard.regions(&player.location()).as_ref());
+        let current = player.location();
+        session.initialize(&player, guard.regions(&current).as_ref());
+    }
+    let forced = move_type != MoveType::Move;
+    let actual = player.location();
+    let last_valid = session.last_valid();
+    let need_refresh = session.needs_refresh();
+    let actual_changed = is_different_block(&last_valid, &actual);
+    let dest_changed = is_different_block(&last_valid, &destination);
+    if !forced && !need_refresh && !actual_changed && !dest_changed {
+        return true;
     }
     // A later listener may have cancelled or redirected the previous event.
     // Reconcile before validating the next move using the host's actual position.
-    let actual = player.location();
-    session.test_move_to(
+    let actual_set = if actual_changed || need_refresh {
+        let set = guard.regions(&actual);
+        session.test_move_to(
+            &player,
+            &actual,
+            set.as_ref(),
+            MoveType::OtherNonCancellable,
+            false,
+        );
+        Some(set)
+    } else {
+        None
+    };
+    let updated_valid = session.last_valid();
+    if !forced && !need_refresh && !is_different_block(&updated_valid, &destination) {
+        return true;
+    }
+    let set = match actual_set {
+        Some(set) if !is_different_block(&actual, &destination) => set,
+        _ => guard.regions(&destination),
+    };
+    match session.check_move(
         &player,
-        &actual,
-        guard.regions(&actual).as_ref(),
-        MoveType::OtherNonCancellable,
-        false,
-    );
-    let set = guard.regions(&destination);
-    let forced = move_type != MoveType::Move;
-    match session.check_move(&player, &destination, set.as_ref(), move_type, forced) {
+        &destination,
+        set.as_ref(),
+        move_type,
+        forced || need_refresh,
+    ) {
         MoveDenial::Allowed => true,
         MoveDenial::Denied => false,
         MoveDenial::Bypassable => {
-            if guard.has_bypass(&wrapped).await {
+            if guard.has_bypass_in(&wrapped, &destination.extent).await {
                 true
             } else {
                 session.announce_boundary_denial(&player, &destination, set.as_ref(), move_type);
@@ -250,5 +298,24 @@ pub fn stop() {
         {
             session.uninitialize(&player, guard.regions(&player.location()).as_ref());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stationary_tick_skips_refresh_until_moved_or_flagged() {
+        let a = Location::new("world", 10.1, 64.0, 20.1);
+        let same_block = Location::new("world", 10.9, 64.5, 20.8);
+        let next_block = Location::new("world", 11.0, 64.0, 20.1);
+        let other_world = Location::new("world_nether", 10.1, 64.0, 20.1);
+
+        assert!(!should_refresh_stationary(true, &a, &same_block, false));
+        assert!(should_refresh_stationary(true, &a, &same_block, true));
+        assert!(should_refresh_stationary(true, &a, &next_block, false));
+        assert!(should_refresh_stationary(true, &a, &other_world, false));
+        assert!(should_refresh_stationary(false, &a, &same_block, false));
     }
 }

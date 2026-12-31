@@ -4,7 +4,7 @@
 //! container) plus `com.sk89q.worldguard.protection.regions.RegionQuery` and
 //! `QueryCache`, and `YamlRegionFile` from the persistence package.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -118,80 +118,115 @@ const MAX_INDEXED_CHUNKS: i64 = 4096;
 /// queries.
 #[derive(Debug, Default)]
 struct RegionIndex {
-    /// Chunk key to region ids.
-    by_chunk: HashMap<ChunkKey, Vec<String>>,
-    /// Regions whose bounding box spans more than [`MAX_INDEXED_CHUNKS`].
-    oversized: Vec<String>,
-    /// Region id to bounding box, so oversized regions can be tested quickly.
-    bounds: HashMap<String, (BlockVector2, BlockVector2)>,
+    /// Chunk key to indexed regions.
+    by_chunk: HashMap<ChunkKey, Vec<Arc<ProtectedRegion>>>,
+    /// Regions whose bounding box spans more than [`MAX_INDEXED_CHUNKS`], with
+    /// their cached X-Z bounds for fast rejection.
+    oversized: Vec<(Arc<ProtectedRegion>, BlockVector2, BlockVector2)>,
 }
 
 impl RegionIndex {
     fn insert(&mut self, region: &Arc<ProtectedRegion>) {
-        let id = region.id().to_string();
         if !region.is_physical_area() {
             // Non-physical regions never contain a point.
             return;
         }
-        let min = region.minimum_point();
-        let max = region.maximum_point();
-        self.bounds.insert(id.clone(), (min.xz(), max.xz()));
+        let (min, max) = region.bounds();
 
         let min_chunk = (min.x.div_euclid(CHUNK_SIZE), min.z.div_euclid(CHUNK_SIZE));
         let max_chunk = (max.x.div_euclid(CHUNK_SIZE), max.z.div_euclid(CHUNK_SIZE));
         let span =
             i64::from(max_chunk.0 - min_chunk.0 + 1) * i64::from(max_chunk.1 - min_chunk.1 + 1);
         if span > MAX_INDEXED_CHUNKS {
-            if !self.oversized.contains(&id) {
-                self.oversized.push(id);
+            if !self.oversized.iter().any(|(r, _, _)| r.id() == region.id()) {
+                self.oversized.push((region.clone(), min.xz(), max.xz()));
             }
             return;
         }
 
         for cx in min_chunk.0..=max_chunk.0 {
             for cz in min_chunk.1..=max_chunk.1 {
-                self.by_chunk.entry((cx, cz)).or_default().push(id.clone());
+                self.by_chunk
+                    .entry((cx, cz))
+                    .or_default()
+                    .push(region.clone());
             }
         }
     }
 
     fn remove(&mut self, id: &str) {
-        self.oversized.retain(|entry| entry != id);
-        self.bounds.remove(id);
-        for ids in self.by_chunk.values_mut() {
-            ids.retain(|entry| entry != id);
+        self.oversized.retain(|(entry, _, _)| entry.id() != id);
+        for entries in self.by_chunk.values_mut() {
+            entries.retain(|entry| entry.id() != id);
         }
-        self.by_chunk.retain(|_, ids| !ids.is_empty());
+        self.by_chunk.retain(|_, entries| !entries.is_empty());
     }
 
-    /// Offer every candidate region id for a position to `visit`.
-    ///
-    /// Borrowed rather than collected: this runs on every region query, and building
-    /// an owned list cloned each id in the chunk bucket.
+    /// Offer every candidate region for a position to `visit`.
     fn for_each_candidate(
         &self,
         position: crate::util::vector::BlockVector3,
-        mut visit: impl FnMut(&str),
+        mut visit: impl FnMut(&Arc<ProtectedRegion>),
     ) {
         let key = (
             position.x.div_euclid(CHUNK_SIZE),
             position.z.div_euclid(CHUNK_SIZE),
         );
-        if let Some(ids) = self.by_chunk.get(&key) {
-            for id in ids {
-                visit(id);
+        if let Some(entries) = self.by_chunk.get(&key) {
+            for region in entries {
+                visit(region);
             }
         }
-        for id in &self.oversized {
-            if let Some((min, max)) = self.bounds.get(id)
-                && position.x >= min.x
+        for (region, min, max) in &self.oversized {
+            if position.x >= min.x
                 && position.x <= max.x
                 && position.z >= min.z
                 && position.z <= max.z
             {
-                visit(id);
+                visit(region);
             }
         }
+    }
+
+    /// Offer every distinct candidate region overlapping the X-Z bounds to
+    /// `visit`. Returns `false` when the query box spans more than
+    /// [`MAX_INDEXED_CHUNKS`] chunks so the caller can fall back to a full scan.
+    fn for_each_in_bounds(
+        &self,
+        min: BlockVector2,
+        max: BlockVector2,
+        mut visit: impl FnMut(&Arc<ProtectedRegion>),
+    ) -> bool {
+        let min_chunk = (min.x.div_euclid(CHUNK_SIZE), min.z.div_euclid(CHUNK_SIZE));
+        let max_chunk = (max.x.div_euclid(CHUNK_SIZE), max.z.div_euclid(CHUNK_SIZE));
+        let span =
+            i64::from(max_chunk.0 - min_chunk.0 + 1) * i64::from(max_chunk.1 - min_chunk.1 + 1);
+        if span > MAX_INDEXED_CHUNKS {
+            return false;
+        }
+        let mut seen: HashSet<*const ProtectedRegion> = HashSet::new();
+        for cx in min_chunk.0..=max_chunk.0 {
+            for cz in min_chunk.1..=max_chunk.1 {
+                if let Some(entries) = self.by_chunk.get(&(cx, cz)) {
+                    for region in entries {
+                        if seen.insert(Arc::as_ptr(region)) {
+                            visit(region);
+                        }
+                    }
+                }
+            }
+        }
+        for (region, rmin, rmax) in &self.oversized {
+            if rmax.x >= min.x
+                && rmax.z >= min.z
+                && rmin.x <= max.x
+                && rmin.z <= max.z
+                && seen.insert(Arc::as_ptr(region))
+            {
+                visit(region);
+            }
+        }
+        true
     }
 }
 
@@ -275,6 +310,7 @@ impl RegionManager {
         if !region.is_transient() {
             self.structural_dirty.store(true, Ordering::Release);
         }
+        crate::protection::regions::bump_region_revision();
         true
     }
 
@@ -287,6 +323,7 @@ impl RegionManager {
             if removed.as_ref().is_some_and(|r| !r.is_transient()) {
                 self.structural_dirty.store(true, Ordering::Release);
             }
+            crate::protection::regions::bump_region_revision();
         }
         removed
     }
@@ -309,6 +346,7 @@ impl RegionManager {
         }
         self.regions.write().expect("region manager").clear();
         *self.index.write().expect("region index") = RegionIndex::default();
+        crate::protection::regions::bump_region_revision();
     }
 
     /// Reload only when doing so will not discard unsaved changes.
@@ -343,6 +381,7 @@ impl RegionManager {
         *current_index = index;
         self.structural_dirty.store(false, Ordering::Release);
         self.load_failed.store(false, Ordering::Release);
+        crate::protection::regions::bump_region_revision();
         Ok(())
     }
 
@@ -425,6 +464,7 @@ impl RegionManager {
         index.insert(&replacement);
         regions.insert(replacement.id().to_string(), replacement.clone());
         self.structural_dirty.store(true, Ordering::Release);
+        crate::protection::regions::bump_region_revision();
         Ok(replacement)
     }
 
@@ -454,22 +494,26 @@ impl RegionManager {
         location: &Location,
         option: QueryOption,
     ) -> Vec<Arc<ProtectedRegion>> {
+        self.query_contains_inner(location, option, true)
+    }
+
+    fn query_contains_inner(
+        &self,
+        location: &Location,
+        option: QueryOption,
+        include_global: bool,
+    ) -> Vec<Arc<ProtectedRegion>> {
         let position = location.to_block_point();
-        let regions = self.regions.read().expect("region manager");
 
         let mut found: Vec<Arc<ProtectedRegion>> = Vec::new();
         {
             let index = self.index.read().expect("region index");
-            index.for_each_candidate(position, |id| {
-                let Some(region) = regions.get(id) else {
-                    return;
-                };
+            index.for_each_candidate(position, |region| {
                 if region.contains(position) {
                     found.push(region.clone());
                 }
             });
         }
-        drop(regions);
 
         if option.compute_parents() {
             let mut seen: Vec<String> = found.iter().map(|r| r.id().to_string()).collect();
@@ -486,12 +530,12 @@ impl RegionManager {
             }
         }
 
-        if let Some(global) = self.get(GLOBAL_REGION) {
+        if include_global && let Some(global) = self.get(GLOBAL_REGION) {
             found.push(global);
         }
 
         if option.sort() {
-            found.sort_by(|a, b| crate::protection::regions::compare_regions(a, b));
+            crate::protection::regions::sort_regions(&mut found);
         }
 
         found
@@ -502,10 +546,9 @@ impl RegionManager {
     /// Port of `RegionManager#getApplicableRegions(ProtectedRegion, QueryOption)`, which
     /// `/rg claim` uses to refuse a claim that lands on somebody else's land.
     ///
-    /// The scan is linear, which is what Java does too: `HashMapIndex#applyIntersecting`
-    /// calls `region.getIntersectingRegions(regions.values())` over every loaded region
-    /// rather than asking the index, because a region's *shape* decides the answer and the
-    /// chunk buckets only know its bounding box.
+    /// Candidates are narrowed via [`RegionIndex`] chunk buckets (plus the
+    /// oversized overflow list), falling back to a full scan when the query
+    /// region itself is global or spans more than [`MAX_INDEXED_CHUNKS`].
     ///
     /// `__global__` is deliberately left out. Java's `RegionResultSet` takes the global
     /// region "set aside for special handling", and `size()` counts only `applicable` — so
@@ -515,17 +558,31 @@ impl RegionManager {
         region: &ProtectedRegion,
         option: QueryOption,
     ) -> Vec<Arc<ProtectedRegion>> {
-        let mut found: Vec<Arc<ProtectedRegion>> = {
-            let regions = self.regions.read().expect("region manager");
-            regions
-                .values()
+        let mut found: Vec<Arc<ProtectedRegion>> = Vec::new();
+        let indexed = if region.is_physical_area() {
+            let (min, max) = region.bounds();
+            let index = self.index.read().expect("region index");
+            index.for_each_in_bounds(min.xz(), max.xz(), |candidate| {
                 // Asked from the candidate's side, as Java does, so a polygonal region's
                 // own outline is the one that decides.
-                .filter(|candidate| candidate.intersects(region))
-                .filter(|candidate| candidate.id() != GLOBAL_REGION)
-                .cloned()
-                .collect()
+                if candidate.id() != GLOBAL_REGION && candidate.intersects(region) {
+                    found.push(candidate.clone());
+                }
+            })
+        } else {
+            false
         };
+        if !indexed {
+            found.clear();
+            let regions = self.regions.read().expect("region manager");
+            found.extend(
+                regions
+                    .values()
+                    .filter(|candidate| candidate.id() != GLOBAL_REGION)
+                    .filter(|candidate| candidate.intersects(region))
+                    .cloned(),
+            );
+        }
 
         if option.compute_parents() {
             let mut seen: Vec<String> = found.iter().map(|r| r.id().to_string()).collect();
@@ -543,7 +600,7 @@ impl RegionManager {
         }
 
         if option.sort() {
-            found.sort_by(|a, b| crate::protection::regions::compare_regions(a, b));
+            crate::protection::regions::sort_regions(&mut found);
         }
 
         found
@@ -638,6 +695,7 @@ impl RegionContainer {
             .write()
             .expect("region container")
             .insert(name, manager);
+        crate::protection::regions::bump_region_revision();
     }
 
     /// The manager for a world, if one is loaded.
@@ -673,6 +731,7 @@ impl RegionContainer {
             .write()
             .expect("region container")
             .remove(world);
+        crate::protection::regions::bump_region_revision();
     }
 
     /// Construct an unpublished manager. Prefer [`Self::load_checked`].
@@ -800,11 +859,8 @@ impl RegionQuery {
             return Box::new(FailedLoadRegionSet::instance());
         };
 
-        let mut regions = manager.query_contains(location, option);
+        let regions = manager.query_contains_inner(location, option, false);
         let global = manager.global();
-        if let Some(ref global) = global {
-            regions.retain(|region| !Arc::ptr_eq(region, global));
-        }
         Box::new(RegionResultSet::from_sorted_list(regions, global))
     }
 
@@ -905,10 +961,7 @@ impl QueryCache {
         }
 
         let global = manager.global();
-        let mut regions = manager.query_contains(location, option);
-        if let Some(ref global) = global {
-            regions.retain(|region| !Arc::ptr_eq(region, global));
-        }
+        let regions = manager.query_contains_inner(location, option, false);
         let set: Arc<dyn ApplicableRegionSet> =
             Arc::new(RegionResultSet::from_sorted_list(regions, global));
 
@@ -2542,5 +2595,65 @@ mod tests {
             .query_value(None, &message)
             .and_then(|value| value.as_str().map(str::to_owned));
         assert_eq!(found.as_deref(), Some("from the high region"));
+    }
+
+    #[test]
+    fn query_intersecting_uses_index_deduplicates_multi_chunk_and_includes_oversized() {
+        let dir = temp_dir("intersect-index");
+        let manager = RegionManager::new("world", driver(&dir).get("world"));
+
+        let multi = ProtectedRegion::cuboid(
+            "multi",
+            BlockVector3::new(0, 0, 0),
+            BlockVector3::new(64, 64, 64),
+        )
+        .unwrap();
+        let oversized = ProtectedRegion::cuboid(
+            "huge",
+            BlockVector3::new(-2000, 0, -2000),
+            BlockVector3::new(2000, 64, 2000),
+        )
+        .unwrap();
+        let far = ProtectedRegion::cuboid(
+            "far",
+            BlockVector3::new(5000, 0, 5000),
+            BlockVector3::new(5020, 64, 5020),
+        )
+        .unwrap();
+        let global = ProtectedRegion::global(GLOBAL_REGION).unwrap();
+
+        manager.add(multi);
+        manager.add(oversized);
+        manager.add(far);
+        manager.add(global);
+
+        let probe = ProtectedRegion::cuboid(
+            "probe",
+            BlockVector3::new(10, 10, 10),
+            BlockVector3::new(40, 40, 40),
+        )
+        .unwrap();
+        let mut ids: Vec<String> = manager
+            .query_intersecting(&probe, QueryOption::Sort)
+            .into_iter()
+            .map(|r| r.id().to_string())
+            .collect();
+        ids.sort();
+        assert_eq!(ids, vec!["huge", "multi"]);
+
+        // An oversized query falls back to the full scan while still excluding __global__.
+        let huge_probe = ProtectedRegion::cuboid(
+            "huge_probe",
+            BlockVector3::new(-3000, 0, -3000),
+            BlockVector3::new(6000, 64, 6000),
+        )
+        .unwrap();
+        let mut all_ids: Vec<String> = manager
+            .query_intersecting(&huge_probe, QueryOption::None)
+            .into_iter()
+            .map(|r| r.id().to_string())
+            .collect();
+        all_ids.sort();
+        assert_eq!(all_ids, vec!["far", "huge", "multi"]);
     }
 }

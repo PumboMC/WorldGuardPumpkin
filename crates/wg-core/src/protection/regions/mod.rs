@@ -17,7 +17,21 @@
 //!   (and Java additionally relies on a garbage collector).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+
+static REGION_REVISION: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic counter incremented whenever regions, flags, priorities, parents,
+/// bounds, or domains change.
+pub fn region_revision() -> u64 {
+    REGION_REVISION.load(Ordering::Acquire)
+}
+
+/// Record a region mutation so stationary session refreshes re-evaluate.
+pub fn bump_region_revision() {
+    REGION_REVISION.fetch_add(1, Ordering::Release);
+}
 
 use crate::domains::DefaultDomain;
 use crate::local_player::LocalPlayer;
@@ -240,6 +254,8 @@ impl ProtectedRegion {
         state.min = BlockVector3::new(min_x, min_y, min_z);
         state.max = BlockVector3::new(max_x, max_y, max_z);
         state.dirty = true;
+        drop(state);
+        bump_region_revision();
         Ok(())
     }
 
@@ -293,6 +309,8 @@ impl ProtectedRegion {
         let mut state = self.state.write().expect("region lock");
         state.priority = priority;
         state.dirty = true;
+        drop(state);
+        bump_region_revision();
     }
 
     /// The parent region, if one is set.
@@ -320,6 +338,8 @@ impl ProtectedRegion {
 
         let Some(parent) = parent else {
             state.parent = None;
+            drop(state);
+            bump_region_revision();
             return Ok(());
         };
 
@@ -336,6 +356,8 @@ impl ProtectedRegion {
         }
 
         state.parent = Some(parent.clone());
+        drop(state);
+        bump_region_revision();
         Ok(())
     }
 
@@ -344,6 +366,8 @@ impl ProtectedRegion {
         let mut state = self.state.write().expect("region lock");
         state.dirty = true;
         state.parent = None;
+        drop(state);
+        bump_region_revision();
     }
 
     /// A copy of the owners domain.
@@ -356,6 +380,8 @@ impl ProtectedRegion {
         let mut state = self.state.write().expect("region lock");
         state.owners = DefaultDomain::copy_from(owners);
         state.dirty = true;
+        drop(state);
+        bump_region_revision();
     }
 
     /// Mutate the owners domain in place.
@@ -363,6 +389,8 @@ impl ProtectedRegion {
         let mut state = self.state.write().expect("region lock");
         f(&mut state.owners);
         state.dirty = true;
+        drop(state);
+        bump_region_revision();
     }
 
     /// A copy of the members domain.
@@ -375,6 +403,8 @@ impl ProtectedRegion {
         let mut state = self.state.write().expect("region lock");
         state.members = DefaultDomain::copy_from(members);
         state.dirty = true;
+        drop(state);
+        bump_region_revision();
     }
 
     /// Mutate the members domain in place.
@@ -382,6 +412,8 @@ impl ProtectedRegion {
         let mut state = self.state.write().expect("region lock");
         f(&mut state.members);
         state.dirty = true;
+        drop(state);
+        bump_region_revision();
     }
 
     /// Whether the region has any owners or members.
@@ -512,19 +544,25 @@ impl ProtectedRegion {
 
     /// Read a flag's value set directly on this region.
     pub fn flag(&self, flag: &Arc<dyn Flag>) -> Option<FlagValue> {
-        self.state
-            .read()
-            .expect("region lock")
-            .flags
-            .get(&flag.name().to_lowercase())
-            .cloned()
+        let name = flag.name();
+        let state = self.state.read().expect("region lock");
+        if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            state.flags.get(name).cloned()
+        } else {
+            state.flags.get(&name.to_lowercase()).cloned()
+        }
     }
 
     /// Set a flag's value directly on this region; `None` removes it.
     pub fn set_flag(&self, flag: &Arc<dyn Flag>, value: Option<FlagValue>) {
+        let name = flag.name();
+        let key = if name.is_ascii() && !name.bytes().any(|b| b.is_ascii_uppercase()) {
+            name.to_string()
+        } else {
+            name.to_lowercase()
+        };
         let mut state = self.state.write().expect("region lock");
         state.dirty = true;
-        let key = flag.name().to_lowercase();
         match value {
             Some(value) => {
                 state.flags.insert(key, value);
@@ -533,6 +571,8 @@ impl ProtectedRegion {
                 state.flags.remove(&key);
             }
         }
+        drop(state);
+        bump_region_revision();
     }
 
     /// Every flag set directly on this region.
@@ -551,6 +591,8 @@ impl ProtectedRegion {
             .into_iter()
             .map(|(name, value)| (name.to_lowercase(), value))
             .collect();
+        drop(state);
+        bump_region_revision();
     }
 
     /// Copy members, owners, flags, priority and parent from another region.
@@ -607,13 +649,18 @@ impl ProtectedRegion {
         }
     }
 
+    /// The minimum and maximum points read under a single lock.
+    pub(crate) fn bounds(&self) -> (BlockVector3, BlockVector3) {
+        let state = self.state.read().expect("region lock");
+        (state.min, state.max)
+    }
+
     /// Whether the block position is inside the region.
     pub fn contains(&self, position: BlockVector3) -> bool {
         match &self.geometry {
             Geometry::Global => false,
             Geometry::Cuboid => {
-                let min = self.minimum_point();
-                let max = self.maximum_point();
+                let (min, max) = self.bounds();
                 position.x >= min.x
                     && position.x <= max.x
                     && position.y >= min.y
@@ -838,8 +885,7 @@ fn point_in_polygon(
     }
 
     // Quick and dirty bounding-box check.
-    let min = region.minimum_point();
-    let max = region.maximum_point();
+    let (min, max) = region.bounds();
     if target_x < min.x || target_x > max.x || target_z < min.z || target_z > max.z {
         return false;
     }
@@ -887,21 +933,43 @@ fn point_in_polygon(
     inside
 }
 
+fn region_depth(region: &ProtectedRegion) -> usize {
+    let mut depth = 0;
+    let mut parent = region.parent();
+    while let Some(node) = parent {
+        depth += 1;
+        parent = node.parent();
+    }
+    depth
+}
+
 /// Normative order: priority descending, descendants before ancestors on ties.
 pub fn compare_regions(a: &ProtectedRegion, b: &ProtectedRegion) -> std::cmp::Ordering {
-    fn depth(region: &ProtectedRegion) -> usize {
-        let mut depth = 0;
-        let mut parent = region.parent();
-        while let Some(node) = parent {
-            depth += 1;
-            parent = node.parent();
-        }
-        depth
-    }
     match b.priority().cmp(&a.priority()) {
-        std::cmp::Ordering::Equal => depth(b).cmp(&depth(a)).then_with(|| a.id().cmp(b.id())),
+        std::cmp::Ordering::Equal => region_depth(b)
+            .cmp(&region_depth(a))
+            .then_with(|| a.id().cmp(b.id())),
         other => other,
     }
+}
+
+/// Sort regions in normative order, computing each region's priority and
+/// inheritance depth once instead of walking parent chains inside the
+/// comparator.
+pub fn sort_regions(regions: &mut Vec<Arc<ProtectedRegion>>) {
+    if regions.len() <= 1 {
+        return;
+    }
+    let mut keyed: Vec<(i32, usize, Arc<ProtectedRegion>)> = regions
+        .drain(..)
+        .map(|region| (region.priority(), region_depth(&region), region))
+        .collect();
+    keyed.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.id().cmp(b.2.id()))
+    });
+    regions.extend(keyed.into_iter().map(|(_, _, region)| region));
 }
 
 #[cfg(test)]
@@ -1295,5 +1363,30 @@ mod tests {
         assert!(region.is_dirty());
         region.update_members(|_| {});
         assert!(region.is_dirty());
+    }
+
+    #[test]
+    fn sort_regions_matches_compare_regions_order() {
+        let grandparent = ProtectedRegion::cuboid("gp", cube(0, 0, 0), cube(10, 10, 10)).unwrap();
+        let parent = ProtectedRegion::cuboid("p", cube(0, 0, 0), cube(10, 10, 10)).unwrap();
+        let child = ProtectedRegion::cuboid("c", cube(0, 0, 0), cube(10, 10, 10)).unwrap();
+        let high = ProtectedRegion::cuboid("z_high", cube(0, 0, 0), cube(10, 10, 10)).unwrap();
+        parent.set_parent(Some(&grandparent)).unwrap();
+        child.set_parent(Some(&parent)).unwrap();
+        high.set_priority(5);
+
+        let mut fast = vec![
+            grandparent.clone(),
+            child.clone(),
+            high.clone(),
+            parent.clone(),
+        ];
+        let mut ref_order = fast.clone();
+        sort_regions(&mut fast);
+        ref_order.sort_by(|a, b| compare_regions(a, b));
+        let fast_ids: Vec<&str> = fast.iter().map(|r| r.id()).collect();
+        let ref_ids: Vec<&str> = ref_order.iter().map(|r| r.id()).collect();
+        assert_eq!(fast_ids, ref_ids);
+        assert_eq!(fast_ids, vec!["z_high", "c", "p", "gp"]);
     }
 }

@@ -160,16 +160,17 @@ impl EventHandler<EntityBlockFormEvent> for OnEntityBlockForm {
         let (world, location) = world_and_location(&data.target_world, data.block_pos);
         let guard = Guard::new(&crate::platform());
         let config = guard.world_config(&world);
-        let (x, y, z) = golem.get_position();
-        let cause = guard.overlap_at(&Location::new(&world, x, y, z));
         let allowed = autonomous_allowed(
             &config,
             config.disable_snowman_trails,
             &builtin::SNOWMAN_TRAILS,
             |flag| {
-                guard.state_allows(&location, flag)
-                    && guard.build_allowed_for(
-                        &location,
+                let (x, y, z) = golem.get_position();
+                let cause = guard.overlap_at(&Location::new(&world, x, y, z));
+                let set = guard.regions(&location);
+                set.test_state(None, std::slice::from_ref(flag))
+                    && wg_core::protection::managers::build_allowed(
+                        set.as_ref(),
                         &cause,
                         std::slice::from_ref(&*builtin::BLOCK_PLACE),
                     )
@@ -281,15 +282,16 @@ impl EventHandler<BlockSpreadEvent> for OnBlockSpread {
                     listed(&config.disable_fire_spread_blocks, &name)
                 });
         let source = data.source_pos;
-        let cause = guard.overlap_at(&block_location(&world, source.x, source.y, source.z));
         let allowed = autonomous_allowed(
             &config,
             config.disable_fire_spread || config.fire_spread_disable_toggle || near_blocked,
             &builtin::FIRE_SPREAD,
             |flag| {
-                guard.state_allows(&location, flag)
-                    && guard.build_allowed_for(
-                        &location,
+                let cause = guard.overlap_at(&block_location(&world, source.x, source.y, source.z));
+                let set = guard.regions(&location);
+                set.test_state(None, std::slice::from_ref(flag))
+                    && wg_core::protection::managers::build_allowed(
+                        set.as_ref(),
                         &cause,
                         &[
                             builtin::BLOCK_PLACE.clone(),

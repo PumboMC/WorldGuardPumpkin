@@ -91,6 +91,10 @@ pub fn sessions() -> Arc<wg_core::session::SessionManager> {
         .clone()
 }
 
+pub(crate) fn try_sessions() -> Option<Arc<wg_core::session::SessionManager>> {
+    SESSIONS.get().cloned()
+}
+
 /// Start a host call from synchronous code without waiting for it.
 ///
 /// The future runs on the current callback's task and may finish after the
@@ -189,12 +193,13 @@ impl Plugin for WorldGuardPumpkin {
         // because it seeds every new session, which is what `Session`'s Java constructor
         // does with it.
         let sessions = Arc::new(wg_core::session::SessionManager::new());
+        let config = crate::platform().configuration();
         sessions.set_disable_default_bypass(
-            crate::platform()
-                .configuration()
+            config
                 .global()
                 .read_boolean("regions.disable-bypass-by-default", false),
         );
+        sessions.set_disable_permission_cache(config.disable_permission_cache());
         let _ = SESSIONS.set(sessions);
 
         events::register_all(context);

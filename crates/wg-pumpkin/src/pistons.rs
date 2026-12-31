@@ -75,8 +75,13 @@ fn piston_may_move(
     let cause = guard.overlap_at(&block_location(&world, piston.x, piston.y, piston.z));
     move_allowed(blocks, step, |pos, action| {
         let location = block_location(&world, pos.x, pos.y, pos.z);
-        guard.state_allows(&location, &builtin::PISTONS)
-            && guard.build_allowed_for(&location, &cause, std::slice::from_ref(action))
+        let set = guard.regions(&location);
+        set.test_state(None, std::slice::from_ref(&*builtin::PISTONS))
+            && wg_core::protection::managers::build_allowed(
+                set.as_ref(),
+                &cause,
+                std::slice::from_ref(action),
+            )
     })
 }
 

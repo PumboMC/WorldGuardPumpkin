@@ -4,7 +4,7 @@
 //! `notify`, …). It is loaded from `blacklist.txt` and consulted from the
 //! event listeners for every block or item action.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
@@ -180,6 +180,10 @@ pub enum TargetMatcher {
     ItemBlock(String),
 }
 
+fn strip_minecraft_prefix(s: &str) -> &str {
+    s.strip_prefix("minecraft:").unwrap_or(s)
+}
+
 impl TargetMatcher {
     /// Whether the target matches.
     pub fn test(&self, target: &Target) -> bool {
@@ -188,8 +192,7 @@ impl TargetMatcher {
             | (TargetMatcher::Item(id), Target::Item { type_id })
             | (TargetMatcher::ItemBlock(id), Target::Block { type_id })
             | (TargetMatcher::ItemBlock(id), Target::Item { type_id }) => {
-                let canonical = |s: &str| s.strip_prefix("minecraft:").unwrap_or(s).to_owned();
-                canonical(id) == canonical(type_id)
+                strip_minecraft_prefix(id) == strip_minecraft_prefix(type_id)
             }
             _ => false,
         }
@@ -403,6 +406,7 @@ impl TrackedEvent {
 pub struct Blacklist {
     use_as_whitelist: bool,
     entries: RwLock<Vec<(TargetMatcher, BlacklistEntry)>>,
+    by_target: RwLock<HashMap<String, Vec<usize>>>,
     repeating: RwLock<BTreeMap<String, TrackedEvent>>,
     last_event: RwLock<Option<BlacklistEvent>>,
 }
@@ -412,6 +416,7 @@ impl Clone for Blacklist {
         Self {
             use_as_whitelist: self.use_as_whitelist,
             entries: RwLock::new(self.entries.read().expect("blacklist").clone()),
+            by_target: RwLock::new(self.by_target.read().expect("blacklist").clone()),
             repeating: RwLock::new(self.repeating.read().expect("blacklist").clone()),
             last_event: RwLock::new(self.last_event.read().expect("blacklist").clone()),
         }
@@ -454,8 +459,12 @@ impl Blacklist {
     fn store_heading(&self, heading: (Vec<TargetMatcher>, BlacklistEntry)) {
         let (matchers, entry) = heading;
         let mut entries = self.entries.write().expect("blacklist");
+        let mut by_target = self.by_target.write().expect("blacklist");
         for matcher in matchers {
+            let key = strip_minecraft_prefix(matcher.matched_type_id()).to_string();
+            let index = entries.len();
             entries.push((matcher, entry.clone()));
+            by_target.entry(key).or_default().push(index);
         }
     }
 
@@ -580,6 +589,7 @@ impl Blacklist {
     /// Drop every rule.
     pub fn clear(&mut self) {
         self.entries.write().expect("blacklist").clear();
+        self.by_target.write().expect("blacklist").clear();
         self.repeating.write().expect("blacklist").clear();
     }
 
@@ -594,9 +604,15 @@ impl Blacklist {
 
     /// Permission exemptions that can affect the matching rules for this action.
     pub fn exemption_permissions(&self, event: &BlacklistEvent) -> Vec<String> {
+        let target_key = strip_minecraft_prefix(event.target().type_id());
+        let by_target = self.by_target.read().expect("blacklist");
+        let Some(indices) = by_target.get(target_key) else {
+            return Vec::new();
+        };
         let entries = self.entries.read().expect("blacklist");
-        let mut nodes: Vec<_> = entries
+        let mut nodes: Vec<_> = indices
             .iter()
+            .filter_map(|&idx| entries.get(idx))
             .filter(|(matcher, entry)| {
                 matcher.test(event.target())
                     && (self.use_as_whitelist || !entry.actions(event.event_type()).is_empty())
@@ -616,17 +632,25 @@ impl Blacklist {
         force_repeat: bool,
         silent: bool,
     ) -> bool {
+        let target_key = strip_minecraft_prefix(event.target().type_id());
+        let by_target = self.by_target.read().expect("blacklist");
+        let Some(indices) = by_target.get(target_key) else {
+            return true;
+        };
         let entries = self.entries.read().expect("blacklist");
         let mut result = true;
-        for (_, entry) in entries
+        for (_, entry) in indices
             .iter()
+            .filter_map(|&idx| entries.get(idx))
             .filter(|(matcher, _)| matcher.test(event.target()))
         {
             if entry.should_ignore(player) {
                 continue;
             }
-            // Java checks the shared repeat cache independently for each entry.
-            let repeating = {
+            let actions = entry.actions(event.event_type());
+            // Java checks the shared repeat cache independently for each entry,
+            // but only repeat-guarded messaging actions read it.
+            let repeating = if actions.iter().any(ActionType::is_repeat_guarded) {
                 let mut tracked = self.repeating.write().expect("blacklist");
                 let tracked = tracked.entry(event.cause_name()).or_default();
                 if tracked.matches(event) {
@@ -636,9 +660,11 @@ impl Blacklist {
                     tracked.reset_timer();
                     false
                 }
+            } else {
+                false
             };
             let mut entry_result = !self.use_as_whitelist;
-            for action in entry.actions(event.event_type()) {
+            for action in actions {
                 let outcome = Self::apply(*action, event, silent, repeating, force_repeat);
                 match outcome {
                     ActionResult::Inherit => continue,
@@ -1120,5 +1146,26 @@ mod tests {
         blacklist.load(&path).unwrap();
         blacklist.check(&break_event("stone"), false, false);
         assert!(blacklist.last_event().is_some());
+    }
+
+    #[test]
+    fn matcher_handles_namespace_prefix_and_index_skips_repeat_cache_for_deny() {
+        let matcher = parse_matcher("minecraft:stone").unwrap();
+        assert!(matcher.test(&Target::Block {
+            type_id: "stone".into()
+        }));
+        assert!(matcher.test(&Target::Block {
+            type_id: "minecraft:stone".into()
+        }));
+        assert!(!matcher.test(&Target::Block {
+            type_id: "minecraft:dirt".into()
+        }));
+
+        let path = write("no-repeat-lock", "[stone]\non-break=deny\n");
+        let mut blacklist = Blacklist::new(false);
+        blacklist.load(&path).unwrap();
+        assert!(!blacklist.check(&break_event("minecraft:stone"), false, false));
+        assert!(blacklist.repeating.read().unwrap().is_empty());
+        assert!(blacklist.check(&break_event("minecraft:dirt"), false, false));
     }
 }

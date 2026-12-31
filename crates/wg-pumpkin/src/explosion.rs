@@ -17,6 +17,8 @@
 //!
 //! Creeper blasts can use the mob's player target. The host does not expose the TNT igniter.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use pumpkin_plugin_api::events::{
@@ -269,7 +271,8 @@ pub(crate) fn decide(
     decision
 }
 
-/// Answers [`ExplosionQuery`] against the live world.
+/// Answers [`ExplosionQuery`] against the live world, resolving each block's
+/// applicable regions at most once across state, build, and bypass passes.
 struct WorldQuery<'a> {
     guard: &'a Guard,
     world: &'a pumpkin_plugin_api::World,
@@ -277,6 +280,7 @@ struct WorldQuery<'a> {
     blocks: &'a [pumpkin_plugin_api::common::BlockPos],
     cause: &'a dyn RegionAssociable,
     bypass_build: bool,
+    regions_cache: RefCell<Vec<Option<Box<dyn wg_core::protection::ApplicableRegionSet>>>>,
 }
 
 impl WorldQuery<'_> {
@@ -284,18 +288,31 @@ impl WorldQuery<'_> {
         let pos = self.blocks[block];
         block_location(self.world_name, pos.x, pos.y, pos.z)
     }
+
+    fn with_regions<R>(
+        &self,
+        block: usize,
+        f: impl FnOnce(&dyn wg_core::protection::ApplicableRegionSet) -> R,
+    ) -> R {
+        let mut cache = self.regions_cache.borrow_mut();
+        let entry = &mut cache[block];
+        let set = entry.get_or_insert_with(|| self.guard.regions(&self.location(block)));
+        f(set.as_ref())
+    }
 }
 
 impl ExplosionQuery for WorldQuery<'_> {
     fn state(&self, block: usize, flag: &Arc<dyn Flag>) -> bool {
-        self.guard.state_allows(&self.location(block), flag)
+        self.with_regions(block, |set| {
+            set.test_state(None, std::slice::from_ref(flag))
+        })
     }
 
     fn build(&self, block: usize, flags: &[Arc<dyn Flag>]) -> bool {
         self.bypass_build
-            || self
-                .guard
-                .build_allowed_for(&self.location(block), self.cause, flags)
+            || self.with_regions(block, |set| {
+                wg_core::protection::managers::build_allowed(set, self.cause, flags)
+            })
     }
 
     fn use_flags(&self, block: usize) -> Vec<Arc<dyn Flag>> {
@@ -332,17 +349,16 @@ async fn protect(
         blocks,
         cause,
         bypass_build: false,
+        regions_cache: RefCell::new((0..blocks.len()).map(|_| None).collect()),
     };
     let mut decision = decide(source, &config, blocks.len(), &query);
     if let Some(player) = player
         && !decision.cancelled
         && decision.kept.len() != blocks.len()
+        && guard.has_bypass_in(player, &origin.extent).await
     {
         query.bypass_build = true;
-        let bypassed = decide(source, &config, blocks.len(), &query);
-        if bypassed != decision && guard.has_bypass(player).await {
-            decision = bypassed;
-        }
+        decision = decide(source, &config, blocks.len(), &query);
     }
     (!decision.cancelled).then(|| decision.kept.iter().map(|i| blocks[*i]).collect())
 }
@@ -357,9 +373,39 @@ pub(crate) fn creeper_target(
     Some(PumpkinPlayer::new(handle, crate::platform().server()))
 }
 
+/// Bounded FIFO set of primed TNT entity ids with O(1) lookup, removal, and
+/// eviction. Generation tags prevent stale queue entries from evicting a reused
+/// entity id.
+#[derive(Default)]
+struct SpawnedTnt {
+    order: VecDeque<(i32, u64)>,
+    live: HashMap<i32, u64>,
+    next_gen: u64,
+}
+
+impl SpawnedTnt {
+    fn remember(&mut self, id: i32) {
+        let generation = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1);
+        self.live.insert(id, generation);
+        self.order.push_back((id, generation));
+        while self.order.len() > SPAWNED_TNT_LIMIT {
+            if let Some((old_id, old_gen)) = self.order.pop_front()
+                && self.live.get(&old_id) == Some(&old_gen)
+            {
+                self.live.remove(&old_id);
+            }
+        }
+    }
+
+    fn take(&mut self, id: i32) -> bool {
+        self.live.remove(&id).is_some()
+    }
+}
+
 /// TNT removes itself before the explosion callback. Keep the runtime IDs supplied
 /// by the spawn callback, which includes TNT primed from blocks and summoned TNT.
-static SPAWNED_TNT: std::sync::Mutex<Vec<i32>> = std::sync::Mutex::new(Vec::new());
+static SPAWNED_TNT: std::sync::Mutex<Option<SpawnedTnt>> = std::sync::Mutex::new(None);
 
 /// How many primed TNT entities are remembered; older ones were unloaded or removed.
 const SPAWNED_TNT_LIMIT: usize = 4096;
@@ -373,23 +419,14 @@ pub(crate) fn remember_spawned_tnt(entity_type: &str, id: i32) {
     let mut primed = SPAWNED_TNT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if primed.len() >= SPAWNED_TNT_LIMIT {
-        primed.remove(0);
-    }
-    primed.push(id);
+    primed.get_or_insert_with(SpawnedTnt::default).remember(id);
 }
 
 fn take_spawned_tnt(id: i32) -> bool {
     let mut primed = SPAWNED_TNT
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match primed.iter().position(|primed| *primed == id) {
-        Some(index) => {
-            primed.swap_remove(index);
-            true
-        }
-        None => false,
-    }
+    primed.as_mut().is_some_and(|table| table.take(id))
 }
 
 struct OnEntityExplode;
@@ -703,5 +740,34 @@ mod tests {
             Source::WitherSkull.explosion_flag().name(),
             "ghast-fireball"
         );
+    }
+
+    #[test]
+    fn spawned_tnt_evicts_oldest_and_handles_reused_ids() {
+        let mut table = SpawnedTnt::default();
+        table.remember(10);
+        assert!(table.take(10));
+        // Re-inserting an ID whose stale entry is still queued must not be evicted
+        // when the stale entry ages out.
+        table.remember(10);
+        for id in 100..(100 + SPAWNED_TNT_LIMIT as i32) {
+            table.remember(id);
+        }
+        // The second insertion of 10 was pushed before the 4096 new IDs, so it
+        // should be evicted cleanly.
+        assert!(!table.take(10));
+
+        // Now insert a fresh ID, take it, re-insert it, and push SPAWNED_TNT_LIMIT - 1
+        // others so the stale entry is popped while the live entry is still within limit.
+        let mut table = SpawnedTnt::default();
+        table.remember(7);
+        assert!(table.take(7));
+        table.remember(7);
+        for id in 1..(SPAWNED_TNT_LIMIT as i32) {
+            table.remember(id);
+        }
+        assert!(table.take(7));
+        assert!(!table.take(7));
+        assert!(table.live.len() <= SPAWNED_TNT_LIMIT);
     }
 }

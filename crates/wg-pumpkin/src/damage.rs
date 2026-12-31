@@ -102,13 +102,19 @@ impl EventHandler<EntityChangeBlockEvent> for OnEntityChangeBlock {
         if data.cancelled {
             return;
         }
+        let platform = crate::platform();
+        let config_manager = platform.configuration();
+        let worlds = server.get_all_worlds();
+        if !worlds.iter().any(|world| {
+            let name = crate::player::world_resource_name(world);
+            let config = config_manager.get(&name);
+            config.disable_enderman_griefing || config.use_regions
+        }) {
+            return;
+        }
         let mut found = None;
-        for world in server.get_all_worlds() {
-            if let Some(entity) = world
-                .get_entities()
-                .into_iter()
-                .find(|e| i64::from(e.get_id()) == i64::from(data.entity_id))
-            {
+        for world in worlds {
+            if let Some(entity) = world.get_entity_by_id(data.entity_id) {
                 if found.is_some() {
                     return;
                 }
@@ -119,8 +125,7 @@ impl EventHandler<EntityChangeBlockEvent> for OnEntityChangeBlock {
             }
         }
         if let Some((world, pumpkin_plugin_api::EntityType::Enderman)) = found {
-            let platform = crate::platform();
-            let config = platform.configuration().get(&world);
+            let config = config_manager.get(&world);
             let at = crate::events::block_location(
                 &world,
                 data.block_pos.x,
@@ -152,10 +157,10 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
             return;
         };
         let mut players = PlayerIndex::new(&server);
-        let Some(player) = players.get(&data.target_world, data.entity_id) else {
+        let Some(pumpkin_player) = players.get(&data.target_world, data.entity_id) else {
             return;
         };
-        let player: Arc<dyn LocalPlayer> = player;
+        let player: Arc<dyn LocalPlayer> = pumpkin_player.clone();
         let guard = Guard::new(&crate::platform());
         let session = crate::sessions().get(&player);
         let location = player.location();
@@ -167,13 +172,8 @@ impl EventHandler<EntityDamageEvent> for OnEntityDamage {
             if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Lava) {
                 player.set_fire_ticks(0);
             }
-            if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Drown)
-                && let Some(handle) = server.get_all_players().into_iter().find(|candidate| {
-                    i64::from(candidate.as_entity().get_id()) == i64::from(data.entity_id)
-                })
-            {
-                let entity = handle.as_entity();
-                entity.set_remaining_air(entity.get_max_air());
+            if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Drown) {
+                pumpkin_player.refill_air();
             }
         }
         if matches!(data.damage_type, pumpkin_plugin_api::DamageType::Wither)
@@ -437,9 +437,16 @@ fn explosive_damage_denied(
         ),
         _ => return false,
     };
-    let Some(target) = crate::entities::entity_location(server, event.entity_id) else {
+    let Some(target_entity) = event.target_world.get_entity_by_id(event.entity_id) else {
         return false;
     };
+    let (tx, ty, tz) = target_entity.get_position();
+    let target = wg_core::util::locations::Location::new(
+        crate::player::world_resource_name(&event.target_world),
+        tx,
+        ty,
+        tz,
+    );
     let guard = Guard::new(&crate::platform());
     let flags = std::slice::from_ref(&**flag);
     let regions = guard.regions(&target);
@@ -588,16 +595,12 @@ async fn damage_by_entity_denied(
     if let (Some(attacker), None) = (&attacker, &defender) {
         // Only classify entity types known to be non-hostile. Unknown entities and
         // projectiles are left untouched rather than guessed from numeric IDs.
-        if let Some(world) = crate::player::world_by_name(server, &attacker.world_name())
-            && let Some(entity) = world
-                .get_entities()
-                .into_iter()
-                .find(|entity| i64::from(entity.get_id()) == i64::from(event.entity_id))
+        if let Some(entity) = event.target_world.get_entity_by_id(event.entity_id)
             && is_non_hostile_animal(&entity.get_type())
         {
             let (x, y, z) = entity.get_position();
             let at = wg_core::util::locations::Location::new(
-                crate::player::world_resource_name(&world),
+                crate::player::world_resource_name(&event.target_world),
                 x,
                 y,
                 z,

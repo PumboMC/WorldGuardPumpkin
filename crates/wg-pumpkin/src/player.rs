@@ -7,7 +7,7 @@
 //! Status and entity accessors use the Pumpkin v0.2 plugin API.
 //!
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pumpkin_plugin_api::player::Player;
 use pumpkin_plugin_api::server::Server;
@@ -102,6 +102,8 @@ pub struct PumpkinPlayer {
     player: Player,
     /// `Server` is a WIT handle and is not `Clone`, so it is shared by `Arc`.
     server: Arc<Server>,
+    /// The parsed UUID, computed once per wrapper.
+    uuid: OnceLock<Uuid>,
     /// Permission answers awaited from the host before entering `wg-core`.
     permissions: Mutex<HashMap<String, bool>>,
     /// The world name, resolved once. A wrapper lives for one callback, and a
@@ -119,10 +121,17 @@ impl PumpkinPlayer {
         Self {
             player,
             server,
+            uuid: OnceLock::new(),
             permissions: Mutex::new(HashMap::new()),
             world: Mutex::new(None),
             location: Mutex::new(None),
         }
+    }
+
+    /// Restore remaining air to maximum, avoiding a second player lookup on drown cancellation.
+    pub(crate) fn refill_air(&self) {
+        let entity = self.player.as_entity();
+        entity.set_remaining_air(entity.get_max_air());
     }
 
     /// Check a node once for this callback's player handle.
@@ -196,9 +205,11 @@ impl LocalPlayer for PumpkinPlayer {
     }
 
     fn unique_id(&self) -> Uuid {
-        pumpkin_plugin_api::uuid::to_string(self.player.get_id())
-            .parse()
-            .unwrap_or(Uuid::nil())
+        *self.uuid.get_or_init(|| {
+            pumpkin_plugin_api::uuid::to_string(self.player.get_id())
+                .parse()
+                .unwrap_or(Uuid::nil())
+        })
     }
 
     fn world_name(&self) -> String {

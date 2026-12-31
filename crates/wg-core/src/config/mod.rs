@@ -881,6 +881,20 @@ impl ConfigurationManager {
         &self.global
     }
 
+    /// Whether the permission cache is disabled in the active global config,
+    /// including after [`Self::reload`].
+    pub fn disable_permission_cache(&self) -> bool {
+        if let Some(current) = self
+            .reloaded
+            .read()
+            .expect("reloaded configuration")
+            .clone()
+        {
+            return current.disable_permission_cache();
+        }
+        self.global.read_boolean("disable-permission-cache", false)
+    }
+
     /// Load the global configuration and every world's.
     pub fn load(&mut self, worlds: &[String]) -> Result<(), crate::yaml::LoadError> {
         *self.reloaded.write().expect("reloaded configuration") = None;
@@ -1246,6 +1260,14 @@ mod tests {
         std::fs::write(&global, "regions:\n  max-claim-volume: 20\n").unwrap();
         manager.reload(&["world".into()]).unwrap();
         assert_eq!(retained.get("world").max_claim_volume, 20);
+        assert!(!retained.disable_permission_cache());
+        std::fs::write(
+            &global,
+            "disable-permission-cache: true\nregions:\n  max-claim-volume: 20\n",
+        )
+        .unwrap();
+        manager.reload(&["world".into()]).unwrap();
+        assert!(retained.disable_permission_cache());
         std::fs::write(&world, "regions: [broken").unwrap();
         assert!(manager.reload(&["world".into()]).is_err());
         assert_eq!(retained.get("world").max_claim_volume, 20);

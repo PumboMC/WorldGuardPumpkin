@@ -127,7 +127,7 @@ impl Guard {
     ) -> bool {
         self.query
             .test_build(location, player, flags, &self.config.get(&location.extent))
-            || self.has_bypass(player).await
+            || self.has_bypass_in(player, &location.extent).await
     }
 
     /// Whether the region rules allow the action, ignoring bypass.
@@ -248,13 +248,18 @@ impl Guard {
     }
 
     pub(crate) async fn has_bypass(&self, player: &PumpkinPlayer) -> bool {
-        if crate::sessions()
-            .session_for(player.unique_id())
-            .is_none_or(|session| session.has_bypass_disabled())
-        {
-            return false;
+        self.has_bypass_in(player, &player.world_name()).await
+    }
+
+    pub(crate) async fn has_bypass_in(&self, player: &PumpkinPlayer, world: &str) -> bool {
+        let id = player.unique_id();
+        let sessions = crate::sessions();
+        if let Some(cached) = sessions.cached_bypass(id, world) {
+            return cached;
         }
-        player.check_permission(crate::nodes::BYPASS).await
+        let granted = player.check_permission(crate::nodes::BYPASS).await;
+        sessions.cache_bypass(id, world, granted);
+        granted
     }
 
     /// The configuration of `world`.

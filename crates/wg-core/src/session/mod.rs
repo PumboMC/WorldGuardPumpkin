@@ -7,7 +7,7 @@
 //! matching `AbstractSessionManager#RUN_DELAY`.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -30,6 +30,10 @@ pub const RUN_DELAY_TICKS: u64 = 20;
 /// How long a bypass-permission answer is cached, matching the two-second
 /// `LoadingCache` expiry.
 const BYPASS_CACHE_SECONDS: u64 = 2;
+
+/// Minimum gap between `last_access` timestamp writes so movement packets do
+/// not take a write lock on every tick.
+const LAST_ACCESS_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How long a deny message is rate-limited, matching `EntryFlag`'s
 /// `MESSAGE_THRESHOLD`.
@@ -87,6 +91,7 @@ pub struct Session {
     last_valid: RwLock<Location>,
     last_regions: RwLock<Vec<Arc<ProtectedRegion>>>,
     need_refresh: AtomicBool,
+    last_revision: AtomicU64,
     initialized: AtomicBool,
     /// Wall clock of the last heal or feed tick that changed the player.
     last_vitals_tick: RwLock<Option<Instant>>,
@@ -121,6 +126,7 @@ impl Session {
             last_valid: RwLock::new(Location::new("", 0.0, 0.0, 0.0)),
             last_regions: RwLock::new(Vec::new()),
             need_refresh: AtomicBool::new(false),
+            last_revision: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
             last_vitals_tick: RwLock::new(None),
             last_feed_tick: RwLock::new(None),
@@ -213,6 +219,17 @@ impl Session {
         self.initialized.load(Ordering::Acquire)
     }
 
+    /// Whether a refresh has been requested (e.g. after `/rg bypass`).
+    pub fn needs_refresh(&self) -> bool {
+        self.need_refresh.load(Ordering::Acquire)
+    }
+
+    /// Whether the session should be re-evaluated for the given region revision.
+    pub fn should_refresh_for_revision(&self, revision: u64) -> bool {
+        self.need_refresh.load(Ordering::Acquire)
+            || self.last_revision.load(Ordering::Acquire) != revision
+    }
+
     /// The position the session last accepted.
     pub fn last_valid(&self) -> Location {
         self.last_valid.read().expect("session").clone()
@@ -223,6 +240,10 @@ impl Session {
         let current = player.location();
         *self.last_valid.write().expect("session") = current.clone();
         *self.last_regions.write().expect("session") = set.regions();
+        self.last_revision.store(
+            crate::protection::regions::region_revision(),
+            Ordering::Release,
+        );
         self.initialized.store(true, Ordering::Release);
         for (_, handler) in self.handlers.write().expect("handlers").iter_mut() {
             handler.initialize(player, &current, set);
@@ -335,6 +356,10 @@ impl Session {
 
         *self.last_valid.write().expect("session") = to.clone();
         *self.last_regions.write().expect("session") = destination;
+        self.last_revision.store(
+            crate::protection::regions::region_revision(),
+            Ordering::Release,
+        );
         None
     }
 
@@ -473,12 +498,16 @@ impl SessionManager {
     pub fn set_disable_permission_cache(&self, value: bool) {
         self.disable_permission_cache
             .store(value, Ordering::Release);
+        if value {
+            self.bypass_cache.write().expect("bypass cache").clear();
+        }
     }
 
     /// Drop every session, as `/wg flushstates` does.
     pub fn reset_all_states(&self) {
         self.sessions.write().expect("sessions").clear();
         self.last_access.write().expect("sessions").clear();
+        self.bypass_cache.write().expect("bypass cache").clear();
     }
 
     /// Drop sessions untouched for the cache lifetime.
@@ -501,16 +530,30 @@ impl SessionManager {
             sessions.remove(&id);
             access.remove(&id);
         }
+        drop(access);
+        drop(sessions);
+
+        let bypass_ttl = Duration::from_secs(BYPASS_CACHE_SECONDS);
+        self.bypass_cache
+            .write()
+            .expect("bypass cache")
+            .retain(|_, (_, seen)| now.duration_since(*seen) < bypass_ttl);
     }
 
     /// The session for a player, creating it when needed.
     pub fn get(&self, player: &Arc<dyn LocalPlayer>) -> Arc<Session> {
         let id = player.unique_id();
         if let Some(existing) = self.sessions.read().expect("sessions").get(&id) {
-            self.last_access
-                .write()
+            let now = Instant::now();
+            let needs_touch = self
+                .last_access
+                .read()
                 .expect("sessions")
-                .insert(id, Instant::now());
+                .get(&id)
+                .is_none_or(|seen| now.duration_since(*seen) >= LAST_ACCESS_UPDATE_INTERVAL);
+            if needs_touch {
+                self.last_access.write().expect("sessions").insert(id, now);
+            }
             return existing.clone();
         }
         let session = Arc::new(Session::new());
@@ -569,33 +612,58 @@ impl SessionManager {
     /// Pumpkin, where a `LocalPlayer` owns a host handle that cannot be cloned out, so the
     /// actor the permission test wants and the player the listener is holding cannot both
     /// be the same value.
+    /// Look up the cached bypass answer without running a permission check.
+    ///
+    /// Returns `Some(false)` when there is no session or bypass is disabled,
+    /// `Some(value)` on a fresh cache hit, and `None` when the caller should
+    /// query the permission provider and store the result via
+    /// [`Self::cache_bypass`]. This split keeps async callers from holding any
+    /// lock across `.await`.
+    pub fn cached_bypass(&self, id: uuid::Uuid, world: &str) -> Option<bool> {
+        let Some(session) = self.session_for(id) else {
+            return Some(false);
+        };
+        if session.has_bypass_disabled() {
+            return Some(false);
+        }
+        if self.disable_permission_cache.load(Ordering::Acquire) {
+            return None;
+        }
+        let key = (world.to_string(), id);
+        let now = Instant::now();
+        let cache = self.bypass_cache.read().expect("bypass cache");
+        if let Some((value, seen)) = cache.get(&key)
+            && now.duration_since(*seen) < Duration::from_secs(BYPASS_CACHE_SECONDS)
+        {
+            return Some(*value);
+        }
+        None
+    }
+
+    /// Store a bypass permission answer in the two-second cache (unless
+    /// `disable-permission-cache` is enabled).
+    pub fn cache_bypass(&self, id: uuid::Uuid, world: &str, value: bool) {
+        if self.disable_permission_cache.load(Ordering::Acquire) {
+            return;
+        }
+        let key = (world.to_string(), id);
+        self.bypass_cache
+            .write()
+            .expect("bypass cache")
+            .insert(key, (value, Instant::now()));
+    }
+
     pub fn has_bypass_for(
         &self,
         id: uuid::Uuid,
         world: &str,
         bypass_test: impl Fn() -> bool,
     ) -> bool {
-        let Some(session) = self.session_for(id) else {
-            return false;
-        };
-        if session.has_bypass_disabled() {
-            return false;
-        }
-
-        if self.disable_permission_cache.load(Ordering::Acquire) {
-            return bypass_test();
-        }
-
-        let key = (world.to_string(), id);
-        let now = Instant::now();
-        let mut cache = self.bypass_cache.write().expect("bypass cache");
-        if let Some((value, seen)) = cache.get(&key)
-            && now.duration_since(*seen) < Duration::from_secs(BYPASS_CACHE_SECONDS)
-        {
-            return *value;
+        if let Some(cached) = self.cached_bypass(id, world) {
+            return cached;
         }
         let value = bypass_test();
-        cache.insert(key, (value, now));
+        self.cache_bypass(id, world, value);
         value
     }
 
@@ -1074,6 +1142,13 @@ impl Handler for WaterBreathingHandler {
 pub struct GreetingHandler {
     last_messages: Vec<String>,
     last_titles: Vec<String>,
+    synced: bool,
+    seen_revision: u64,
+    last_regions: Vec<Arc<ProtectedRegion>>,
+}
+
+fn same_region_set(a: &[Arc<ProtectedRegion>], b: &[Arc<ProtectedRegion>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 
 /// Collect a message flag's values, including the per-region ones that the
@@ -1119,6 +1194,8 @@ impl Handler for GreetingHandler {
         _current: &Location,
         _set: &dyn ApplicableRegionSet,
     ) {
+        self.synced = false;
+        self.last_regions.clear();
     }
 
     fn on_cross_boundary(
@@ -1127,9 +1204,19 @@ impl Handler for GreetingHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _changes: BoundaryChanges<'_>,
+        changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
+        let rev = crate::protection::regions::region_revision();
+        let current_regions = to_set.regions();
+        if self.synced
+            && self.seen_revision == rev
+            && changes.0.is_empty()
+            && changes.1.is_empty()
+            && same_region_set(&self.last_regions, &current_regions)
+        {
+            return true;
+        }
         let messages = collect_values(to_set, player, &builtin::GREET_MESSAGE);
         // Send the first message that is not already in the previous stack.
         if let Some(message) = messages
@@ -1150,6 +1237,9 @@ impl Handler for GreetingHandler {
             send_title(player, &title);
         }
         self.last_titles = titles;
+        self.last_regions = current_regions;
+        self.seen_revision = rev;
+        self.synced = true;
 
         true
     }
@@ -1160,6 +1250,9 @@ impl Handler for GreetingHandler {
 pub struct FarewellHandler {
     last_messages: Vec<String>,
     last_titles: Vec<String>,
+    synced: bool,
+    seen_revision: u64,
+    last_regions: Vec<Arc<ProtectedRegion>>,
 }
 
 impl Handler for FarewellHandler {
@@ -1171,6 +1264,9 @@ impl Handler for FarewellHandler {
     ) {
         self.last_messages = collect_values(set, player, &builtin::FAREWELL_MESSAGE);
         self.last_titles = collect_values(set, player, &builtin::FAREWELL_TITLE);
+        self.last_regions = set.regions();
+        self.seen_revision = crate::protection::regions::region_revision();
+        self.synced = true;
     }
 
     fn uninitialize(
@@ -1179,6 +1275,8 @@ impl Handler for FarewellHandler {
         _current: &Location,
         _set: &dyn ApplicableRegionSet,
     ) {
+        self.synced = false;
+        self.last_regions.clear();
     }
 
     fn on_cross_boundary(
@@ -1187,9 +1285,19 @@ impl Handler for FarewellHandler {
         _from: &Location,
         _to: &Location,
         to_set: &dyn ApplicableRegionSet,
-        _changes: BoundaryChanges<'_>,
+        changes: BoundaryChanges<'_>,
         _move_type: MoveType,
     ) -> bool {
+        let rev = crate::protection::regions::region_revision();
+        let current_regions = to_set.regions();
+        if self.synced
+            && self.seen_revision == rev
+            && changes.0.is_empty()
+            && changes.1.is_empty()
+            && same_region_set(&self.last_regions, &current_regions)
+        {
+            return true;
+        }
         // The farewell sends the first message that has just gone away.
         let messages = collect_values(to_set, player, &builtin::FAREWELL_MESSAGE);
         if let Some(message) = self
@@ -1212,6 +1320,9 @@ impl Handler for FarewellHandler {
             send_title(player, &title);
         }
         self.last_titles = titles;
+        self.last_regions = current_regions;
+        self.seen_revision = rev;
+        self.synced = true;
 
         true
     }
@@ -2709,5 +2820,62 @@ mod tests {
     fn a_console_actor_needs_no_player() {
         let console = crate::local_player::ConsoleActor::named_actor("CONSOLE");
         let _actor: Arc<dyn Actor> = console;
+    }
+
+    #[test]
+    fn cached_bypass_and_disable_permission_cache_work_without_blocking() {
+        let manager = SessionManager::new();
+        let p = player("Cached");
+        let handle = handle(&p);
+        let id = handle.unique_id();
+
+        // No session yet -> short-circuits to Some(false).
+        assert_eq!(manager.cached_bypass(id, "world"), Some(false));
+
+        let _session = manager.get(&handle);
+        assert_eq!(manager.cached_bypass(id, "world"), None);
+
+        manager.cache_bypass(id, "world", true);
+        assert_eq!(manager.cached_bypass(id, "world"), Some(true));
+        assert_eq!(manager.cached_bypass(id, "nether"), None);
+
+        // Disabling bypass on the session overrides the cache immediately.
+        manager.get(&handle).set_bypass_disabled(true);
+        assert_eq!(manager.cached_bypass(id, "world"), Some(false));
+        manager.get(&handle).set_bypass_disabled(false);
+        assert_eq!(manager.cached_bypass(id, "world"), Some(true));
+
+        // Disabling the permission cache clears cached entries and skips future stores.
+        manager.set_disable_permission_cache(true);
+        assert_eq!(manager.cached_bypass(id, "world"), None);
+        manager.cache_bypass(id, "world", true);
+        assert_eq!(manager.cached_bypass(id, "world"), None);
+    }
+
+    #[test]
+    fn session_refresh_tracks_region_revision_changes() {
+        let p = player("Stationary");
+        let handle = handle(&p);
+        let session = Session::new();
+        let empty = crate::protection::RegionResultSet::new(vec![], None);
+        session.initialize(&handle, &empty);
+
+        let rev_before = crate::protection::regions::region_revision();
+        assert!(!session.should_refresh_for_revision(rev_before));
+
+        let region = cube("rev-test");
+        region.set_flag(&builtin::PVP, Some(FlagValue::State(State::Deny)));
+        let rev_after = crate::protection::regions::region_revision();
+        assert!(rev_after > rev_before);
+        assert!(session.should_refresh_for_revision(rev_after));
+
+        session.test_move_to(
+            &handle,
+            &handle.location(),
+            &empty,
+            MoveType::OtherNonCancellable,
+            true,
+        );
+        assert!(!session.should_refresh_for_revision(rev_after));
     }
 }
